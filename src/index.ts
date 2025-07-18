@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import expenseRouter from "@routers/expense";
 import groupRouter from "@routers/group";
 import dotenv from "dotenv";
+import userRouter from "./routers/user";
 
 dotenv.config();
 
@@ -26,6 +27,7 @@ app.use(express.json());
 
 app.use("/groups/:groupId", expenseRouter);
 app.use("/groups", groupRouter);
+app.use("/users", userRouter);
 
 app.get("/", (req: Request, res: Response) => {
   res.send("Welcome, to SplitWiser!");

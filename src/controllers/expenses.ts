@@ -3,7 +3,9 @@ import {
   addExpenseToGroup,
   getExpensesForGroup,
   getBalances,
-  getSettlements
+  getSettlements,
+  deleteExpenseFromGroup,
+  updateExpenseInGroup
 } from '@/services/expenses';
 
 const handleError = (res: Response, error: unknown) => {
@@ -54,6 +56,27 @@ export const getGroupSettlementsHandler = async (req: Request, res: Response) =>
     const { groupId } = req.params;
     const settlements = await getSettlements(groupId);
     return res.status(200).json(settlements);
+  } catch (error) {
+    handleError(res, error);
+  }
+};
+
+export const updateExpenseHandler = async (req: Request, res: Response) => {
+  try {
+    const { expenseId } = req.params;
+    const expenseData = req.body;
+    const updatedExpense = await updateExpenseInGroup(expenseId, expenseData);
+    return res.status(200).json(updatedExpense);
+  } catch (error) {
+    handleError(res, error);
+  }
+};
+
+export const deleteExpenseHandler = async (req: Request, res: Response) => {
+  try {
+    const { expenseId } = req.params;
+    await deleteExpenseFromGroup(expenseId);
+    return res.status(204).send();
   } catch (error) {
     handleError(res, error);
   }

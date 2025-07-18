@@ -77,6 +77,76 @@ const expenses = await Expense.find({ group: groupId })
 return expenses;
 };
 
+export const deleteExpenseFromGroup = async (expenseId: string): Promise<void> => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
+  try {
+    const expense = await Expense.findById(expenseId).session(session);
+    if (!expense) {
+      throw new Error('Expense not found.');
+    }
+    const { group, amount, paid_by, split_details } = expense;
+    await updateBalance(paid_by, group.toString(), -amount, session);
+    for (const split of split_details) {
+      await updateBalance(split.person.toString(), group.toString(), split.share, session);
+    }
+    await Expense.findByIdAndDelete(expenseId).session(session);
+
+    await session.commitTransaction();
+  } catch (error) {
+    await session.abortTransaction();
+    throw error;
+  } finally {
+    session.endSession();
+  }
+};
+
+// Add to expense.service.ts
+
+export const updateExpenseInGroup = async (expenseId: string, newExpenseData: IExpense): Promise<IExpense> => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
+  try {
+    const oldExpense = await Expense.findById(expenseId).session(session);
+    if (!oldExpense) {
+      throw new Error('Expense not found to update.');
+    }
+
+    await updateBalance(oldExpense.paid_by, oldExpense.group.toString(), -oldExpense.amount, session);
+    for (const split of oldExpense.split_details) {
+      await updateBalance(split.person.toString(), oldExpense.group.toString(), split.share, session);
+    }
+
+    const { description, amount, paid_by, split_details } = newExpenseData;
+
+    const totalSplit = split_details.reduce((sum, split) => sum + split.share, 0);
+    if (Math.abs(totalSplit - amount) > 0.01) {
+      throw new Error('The sum of new splits must equal the new total amount.');
+    }
+
+    await updateBalance(paid_by, oldExpense.group.toString(), amount, session);
+    for (const split of split_details) {
+      await updateBalance(split.person.toString(), oldExpense.group.toString(), -split.share, session);
+    }
+
+    const updatedExpense = await Expense.findByIdAndUpdate(
+      expenseId,
+      { description, amount, paid_by, split_details },
+      { new: true, session } 
+    );
+
+    await session.commitTransaction();
+    return updatedExpense!; 
+
+  } catch (error) {
+    await session.abortTransaction();
+    throw error;
+  } finally {
+    session.endSession();
+  }
+};
 
 export const getBalances = async (groupId: string) => {
   const balances = await Balance.find({ group: groupId })
