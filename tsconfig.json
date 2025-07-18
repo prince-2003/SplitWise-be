@@ -12,6 +12,7 @@
       "@models/*": ["src/models/*"],
       "@routers/*": ["src/routers/*"],
       "@controllers/*": ["src/controllers/*"],
+      "@services/*": ["src/services/*"],
     }
   }
 }

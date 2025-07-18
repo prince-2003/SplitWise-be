@@ -1,19 +1,34 @@
+import express, { Request, Response } from "express";
+import mongoose from "mongoose";
+import expenseRouter from "@routers/expense";
+import groupRouter from "@routers/group";
+import dotenv from "dotenv";
 
-import express, { Request, Response } from 'express';
-import expenseRouter from '@routers/expense';
+dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const MONGODB_URI =
+  process.env.MONGODB_URI || "";
 
 
+mongoose
+  .connect(MONGODB_URI)
+  .then(() => {
+    console.log("Connected to MongoDB");
+  })
+  .catch((error) => {
+    console.error("MongoDB connection error:", error);
+    process.exit(1);
+  });
 
 app.use(express.json());
 
+app.use("/groups/:groupId", expenseRouter);
+app.use("/groups", groupRouter);
 
-app.use('/expenses', expenseRouter);
-
-app.get('/', (req: Request, res: Response) => {
-  res.send('Hello, TypeScript World!');
+app.get("/", (req: Request, res: Response) => {
+  res.send("Welcome, to SplitWiser!");
 });
 
 app.listen(PORT, () => {
