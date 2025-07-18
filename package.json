@@ -1,0 +1,38 @@
+{
+  "name": "devdynamics",
+  "version": "1.0.0",
+  "description": "A platform to split ur expenses for efficiently",
+  "keywords": [
+    "Splitter",
+    "SimplifiedPayments"
+  ],
+  "homepage": "https://github.com/prince-2003/devdynamics-be#readme",
+  "bugs": {
+    "url": "https://github.com/prince-2003/devdynamics-be/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prince-2003/devdynamics-be.git"
+  },
+  "license": "ISC",
+  "author": "Prince",
+  "type": "commonjs",
+  "main": "index.js",
+  "scripts": {
+    "build": "npx tsc",
+    "start": "node -r tsconfig-paths/register dist/index.js",
+    "dev": "nodemon --exec ts-node -r tsconfig-paths/register src/index.ts"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "mongoose": "^8.16.4",
+    "tsconfig-paths": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^24.0.14",
+    "nodemon": "^3.1.10",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.8.3"
+  }
+}

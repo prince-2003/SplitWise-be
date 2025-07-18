@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "es6", // Compile to a modern JavaScript version
+    "module": "commonjs", // Use the standard Node.js module system
+    "rootDir": "./src", // Where your TypeScript source code is
+    "outDir": "./dist", // Where the compiled JavaScript will go
+    "esModuleInterop": true, // For better compatibility with JS libraries
+    "strict": true, // Enables all strict type-checking options
+     "baseUrl": "./",
+    "paths": {
+      "@/*": ["src/*"],
+      "@models/*": ["src/models/*"],
+      "@routers/*": ["src/routers/*"],
+      "@controllers/*": ["src/controllers/*"],
+    }
+  }
+}
