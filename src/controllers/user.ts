@@ -1,4 +1,5 @@
-import { getAllPeople, getPersonById } from "@/services/user";
+import { IPerson } from "@/models/user";
+import { createPerson, getAllPeople, getPersonById } from "@/services/user";
 import { Request, Response } from 'express';
 
 export const getAllPeopleHandler = async (req: Request, res: Response) => {
@@ -20,5 +21,15 @@ export const getPersonByIdHandler = async (req: Request, res: Response) => {
     res.status(200).json(person);
   } catch (error) {
      res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const createPersonHandler = async (req: Request, res: Response) => {
+  try {
+    const personData: IPerson = req.body;
+    const newPerson = await createPerson(personData);
+    res.status(201).json(newPerson);
+  } catch (error) {
+    res.status(500).json({ message: 'An unknown error occurred.' });
   }
 };

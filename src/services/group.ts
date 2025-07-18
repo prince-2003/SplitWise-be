@@ -45,3 +45,11 @@ export const addMember = async (groupId: string, memberDetails: IPerson) => {
 
     return updatedGroup;
 }
+
+export const getGroupByPatientId = async (patientID: string) => {
+  const group = await Group.findOne({ members: patientID }).populate('members');
+  if (!group) {
+    return null;
+  }
+  return group;
+};

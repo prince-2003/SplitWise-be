@@ -53,3 +53,8 @@ export const getPersonById = async (personId: string): Promise<any | null> => {
 
   return { ...person, balances: balanceDetails };
 };
+
+export const createPerson = async (personData: IPerson): Promise<IPerson> => {
+  const person = new Person(personData);
+  return person.save();
+};
