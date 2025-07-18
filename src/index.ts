@@ -25,6 +25,11 @@ mongoose
 
 app.use(express.json());
 
+app.get("/health", (req, res) => {
+  res.status(200).send("OK");
+});
+
+
 app.use("/groups/:groupId", expenseRouter);
 app.use("/groups", groupRouter);
 app.use("/users", userRouter);
