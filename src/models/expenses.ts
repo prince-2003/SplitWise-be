@@ -2,9 +2,9 @@ import { Schema, model, Document, Types } from 'mongoose';
 import { IPerson } from './user';
 
 
-interface ISplitDetail {
-  person: Types.ObjectId | IPerson; 
-  share: number;                    
+export interface ISplitDetail {
+  person: Types.ObjectId | IPerson;
+  share: number;
 }
 
 
@@ -23,6 +23,21 @@ const expenseSchema = new Schema<IExpense>({
     ref: 'Group',
     required: true
   },
+    description: {
+        type: String,
+        required: true,
+        trim: true
+    },
+    amount: {
+        type: Number,
+        required: true,
+        min: 0
+    },
+    paid_by: {
+        type: Schema.Types.ObjectId,
+        ref: 'Person',
+        required: true
+    },
   split_details: [{
     person: {
       type: Schema.Types.ObjectId,
