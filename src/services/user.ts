@@ -55,6 +55,19 @@ export const getPersonById = async (personId: string): Promise<any | null> => {
 };
 
 export const createPerson = async (personData: IPerson): Promise<IPerson> => {
+  const existingPerson = await Person.findOne({ email: personData.email });
+  if (existingPerson) {
+    Object.assign(existingPerson, personData);
+    return existingPerson.save();
+  }
   const person = new Person(personData);
   return person.save();
+};
+
+export const getGroupByPatientId = async (patientID: string) => {
+  const groups = await Group.find({ members: patientID }).populate('members', 'name _id');
+  if (!groups || groups.length === 0) {
+    return null;
+  }
+  return groups;
 };

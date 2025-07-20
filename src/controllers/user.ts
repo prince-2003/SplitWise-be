@@ -1,5 +1,5 @@
 import { IPerson } from "@/models/user";
-import { createPerson, getAllPeople, getPersonById } from "@/services/user";
+import { createPerson, getAllPeople, getGroupByPatientId, getPersonById } from "@/services/user";
 import { Request, Response } from 'express';
 
 export const getAllPeopleHandler = async (req: Request, res: Response) => {
@@ -33,3 +33,22 @@ export const createPersonHandler = async (req: Request, res: Response) => {
     res.status(500).json({ message: 'An unknown error occurred.' });
   }
 };
+
+export const getGroupByPatientIdHandler = async (req: Request, res: Response) => {
+  try {
+    const { patientID } = req.params;
+    if (!patientID) {
+      return res.status(400).json({ message: 'Patient ID is required.' });
+    } 
+
+    const groups = await getGroupByPatientId(patientID);
+    
+    
+    return res.status(200).json(groups);
+  } catch (error) {
+    if (error instanceof Error) {
+      return res.status(500).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+}

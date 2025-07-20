@@ -1,16 +1,15 @@
 import { Request, Response } from 'express';
-import { createGroup, addMember, getGroupByPatientId } from '@/services/group';
+import { createGroup, addMember } from '@/services/group';
 
 export const createGroupHandler = async (req: Request, res: Response) => {
   try {
-    const { name, members } = req.body;
+    const { name, members, category } = req.body;
 
-    if (!name || !members) {
-      return res.status(400).json({ message: 'Group name and members are required.' });
+    if (!name || !members || !category) {
+      return res.status(400).json({ message: 'Group name, members, and category are required.' });
     }
 
-    
-    const group = await createGroup(name, members);
+    const group = await createGroup(name, members, category);
 
     return res.status(201).json(group);
   } catch (error) {
@@ -45,21 +44,3 @@ export const addMemberToGroupHandler = async (req: Request, res: Response) => {
     }
 };
 
-export const getGroupByPatientIdHandler = async (req: Request, res: Response) => {
-  try {
-    const { patientID } = req.params;
-    if (!patientID) {
-      return res.status(400).json({ message: 'Patient ID is required.' });
-    } 
-
-    const group = await getGroupByPatientId(patientID);
-    
-    
-    return res.status(200).json(group);
-  } catch (error) {
-    if (error instanceof Error) {
-      return res.status(500).json({ message: error.message });
-    }
-    return res.status(500).json({ message: 'An unknown error occurred.' });
-  }
-}

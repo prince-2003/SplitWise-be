@@ -1,9 +1,10 @@
 import { Schema, model, Document, Types } from 'mongoose';
 import { IPerson } from './user';
+import { ref } from 'process';
 
 
 export interface ISplitDetail {
-  person: Types.ObjectId | IPerson;
+  id: Types.ObjectId;
   share: number;
 }
 
@@ -39,7 +40,7 @@ const expenseSchema = new Schema<IExpense>({
         required: true
     },
   split_details: [{
-    person: {
+    id: {
       type: Schema.Types.ObjectId,
       ref: 'Person',
       required: true

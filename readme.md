@@ -76,7 +76,15 @@ The server will start on the port you specified (e.g., `http://localhost:3000`).
 
 ## 📖 API Documentation
 
-All endpoints are prefixed with `/api`.
+The server provides the following endpoints:
+
+### Health Check
+
+#### `GET /health`
+
+Returns server status.
+
+- **Success Response:** `"OK"`
 
 ### Groups
 
@@ -95,9 +103,25 @@ Creates a new group and adds its initial members.
   }
   ```
 
+#### `GET /groups/:patientID`
+
+Gets a group by patient/person ID.
+
+#### `POST /groups/:groupId/members`
+
+Adds a new member to an existing group.
+
+- **Request Body:**
+  ```json
+  {
+    "name": "New Member",
+    "email": "newmember@example.com"
+  }
+  ```
+
 ### Expenses
 
-All expense routes are nested under a group.
+All expense routes are nested under a group: `/groups/:groupId/expenses`
 
 #### `POST /groups/:groupId/expenses`
 
@@ -109,12 +133,44 @@ Adds a new expense to a specific group.
     "description": "Monthly Rent",
     "amount": 30000,
     "paid_by": "person_id_of_sanket",
-    "splits": [
-      { "person": "person_id_of_sanket", "share": 15000 },
-      { "person": "person_id_of_shantanu", "share": 15000 }
+    "split_details": [
+      { "id": "person_id_of_sanket", "share": 15000 },
+      { "id": "person_id_of_shantanu", "share": 15000 }
     ]
   }
   ```
+
+#### `GET /groups/:groupId/expenses`
+
+Gets all expenses for a specific group.
+
+- **Success Response:**
+  ```json
+  [
+    {
+      "_id": "expense_id",
+      "description": "Monthly Rent",
+      "amount": 30000,
+      "paid_by": {
+        "_id": "...",
+        "name": "Sanket",
+        "email": "sanket@example.com"
+      },
+      "split_details": [
+        { "id": "person_id_of_sanket", "name": "Sanket", "share": 15000 },
+        { "id": "person_id_of_shantanu", "name": "Shantanu", "share": 15000 }
+      ]
+    }
+  ]
+  ```
+
+#### `PUT /groups/:groupId/expenses/:expenseId`
+
+Updates an existing expense.
+
+#### `DELETE /groups/:groupId/expenses/:expenseId`
+
+Deletes an expense.
 
 #### `GET /groups/:groupId/balances`
 
@@ -157,9 +213,25 @@ Calculates the simplified payment plan to settle all debts in the group.
   ]
   ```
 
-### People
+### Users
 
-#### `GET /people/:personId`
+#### `GET /users`
+
+Gets all people/users in the system.
+
+#### `POST /users`
+
+Creates a new person/user.
+
+- **Request Body:**
+  ```json
+  {
+    "name": "John Doe",
+    "email": "john@example.com"
+  }
+  ```
+
+#### `GET /users/:personId`
 
 Gets a specific person's details, including all groups and balances they are associated with.
 

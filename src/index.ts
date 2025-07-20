@@ -1,4 +1,5 @@
 import express, { Request, Response } from "express";
+import cors from "cors";
 import mongoose from "mongoose";
 import expenseRouter from "@routers/expense";
 import groupRouter from "@routers/group";
@@ -24,6 +25,11 @@ mongoose
   });
 
 app.use(express.json());
+app.use(cors({
+  origin: ["http://localhost:5173", "https://dev-dynamics-fe.vercel.app"],
+  methods: ["GET", "POST", "PUT", "DELETE"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+}));
 
 app.get("/health", (req, res) => {
   res.status(200).send("OK");
