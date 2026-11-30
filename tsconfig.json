@@ -13,6 +13,7 @@
       "@routers/*": ["src/routers/*"],
       "@controllers/*": ["src/controllers/*"],
       "@services/*": ["src/services/*"],
+      "@middleware/*": ["src/middleware/*"]
     }
   }
 }

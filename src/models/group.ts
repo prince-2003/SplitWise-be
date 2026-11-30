@@ -1,10 +1,11 @@
 import { Schema, model, Document, Types } from 'mongoose';
+import { randomUUID } from 'crypto';
 
 export interface IGroup extends Document {
   name: string;
   category: 'trip' | 'travel' | 'vacation' | 'rent' | 'apartment' | 'house' | 'food' | 'restaurant' | 'groceries' | 'shopping' | 'party' | 'entertainment' | 'utilities' | 'office' | 'default';
   members: Types.ObjectId[];
-  
+  groupSecret: string; // shared secret embedded in the invite link
 }
 
 const groupSchema = new Schema<IGroup>({
@@ -21,6 +22,11 @@ const groupSchema = new Schema<IGroup>({
     type: String,
     enum: ['trip', 'travel', 'vacation', 'rent', 'apartment', 'house', 'food', 'restaurant', 'groceries', 'shopping', 'party', 'entertainment', 'utilities', 'office', 'default'],
     default: 'default'
+  },
+  groupSecret: {
+    type: String,
+    required: true,
+    default: () => randomUUID(), // auto-generated, never changes
   }
 }, {
   timestamps: true

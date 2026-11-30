@@ -1,0 +1,23 @@
+import { Schema, model, Document, Types } from 'mongoose';
+
+export interface ISettlement extends Document {
+  group: Types.ObjectId;
+  from: Types.ObjectId;  // person who paid
+  to: Types.ObjectId;    // person who received
+  amount: number;
+  note?: string;
+  settledAt: Date;
+}
+
+const settlementSchema = new Schema<ISettlement>({
+  group: { type: Schema.Types.ObjectId, ref: 'Group', required: true },
+  from: { type: Schema.Types.ObjectId, ref: 'Person', required: true },
+  to: { type: Schema.Types.ObjectId, ref: 'Person', required: true },
+  amount: { type: Number, required: true, min: 0 },
+  note: { type: String, trim: true },
+  settledAt: { type: Date, default: Date.now }
+}, {
+  timestamps: true
+});
+
+export const Settlement = model<ISettlement>('Settlement', settlementSchema);

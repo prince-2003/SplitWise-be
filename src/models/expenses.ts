@@ -1,6 +1,4 @@
 import { Schema, model, Document, Types } from 'mongoose';
-import { IPerson } from './user';
-import { ref } from 'process';
 
 
 export interface ISplitDetail {

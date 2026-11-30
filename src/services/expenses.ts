@@ -1,7 +1,7 @@
 import { Expense, IExpense, ISplitDetail } from "@/models/expenses";
 import { Group } from "@/models/group";
 import { Balance } from "@/models/balance";
-import { Person } from "@/models/user";
+import { Settlement } from "@/models/settlement";
 import mongoose from "mongoose";
 
 const updateBalance = async (
@@ -35,7 +35,7 @@ export const addExpenseToGroup = async (
       throw new Error("The sum of splits must equal the total expense amount.");
     }
 
-    const group = await Group.findById(groupId).session(session); // Associate read with the session
+    const group = await Group.findById(groupId).session(session);
     if (!group) {
       throw new Error("Group not found.");
     }
@@ -92,7 +92,8 @@ export const getExpensesForGroup = async (groupId: string): Promise<any[]> => {
 };
 
 export const deleteExpenseFromGroup = async (
-  expenseId: string
+  expenseId: string,
+  verifiedPersonId: string
 ): Promise<void> => {
   const session = await mongoose.startSession();
   session.startTransaction();
@@ -102,6 +103,12 @@ export const deleteExpenseFromGroup = async (
     if (!expense) {
       throw new Error("Expense not found.");
     }
+
+    // Only the person who paid (and thus has a personToken in this group) can delete
+    if (expense.paid_by.toString() !== verifiedPersonId) {
+      throw new Error("Only the person who paid this expense can delete it.");
+    }
+
     const { group, amount, paid_by, split_details } = expense;
     await updateBalance(paid_by, group.toString(), -amount, session);
     for (const split of split_details) {
@@ -123,12 +130,10 @@ export const deleteExpenseFromGroup = async (
   }
 };
 
-
-
 export const updateExpenseInGroup = async (
   expenseId: string,
   newExpenseData: Partial<IExpense>,
-  currentUserId: string
+  verifiedPersonId: string  // comes from x-person-token header, NOT req.body
 ): Promise<IExpense> => {
   const session = await mongoose.startSession();
   session.startTransaction();
@@ -139,10 +144,11 @@ export const updateExpenseInGroup = async (
       throw new Error("Expense not found to update.");
     }
 
-    if (oldExpense.paid_by.toString() !== currentUserId.toString()) {
+    if (oldExpense.paid_by.toString() !== verifiedPersonId) {
       throw new Error("Only the person who paid this expense can update it.");
     }
 
+    // Reverse old balance effect
     await updateBalance(
       oldExpense.paid_by,
       oldExpense.group.toString(),
@@ -163,14 +169,26 @@ export const updateExpenseInGroup = async (
     if (!split_details || !amount || !paid_by) {
       throw new Error("Missing required expense data.");
     }
-    const totalSplit = split_details.reduce(
-      (sum, split) => sum + split.share,
-      0
-    );
+
+    // Validate new splits
+    const totalSplit = split_details.reduce((sum, split) => sum + split.share, 0);
     if (Math.abs(totalSplit - amount) > 0.01) {
       throw new Error("The sum of new splits must equal the new total amount.");
     }
 
+    // Validate all people in the new split are still group members
+    const group = await Group.findById(oldExpense.group).session(session);
+    if (!group) throw new Error("Group not found.");
+
+    const memberIds = group.members.map((id) => id.toString());
+    const allInvolvedIds = [paid_by, ...split_details.map((s) => s.id)];
+    for (const personId of allInvolvedIds) {
+      if (!memberIds.includes(personId!.toString())) {
+        throw new Error(`Person with ID ${personId} is not a member of this group.`);
+      }
+    }
+
+    // Apply new balance effect
     await updateBalance(paid_by, oldExpense.group.toString(), amount, session);
     for (const split of split_details) {
       await updateBalance(
@@ -196,44 +214,49 @@ export const updateExpenseInGroup = async (
     session.endSession();
   }
 };
-;
 
 export const getBalances = async (groupId: string) => {
-  const balances = await Balance.find({ group: groupId });
+  // Populate person name+email so the response is self-contained
+  const balances = await Balance.find({ group: groupId })
+    .populate('person', 'name email')
+    .lean();
 
   if (!balances || balances.length === 0) {
     return [];
   }
 
   return balances.map((b) => ({
-    id: b.person,
+    person: b.person,  // { _id, name, email }
     balance: b.amount,
   }));
 };
 
 export const getSettlements = async (groupId: string) => {
-  const balances = await getBalances(groupId);
+  // Use raw amounts for the algorithm
+  const rawBalances = await Balance.find({ group: groupId })
+    .populate('person', 'name email')
+    .lean();
 
-  const debtors: any[] = [];
-  const creditors: any[] = [];
+  const debtors: { person: any; amount: number }[] = [];
+  const creditors: { person: any; amount: number }[] = [];
 
-  balances.forEach((b) => {
-    if (b.balance < 0) {
-      debtors.push({ person: b.id, amount: -b.balance });
-    } else if (b.balance > 0) {
-      creditors.push({ person: b.id, amount: b.balance });
+  rawBalances.forEach((b) => {
+    if (b.amount < 0) {
+      debtors.push({ person: b.person, amount: -b.amount });
+    } else if (b.amount > 0) {
+      creditors.push({ person: b.person, amount: b.amount });
     }
   });
 
   debtors.sort((a, b) => b.amount - a.amount);
   creditors.sort((a, b) => b.amount - a.amount);
 
-  const transactions = [];
+  const transactions: { from: any; to: any; amount: number }[] = [];
 
   while (debtors.length > 0 && creditors.length > 0) {
     const debtor = debtors[0];
     const creditor = creditors[0];
-    const transactionAmount = Math.min(debtor.amount, creditor.amount);
+    const transactionAmount = Math.round(Math.min(debtor.amount, creditor.amount) * 100) / 100;
 
     transactions.push({
       from: debtor.person,
@@ -248,4 +271,60 @@ export const getSettlements = async (groupId: string) => {
     if (creditor.amount < 0.01) creditors.shift();
   }
   return transactions;
+};
+
+/** Record that a debt has been paid between two people in a group */
+export const recordSettlement = async (
+  groupId: string,
+  fromPersonId: string,
+  toPersonId: string,
+  amount: number,
+  note?: string
+) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
+  try {
+    const group = await Group.findById(groupId).session(session);
+    if (!group) throw new Error("Group not found.");
+
+    const memberIds = group.members.map((id) => id.toString());
+    if (!memberIds.includes(fromPersonId) || !memberIds.includes(toPersonId)) {
+      throw new Error("Both people must be members of this group.");
+    }
+
+    if (amount <= 0) throw new Error("Settlement amount must be greater than zero.");
+
+    // from pays to → from balance goes up (less owed), to balance goes down
+    await updateBalance(fromPersonId, groupId, amount, session);
+    await updateBalance(toPersonId, groupId, -amount, session);
+
+    const settlement = await Settlement.create(
+      [{
+        group: groupId,
+        from: fromPersonId,
+        to: toPersonId,
+        amount,
+        note,
+      }],
+      { session }
+    );
+
+    await session.commitTransaction();
+    return settlement[0];
+  } catch (error) {
+    await session.abortTransaction();
+    throw error;
+  } finally {
+    session.endSession();
+  }
+};
+
+/** Get all recorded settlement payments for a group */
+export const getSettlementHistory = async (groupId: string) => {
+  return Settlement.find({ group: groupId })
+    .populate('from', 'name email')
+    .populate('to', 'name email')
+    .sort({ settledAt: -1 })
+    .lean();
 };
