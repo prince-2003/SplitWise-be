@@ -6,6 +6,7 @@ import {
   createGroupHandler,
   getGroupHandler,
   getInviteSecretHandler,
+  kickMemberHandler,
   listMyDevicesHandler,
   recoverMemberDeviceHandler,
   revokeMyDeviceHandler,
@@ -13,8 +14,11 @@ import {
 } from "@/controllers/group";
 import {
   createAccountLinkHandler,
+  listAccountDevicesHandler,
   listPendingDeviceApprovalsHandler,
   respondToDeviceApprovalHandler,
+  revokeAccountDeviceHandler,
+  unlockInvitedGroupsHandler,
 } from "@/controllers/deviceAuth";
 import { updateMyNameHandler } from "@/controllers/user";
 import { verifyDeviceSignature, verifyGroupSecret } from "@/middleware/auth";
@@ -118,7 +122,31 @@ groupRouter.post(
   recoverMemberDeviceHandler
 );
 
-// Account-wide device approval & link (authenticated via any verified group ECDSA key)
+// Group Owner Kick: remove a settled member from the group
+groupRouter.delete(
+  '/:groupId/members/:personId',
+  validateObjectIdParams('groupId', 'personId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  kickMemberHandler
+);
+
+// Account-wide device approval, device list/revoke & account-link (authenticated via any verified group ECDSA key)
+groupRouter.get(
+  '/:groupId/device-auth/devices',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  listAccountDevicesHandler
+);
+
+groupRouter.delete(
+  '/:groupId/device-auth/devices/:kid',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  revokeAccountDeviceHandler
+);
 groupRouter.get(
   '/:groupId/device-auth/pending',
   validateObjectIdParams('groupId'),
@@ -141,6 +169,14 @@ groupRouter.post(
   verifyGroupSecret,
   verifyDeviceSignature,
   createAccountLinkHandler
+);
+
+groupRouter.post(
+  '/:groupId/device-auth/unlock-invited',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  unlockInvitedGroupsHandler
 );
 
 export default groupRouter;

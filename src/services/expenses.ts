@@ -26,7 +26,7 @@ const updateBalance = async (
   );
 };
 
-const runInTransaction = async <T>(
+export const runInTransaction = async <T>(
   fn: (session: mongoose.ClientSession) => Promise<T>
 ): Promise<T> => {
   const maxAttempts = 4;

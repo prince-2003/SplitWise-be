@@ -28,8 +28,18 @@ function validatePublicKeyJwk(publicKeyJwk: Record<string, any>) {
     y: publicKeyJwk.y,
     ext: true,
   };
-  const kid = sha256Hex(`${safeJwk.x}.${safeJwk.y}`).slice(0, 16);
+  const kid = sha256Hex(`${safeJwk.x}:${safeJwk.y}`).slice(0, 16);
   return { safeJwk, kid };
+}
+
+function getAllKidsForJwk(jwk: Record<string, any>, storedKid?: string): string[] {
+  const kids = new Set<string>();
+  if (storedKid) kids.add(storedKid);
+  if (jwk?.x && jwk?.y) {
+    kids.add(sha256Hex(`${jwk.x}:${jwk.y}`).slice(0, 16));
+    kids.add(sha256Hex(`${jwk.x}.${jwk.y}`).slice(0, 16));
+  }
+  return Array.from(kids);
 }
 
 /**
@@ -70,6 +80,7 @@ async function authorizeKeyAcrossAllGroups(
       keys.push({ kid, jwk: safeJwk, label, addedAt: new Date() } as any);
     }
     balanceDoc.publicKeys = keys as any;
+    balanceDoc.claimToken = null;
     balanceDoc.markModified("publicKeys");
     await balanceDoc.save();
     secrets.push({ groupId: gid, groupSecret: g.groupSecret });
@@ -259,4 +270,89 @@ export const completeAccountLink = async (
     person,
     groups,
   };
+};
+
+/** Unlocks all groups the verified member belongs to for this device's account key. */
+export const unlockInvitedGroups = async (
+  personId: string,
+  publicKeyJwk: Record<string, any>,
+  deviceLabel?: string
+) => {
+  const groups = await authorizeKeyAcrossAllGroups(
+    personId,
+    publicKeyJwk,
+    deviceLabel
+  );
+  return { groups };
+};
+
+/** Lists all unique linked devices across every group the user belongs to. */
+export const listAccountDevices = async (personId: string) => {
+  const balances = await Balance.find({ person: personId }).lean();
+  const byKid = new Map<
+    string,
+    { kid: string; legacyKid?: string; label: string; addedAt: string | null; groupCount: number }
+  >();
+
+  for (const b of balances) {
+    const entries: any[] = [
+      ...(Array.isArray(b.publicKeys) ? b.publicKeys : []),
+      ...(b.publicKeyJwk ? [{ jwk: b.publicKeyJwk, label: "Legacy device" }] : []),
+    ];
+    const seenInGroup = new Set<string>();
+    for (const e of entries) {
+      const jwk = e.jwk || e;
+      if (!jwk?.x || !jwk?.y) continue;
+      const canonicalKid = sha256Hex(`${jwk.x}:${jwk.y}`).slice(0, 16);
+      if (seenInGroup.has(canonicalKid)) continue;
+      seenInGroup.add(canonicalKid);
+
+      const existing = byKid.get(canonicalKid);
+      if (existing) {
+        existing.groupCount += 1;
+        if (e.kid && e.kid !== canonicalKid) existing.legacyKid = e.kid;
+      } else {
+        byKid.set(canonicalKid, {
+          kid: canonicalKid,
+          ...(e.kid && e.kid !== canonicalKid ? { legacyKid: e.kid } : {}),
+          label: e.label || "Linked device",
+          addedAt: e.addedAt ? new Date(e.addedAt).toISOString() : null,
+          groupCount: 1,
+        });
+      }
+    }
+  }
+
+  return Array.from(byKid.values());
+};
+
+/** Revokes a device key by kid across ALL groups the user belongs to. */
+export const revokeAccountDevice = async (personId: string, kid: string) => {
+  const balances = await Balance.find({ person: personId });
+  let removedCount = 0;
+
+  for (const balance of balances) {
+    const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
+    const filtered = existing.filter((e: any) => {
+      const jwk = e.jwk || e;
+      return !getAllKidsForJwk(jwk, e.kid).includes(kid);
+    });
+
+    let clearLegacy = false;
+    if (balance.publicKeyJwk && getAllKidsForJwk(balance.publicKeyJwk).includes(kid)) {
+      clearLegacy = true;
+    }
+
+    if (filtered.length !== existing.length || clearLegacy) {
+      balance.publicKeys = filtered;
+      if (clearLegacy) balance.publicKeyJwk = null;
+      balance.markModified("publicKeys");
+      await balance.save();
+      removedCount += 1;
+    }
+  }
+
+  if (removedCount === 0) {
+    throw new Error("Device not found.");
+  }
 };

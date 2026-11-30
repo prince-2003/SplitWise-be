@@ -3,9 +3,12 @@ import {
   completeAccountLink,
   createAccountLink,
   getDeviceApprovalStatus,
+  listAccountDevices,
   listPendingDeviceApprovals,
   requestDeviceApproval,
   respondToDeviceApproval,
+  revokeAccountDevice,
+  unlockInvitedGroups,
 } from "@/services/deviceAuth";
 
 type AuthedReq = Request & { verifiedPersonId?: string };
@@ -83,6 +86,51 @@ export const completeAccountLinkHandler = async (req: Request, res: Response) =>
     }
     const result = await completeAccountLink(
       accountLinkToken,
+      publicKeyJwk,
+      deviceLabel
+    );
+    res.status(200).json(result);
+  } catch (err) {
+    res.status(400).json({ message: (err as Error).message });
+  }
+};
+
+export const listAccountDevicesHandler = async (
+  _req: Request,
+  res: Response
+) => {
+  try {
+    const devices = await listAccountDevices(res.locals.verifiedPersonId);
+    res.status(200).json(devices);
+  } catch (err) {
+    res.status(400).json({ message: (err as Error).message });
+  }
+};
+
+export const revokeAccountDeviceHandler = async (
+  req: Request,
+  res: Response
+) => {
+  try {
+    const { kid } = req.params;
+    await revokeAccountDevice(res.locals.verifiedPersonId, kid);
+    res.status(204).send();
+  } catch (err) {
+    res.status(404).json({ message: (err as Error).message });
+  }
+};
+
+export const unlockInvitedGroupsHandler = async (
+  req: Request,
+  res: Response
+) => {
+  try {
+    const { publicKeyJwk, deviceLabel } = req.body || {};
+    if (!publicKeyJwk) {
+      return res.status(400).json({ message: "publicKeyJwk is required." });
+    }
+    const result = await unlockInvitedGroups(
+      res.locals.verifiedPersonId,
       publicKeyJwk,
       deviceLabel
     );

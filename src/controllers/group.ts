@@ -11,6 +11,7 @@ import {
   listMyDevices,
   revokeMyDevice,
   createMemberRecoveryToken,
+  kickMember,
 } from '@/services/group';
 import { saveIdempotencyResult } from '@/middleware/auth';
 
@@ -199,6 +200,22 @@ export const recoverMemberDeviceHandler = async (req: Request, res: Response) =>
     const result = await createMemberRecoveryToken(groupId, verifiedPersonId, personId);
     await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result);
     return res.status(200).json(result);
+  } catch (error) {
+    if (error instanceof Error) {
+      const status = error.message.includes('Only the group owner') ? 403 : 400;
+      return res.status(status).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const kickMemberHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, personId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    await kickMember(groupId, verifiedPersonId, personId);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null);
+    return res.status(204).send();
   } catch (error) {
     if (error instanceof Error) {
       const status = error.message.includes('Only the group owner') ? 403 : 400;

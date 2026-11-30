@@ -2,6 +2,7 @@ import { Group } from "@/models/group";
 import { Balance } from "@/models/balance";
 import { Person, IPerson } from "@/models/user";
 import { generateToken, sha256Hex } from "@/utils/crypto";
+import { runInTransaction } from "@/services/expenses";
 import { randomUUID } from "crypto";
 
 function computeKid(jwk: Record<string, any>): string {
@@ -331,15 +332,22 @@ export const revokeMyDevice = async (groupId: string, personId: string, kid: str
   if (!balance) throw new Error("Member balance record not found.");
 
   const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
+  const matchesKid = (jwk: Record<string, any>, storedKid?: string) => {
+    if (storedKid === kid) return true;
+    if (!jwk?.x || !jwk?.y) return false;
+    return (
+      computeKid(jwk) === kid ||
+      sha256Hex(`${jwk.x}.${jwk.y}`).slice(0, 16) === kid
+    );
+  };
   const filtered = existing.filter((e: any) => {
     const jwk = e.jwk || e;
-    const entryKid = e.kid || computeKid(jwk);
-    return entryKid !== kid;
+    return !matchesKid(jwk, e.kid);
   });
 
   // Also clear legacy publicKeyJwk if its kid matches
   let clearLegacy = false;
-  if (balance.publicKeyJwk && computeKid(balance.publicKeyJwk) === kid) {
+  if (balance.publicKeyJwk && matchesKid(balance.publicKeyJwk)) {
     clearLegacy = true;
   }
 
@@ -349,7 +357,55 @@ export const revokeMyDevice = async (groupId: string, personId: string, kid: str
 
   balance.publicKeys = filtered;
   if (clearLegacy) balance.publicKeyJwk = null;
+  balance.markModified("publicKeys");
   await balance.save();
+};
+
+/**
+ * Group Owner Kick: Removes a member from the group if their net balance is settled (0).
+ * Keeps historical expenses intact for audit and revokes all of the removed member's device keys.
+ */
+export const kickMember = async (
+  groupId: string,
+  ownerPersonId: string,
+  targetPersonId: string
+): Promise<void> => {
+  await runInTransaction(async (session) => {
+    const group = await Group.findById(groupId).session(session);
+    if (!group) throw new Error("Group not found.");
+
+    const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
+    if (effectiveOwner !== ownerPersonId) {
+      throw new Error("Only the group owner can remove members.");
+    }
+
+    if (targetPersonId === ownerPersonId) {
+      throw new Error("The group owner cannot remove themselves.");
+    }
+
+    const isMember = group.members.some((m) => m.toString() === targetPersonId);
+    if (!isMember) {
+      throw new Error("Target person is not a member of this group.");
+    }
+
+    const balance = await Balance.findOne({ group: groupId, person: targetPersonId }).session(session);
+    if (balance && Math.abs(balance.amount || 0) >= 0.01) {
+      throw new Error("Cannot remove a member with an unsettled balance. Please settle up first.");
+    }
+
+    group.members = group.members.filter((m) => m.toString() !== targetPersonId);
+    await group.save({ session });
+
+    if (balance) {
+      balance.publicKeys = [];
+      balance.publicKeyJwk = null;
+      balance.claimToken = null;
+      balance.deviceLinkToken = null;
+      balance.deviceLinkExpiresAt = null;
+      balance.markModified("publicKeys");
+      await balance.save({ session });
+    }
+  });
 };
 
 /**
