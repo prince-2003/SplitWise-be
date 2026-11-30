@@ -26,16 +26,44 @@ const updateBalance = async (
   );
 };
 
+const runInTransaction = async <T>(
+  fn: (session: mongoose.ClientSession) => Promise<T>
+): Promise<T> => {
+  const maxAttempts = 4;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const session = await mongoose.startSession();
+    session.startTransaction();
+    try {
+      const result = await fn(session);
+      await session.commitTransaction();
+      return result;
+    } catch (error: any) {
+      if (session.inTransaction()) {
+        await session.abortTransaction().catch(() => {});
+      }
+      const isTransient =
+        error?.hasErrorLabel?.("TransientTransactionError") ||
+        error?.errorLabels?.includes?.("TransientTransactionError") ||
+        /Write conflict/i.test(error?.message || "");
+      if (isTransient && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 40 * attempt));
+        continue;
+      }
+      throw error;
+    } finally {
+      await session.endSession();
+    }
+  }
+  throw new Error("Transaction failed after retries.");
+};
+
 export const addExpenseToGroup = async (
   groupId: string,
   expenseData: Partial<IExpense>
 ): Promise<IExpense> => {
   const { description, amount, paid_by, split_details } = expenseData;
 
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
+  return runInTransaction(async (session) => {
     const totalSplit = split_details!.reduce(
       (sum: number, split: ISplitDetail) => sum + split.share,
       0
@@ -72,14 +100,8 @@ export const addExpenseToGroup = async (
     for (const split of split_details!) {
       await updateBalance(split.id.toString(), groupId, -split.share, session);
     }
-    await session.commitTransaction();
     return newExpense;
-  } catch (error) {
-    await session.abortTransaction();
-    throw error;
-  } finally {
-    session.endSession();
-  }
+  });
 };
 
 export const getExpensesForGroup = async (groupId: string): Promise<any[]> => {
@@ -104,10 +126,7 @@ export const deleteExpenseFromGroup = async (
   expenseId: string,
   verifiedPersonId: string
 ): Promise<void> => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
+  return runInTransaction(async (session) => {
     const expense = await Expense.findById(expenseId).session(session);
     if (!expense || expense.deletedAt) {
       throw new Error("Expense not found.");
@@ -133,14 +152,7 @@ export const deleteExpenseFromGroup = async (
       { deletedAt: new Date(), deletedBy: verifiedPersonId },
       { session }
     );
-
-    await session.commitTransaction();
-  } catch (error) {
-    await session.abortTransaction();
-    throw error;
-  } finally {
-    session.endSession();
-  }
+  });
 };
 
 export const updateExpenseInGroup = async (
@@ -149,10 +161,7 @@ export const updateExpenseInGroup = async (
   verifiedPersonId: string,
   expectedVersion?: number
 ): Promise<IExpense> => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
+  return runInTransaction(async (session) => {
     const oldExpense = await Expense.findById(expenseId).session(session);
     if (!oldExpense) {
       throw new Error("Expense not found to update.");
@@ -245,14 +254,8 @@ export const updateExpenseInGroup = async (
       { new: true, session }
     );
 
-    await session.commitTransaction();
     return updatedExpense!;
-  } catch (error) {
-    await session.abortTransaction();
-    throw error;
-  } finally {
-    session.endSession();
-  }
+  });
 };
 
 export const getBalances = async (groupId: string) => {
@@ -319,10 +322,7 @@ export const recordSettlement = async (
   amount: number,
   note?: string
 ) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
+  return runInTransaction(async (session) => {
     const group = await Group.findById(groupId).session(session);
     if (!group) throw new Error("Group not found.");
 
@@ -357,14 +357,8 @@ export const recordSettlement = async (
       { session }
     );
 
-    await session.commitTransaction();
     return settlement[0];
-  } catch (error) {
-    await session.abortTransaction();
-    throw error;
-  } finally {
-    session.endSession();
-  }
+  });
 };
 
 /** Get all recorded settlement payments for a group */
