@@ -3,6 +3,10 @@ import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Group } from "@/models/group";
 import { Person } from "@/models/user";
 import { generateToken, sha256Hex } from "@/utils/crypto";
+import {
+  notifyApprovalResolved,
+  notifyNewApprovalRequest,
+} from "@/ws/deviceAuthWs";
 
 const TTL_MS = 5 * 60 * 1000;
 const MAX_DEVICES = 5;
@@ -104,9 +108,16 @@ export const requestDeviceApproval = async (
     expiresAt: { $gt: new Date() },
   });
   if (existing) {
+    const reqId = (existing._id as any).toString();
+    notifyNewApprovalRequest(personId, {
+      _id: reqId,
+      code: existing.code!,
+      deviceLabel: existing.deviceLabel,
+      createdAt: ((existing as any).createdAt || new Date()).toISOString(),
+    });
     return {
       requiresApproval: true,
-      requestId: (existing._id as any).toString(),
+      requestId: reqId,
       code: existing.code,
     };
   }
@@ -123,9 +134,17 @@ export const requestDeviceApproval = async (
     expiresAt: new Date(Date.now() + TTL_MS),
   });
 
+  const reqId = (reqDoc._id as any).toString();
+  notifyNewApprovalRequest(personId, {
+    _id: reqId,
+    code,
+    deviceLabel: reqDoc.deviceLabel,
+    createdAt: ((reqDoc as any).createdAt || new Date()).toISOString(),
+  });
+
   return {
     requiresApproval: true,
-    requestId: (reqDoc._id as any).toString(),
+    requestId: reqId,
     code,
   };
 };
@@ -177,6 +196,7 @@ export const respondToDeviceApproval = async (
   if (action === "deny") {
     doc.status = "denied";
     await doc.save();
+    notifyApprovalResolved(requestId, { status: "denied" });
     return { status: "denied" as const };
   }
 
@@ -188,6 +208,7 @@ export const respondToDeviceApproval = async (
   doc.status = "approved";
   doc.approvedGroupSecrets = secrets;
   await doc.save();
+  notifyApprovalResolved(requestId, { status: "approved", groups: secrets });
   return { status: "approved" as const, groupCount: secrets.length };
 };
 

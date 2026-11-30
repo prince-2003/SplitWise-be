@@ -1,4 +1,5 @@
 import express, { Request, Response } from "express";
+import http from "http";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
@@ -7,6 +8,7 @@ import dns from "dns";
 import expenseRouter from "@routers/expense";
 import groupRouter from "@routers/group";
 import userRouter from "@routers/user";
+import { initDeviceAuthWs } from "@/ws/deviceAuthWs";
 import dotenv from "dotenv";
 
 dotenv.config();
@@ -95,6 +97,9 @@ app.get("/", (_req: Request, res: Response) => {
   res.send("Welcome, to SplitWiser!");
 });
 
-app.listen(PORT, () => {
+const server = http.createServer(app);
+initDeviceAuthWs(server);
+
+server.listen(PORT, () => {
   console.log(`Server is running on http://localhost:${PORT}`);
 });
