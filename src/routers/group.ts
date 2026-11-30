@@ -11,6 +11,11 @@ import {
   revokeMyDeviceHandler,
   rotateInviteSecretHandler,
 } from "@/controllers/group";
+import {
+  createAccountLinkHandler,
+  listPendingDeviceApprovalsHandler,
+  respondToDeviceApprovalHandler,
+} from "@/controllers/deviceAuth";
 import { updateMyNameHandler } from "@/controllers/user";
 import { verifyDeviceSignature, verifyGroupSecret } from "@/middleware/auth";
 import {
@@ -111,6 +116,31 @@ groupRouter.post(
   verifyGroupSecret,
   verifyDeviceSignature,
   recoverMemberDeviceHandler
+);
+
+// Account-wide device approval & link (authenticated via any verified group ECDSA key)
+groupRouter.get(
+  '/:groupId/device-auth/pending',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  listPendingDeviceApprovalsHandler
+);
+
+groupRouter.post(
+  '/:groupId/device-auth/:requestId/respond',
+  validateObjectIdParams('groupId', 'requestId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  respondToDeviceApprovalHandler
+);
+
+groupRouter.post(
+  '/:groupId/device-auth/account-link',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  createAccountLinkHandler
 );
 
 export default groupRouter;
