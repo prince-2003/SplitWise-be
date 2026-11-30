@@ -98,14 +98,36 @@ export const getGroupById = async (groupId: string) => {
 };
 
 export const addMember = async (groupId: string, memberDetails: IPerson) => {
-  const person = await findOrCreatePerson(memberDetails);
-
   const existingGroup = await Group.findById(groupId)
-    .populate("members", "name")
+    .populate("members", "name email")
     .lean();
   if (!existingGroup) {
     throw new Error("Group not found.");
   }
+
+  const inputEmail = memberDetails.email?.trim().toLowerCase();
+  if (
+    inputEmail &&
+    existingGroup.members.some(
+      (m: any) => m.email?.trim().toLowerCase() === inputEmail
+    )
+  ) {
+    throw new Error("Person is already a member of this group.");
+  }
+
+  const inputName = memberDetails.name?.trim().toLowerCase();
+  if (
+    inputName &&
+    existingGroup.members.some(
+      (m: any) => m.name?.trim().toLowerCase() === inputName
+    )
+  ) {
+    throw new Error(
+      `A member named "${memberDetails.name.trim()}" is already in this group. Please use a distinct name.`
+    );
+  }
+
+  const person = await findOrCreatePerson(memberDetails);
 
   const alreadyMember = existingGroup.members.some(
     (m: any) => m._id.toString() === person._id!.toString()
