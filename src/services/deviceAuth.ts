@@ -96,7 +96,7 @@ export const requestDeviceApproval = async (
 ) => {
   const person = await Person.findOne({ email: email.trim().toLowerCase() }).lean();
   if (!person) {
-    return { requiresApproval: false };
+    return { requiresApproval: false, hasRegisteredDevices: false };
   }
 
   const personId = person._id.toString();
@@ -105,7 +105,7 @@ export const requestDeviceApproval = async (
     "publicKeys.0": { $exists: true },
   });
   if (!hasRegisteredDevice) {
-    return { requiresApproval: false };
+    return { requiresApproval: false, hasRegisteredDevices: false };
   }
 
   const { safeJwk, kid } = validatePublicKeyJwk(publicKeyJwk);
@@ -128,6 +128,7 @@ export const requestDeviceApproval = async (
     });
     return {
       requiresApproval: true,
+      hasRegisteredDevices: true,
       requestId: reqId,
       code: existing.code,
     };
@@ -155,6 +156,7 @@ export const requestDeviceApproval = async (
 
   return {
     requiresApproval: true,
+    hasRegisteredDevices: true,
     requestId: reqId,
     code,
   };
