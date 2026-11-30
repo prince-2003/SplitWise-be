@@ -1,269 +1,116 @@
-# Split App Backend
+# Splitr Backend (`SplitWise-be`)
 
-This is the backend server for the Split App, a powerful tool designed to help groups of people split expenses fairly and calculate who owes money to whom. The system is built with a robust, group-based architecture and features real-time balance updates for a fast and reliable user experience.
-
-This project is built with **Node.js**, **Express**, **TypeScript**, and **MongoDB** (with Mongoose).
-
-## ✨ Features
-
-- **Group Management:** Create dedicated groups for different purposes (e.g., "Goa Trip," "Roommate Rent") and add members.
-- **Expense Tracking:** Add, update, and delete expenses within a specific group, ensuring costs are correctly allocated.
-- **Real-Time Balance Calculation:** Balances are pre-calculated and updated instantly with every transaction. This means fetching who owes what is incredibly fast.
-- **Simplified Settlements:** Automatically calculates the most efficient payment plan to settle all debts within a group, minimizing the number of transactions required.
-- **Transactional Integrity:** Leverages MongoDB transactions to ensure that complex operations (like adding an expense and updating multiple balances) are atomic—either every step succeeds, or the entire operation is rolled back, preventing data inconsistency.
+Backend API server for **Splitr**, an offline-first expense splitting and group ledger platform built with **Node.js**, **Express 5**, **TypeScript**, **MongoDB (Mongoose)**, **Zod**, and **WebCrypto ECDSA P-256** device authentication.
 
 ---
 
-## 🏛️ Architectural Approach: Pre-Calculated Balances
+## Key Features
 
-To ensure a highly performant API, this backend uses a **pre-calculated balance** strategy instead of calculating totals on-demand.
-
-When an expense is created, updated, or deleted, the system does not just modify the expense entry. It also instantly updates a dedicated `Balances` collection that tracks each person's financial state within each group. All of these database operations are wrapped in a **MongoDB transaction**. This guarantees that the user's balance is always accurate and in sync with the expense history.
-
-This design makes reading balance and settlement data extremely fast, as it's a direct data lookup rather than a heavy computation.
+- **Group & 1-on-1 Direct Ledgers:** Create multi-member groups or 2-person direct ledgers with invite secrets (`groupSecret`) and one-time member `?claim=` tokens.
+- **Cryptographic Device Auth (ECDSA P-256):** Every write operation requires a valid `x-group-secret` plus an ECDSA P-256 signature (`x-person-id`, `x-nonce`, `x-signature`) verified against the member's registered device keys (up to 5 linked devices per member per group).
+- **Multi-Device Linking & Owner Recovery:** Issue 5-minute single-use device link tokens (`?link=`) for secondary devices, list/revoke linked devices, and allow group owners to issue recovery links for members who lost all devices.
+- **Pre-Calculated Balances & Simplified Settlements:** Maintains per-group `Balance` documents atomically inside **MongoDB transactions** and computes minimum-transfer debt simplification.
+- **Offline Sync & Conflict Protection:**
+  - `Idempotency-Key` support on writes to prevent duplicate expenses when offline queues flush.
+  - Optimistic concurrency (`version` field) returning `409 Conflict` when editing a stale or deleted expense.
+  - Soft-deleted expenses (`deletedAt`, `deletedBy`) so offline edits detect deletions cleanly.
+- **Security Hardening:** `helmet` headers, `express-rate-limit` (global + strict creation limits on `POST /groups` and `POST /users`), Zod body/param validation, case-insensitive duplicate member-name prevention per group, and ownership checks (`403`) preventing spoofing or editing/deleting another member's expense.
 
 ---
 
-## 🚀 Local Development Setup
+## Project Structure
 
-Follow these steps to get the project running on your local machine.
+```text
+src/
+├── controllers/
+│   ├── expenses.ts        # Expense, balance, and settlement handlers
+│   ├── group.ts           # Group, invite, device-link, and recovery handlers
+│   └── user.ts            # User lookup/creation, groups list, self-rename
+├── middleware/
+│   ├── auth.ts            # verifyGroupSecret + verifyDeviceSignature (ECDSA + nonce)
+│   └── validate.ts        # Zod schemas & ObjectId param guards
+├── models/
+│   ├── balance.ts         # Member balances + registered publicKeys[] (max 5)
+│   ├── expenses.ts        # Versioned expenses with soft-delete metadata
+│   ├── group.ts           # Groups with owner & rotatable groupSecret
+│   ├── idempotency.ts     # Idempotency-Key deduplication records
+│   ├── settlement.ts      # Recorded settlement transfers
+│   └── user.ts            # Person records
+├── routers/
+│   ├── expense.ts         # /groups/:groupId/{expenses,balances,settlements}
+│   ├── group.ts           # /groups/*
+│   └── user.ts            # /users/*
+├── services/              # Transactional business logic
+├── utils/crypto.ts        # ECDSA P-256 JWK verification & token hashing
+└── index.ts               # Express app, CORS, rate limiters, MongoDB bootstrap
+```
+
+---
+
+## Local Development Setup
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/en/) (v18 or later recommended)
-- [npm](https://www.npmjs.com/) or [yarn](https://yarnpkg.com/)
-- A running [MongoDB](https://www.mongodb.com/) instance (local or a free Atlas account)
+- **Node.js** v18+ (v20+ recommended)
+- **MongoDB** (local or MongoDB Atlas)
 
-### Installation & Setup
+### Setup
 
-1.  **Clone the repository:**
+1. **Clone & install:**
+   ```bash
+   git clone https://github.com/prince-2003/SplitWise-be.git
+   cd DevDynamics
+   npm install
+   ```
 
-    ```bash
-    git clone https://github.com/prince-2003/SplitWise-be.git
-    cd SplitWise-be
-    ```
+2. **Configure `.env`:**
+   ```env
+   MONGODB_URI=your_mongodb_connection_string
+   PORT=3000
+   CORS_ORIGINS=http://localhost:5173,https://dev-dynamics-fe.vercel.app
+   ```
 
-2.  **Install dependencies:**
+3. **Run:**
+   ```bash
+   # Development (ts-node + nodemon)
+   npm run dev
 
-    ```bash
-    npm install
-    ```
-
-3.  **Create an environment file:**
-    Create a `.env` file in the root of the project and add the necessary environment variables.
-
-    ```
-    # .env.example
-    DATABASE_URI=your_mongodb_connection_string
-    PORT=3000
-    ```
-
-4.  **Run the application:**
-
-    - For development with live reloading:
-      ```bash
-      npm run dev
-      ```
-    - For a production build:
-      ```bash
-      npm run build
-      npm run start
-      ```
-
-The server will start on the port you specified (e.g., `http://localhost:3000`).
+   # Production build & start
+   npm run build
+   npm run start
+   ```
 
 ---
 
-## 📖 API Documentation
+## API Overview
 
-The server provides the following endpoints:
+### Health & Users
+- `GET /health` — Health check (`200 OK`)
+- `POST /users` — Create or find user by `{ name, email }`
+- `GET /users/:userId/groups` — List groups for a user
 
-### Health Check
+### Groups, Invites & Devices (`/groups`)
+- `POST /groups` — Create a group (returns `group`, `groupSecret`, `claimTokens`)
+- `GET /groups/:groupId` — Get group details *(requires `x-group-secret`)*
+- `POST /groups/:groupId/members` — Add member and issue one-time `claimToken` *(requires `x-group-secret`)*
+- `POST /groups/:groupId/claim` — Register device ECDSA public key using `claimToken` *(requires `x-group-secret`)*
+- `PATCH /groups/:groupId/me` — Self-rename display name *(requires `x-group-secret` + ECDSA signature)*
+- `GET /groups/:groupId/invite` — Fetch current invite secret *(requires `x-group-secret` + ECDSA signature)*
+- `POST /groups/:groupId/invite/rotate` — Reset `groupSecret` and invalidate old invite links *(requires `x-group-secret` + ECDSA signature)*
+- `POST /groups/:groupId/devices/link` — Generate 5-minute single-use `?link=` token for another device
+- `POST /groups/:groupId/devices/complete` — Complete device linking with `?link=` token + new public key
+- `GET /groups/:groupId/devices` — List your linked devices (`kid`, `label`, `addedAt`)
+- `DELETE /groups/:groupId/devices/:kid` — Revoke a linked device
+- `POST /groups/:groupId/recover` — Owner-issued 5-minute recovery link for a member who lost all devices
 
-#### `GET /health`
+### Expenses, Balances & Settlements (`/groups/:groupId`)
+All reads require `x-group-secret`; all writes require `x-group-secret` + ECDSA signature headers (`x-person-id`, `x-nonce`, `x-signature`).
 
-Returns server status.
-
-- **Success Response:** `"OK"`
-
-### Groups
-
-#### `POST /groups`
-
-Creates a new group and adds its initial members.
-
-- **Request Body:**
-  ```json
-  {
-    "name": "Apartment Rent",
-    "members": [
-      { "name": "Shantanu", "email": "shantanu@example.com" },
-      { "name": "Sanket", "email": "sanket@example.com" }
-    ]
-  }
-  ```
-
-#### `GET /groups/:patientID`
-
-Gets a group by patient/person ID.
-
-#### `POST /groups/:groupId/members`
-
-Adds a new member to an existing group.
-
-- **Request Body:**
-  ```json
-  {
-    "name": "New Member",
-    "email": "newmember@example.com"
-  }
-  ```
-
-### Expenses
-
-All expense routes are nested under a group: `/groups/:groupId/expenses`
-
-#### `POST /groups/:groupId/expenses`
-
-Adds a new expense to a specific group.
-
-- **Request Body:**
-  ```json
-  {
-    "description": "Monthly Rent",
-    "amount": 30000,
-    "paid_by": "person_id_of_sanket",
-    "split_details": [
-      { "id": "person_id_of_sanket", "share": 15000 },
-      { "id": "person_id_of_shantanu", "share": 15000 }
-    ]
-  }
-  ```
-
-#### `GET /groups/:groupId/expenses`
-
-Gets all expenses for a specific group.
-
-- **Success Response:**
-  ```json
-  [
-    {
-      "_id": "expense_id",
-      "description": "Monthly Rent",
-      "amount": 30000,
-      "paid_by": {
-        "_id": "...",
-        "name": "Sanket",
-        "email": "sanket@example.com"
-      },
-      "split_details": [
-        { "id": "person_id_of_sanket", "name": "Sanket", "share": 15000 },
-        { "id": "person_id_of_shantanu", "name": "Shantanu", "share": 15000 }
-      ]
-    }
-  ]
-  ```
-
-#### `PUT /groups/:groupId/expenses/:expenseId`
-
-Updates an existing expense.
-
-#### `DELETE /groups/:groupId/expenses/:expenseId`
-
-Deletes an expense.
-
-#### `GET /groups/:groupId/balances`
-
-Gets the current balance for every member in the group.
-
-- **Success Response:**
-  ```json
-  [
-    {
-      "person": {
-        "_id": "...",
-        "name": "Sanket",
-        "email": "sanket@example.com"
-      },
-      "balance": 15000
-    },
-    {
-      "person": {
-        "_id": "...",
-        "name": "Shantanu",
-        "email": "shantanu@example.com"
-      },
-      "balance": -15000
-    }
-  ]
-  ```
-
-#### `GET /groups/:groupId/settlements`
-
-Calculates the simplified payment plan to settle all debts in the group.
-
-- **Success Response:**
-  ```json
-  [
-    {
-      "from": { "name": "Shantanu", "email": "shantanu@example.com" },
-      "to": { "name": "Sanket", "email": "sanket@example.com" },
-      "amount": 15000
-    }
-  ]
-  ```
-
-### Users
-
-#### `GET /users`
-
-Gets all people/users in the system.
-
-#### `POST /users`
-
-Creates a new person/user.
-
-- **Request Body:**
-  ```json
-  {
-    "name": "John Doe",
-    "email": "john@example.com"
-  }
-  ```
-
-#### `GET /users/:personId`
-
-Gets a specific person's details, including all groups and balances they are associated with.
-
-- **Success Response:**
-  ```json
-  {
-    "_id": "...",
-    "name": "Shantanu",
-    "email": "shantanu@example.com",
-    "balances": [
-      {
-        "group": { "_id": "...", "name": "Apartment Rent" },
-        "amount": -15000
-      }
-    ]
-  }
-  ```
-
----
-
-## 🗄️ Database Schema
-
-The application uses four main models:
-
-- **`Person`**: Stores user information (`name`, `email`).
-- **`Group`**: Stores group details (`name`) and a list of `members`.
-- **`Expense`**: Stores transaction details (`description`, `amount`, `paid_by`, `group`, `split_details`).
-- **`Balance`**: Stores the pre-calculated balance (`amount`) for a `person` within a `group`.
-
----
-
-## 💡 Known Limitations & Assumptions
-
-- **Assumption:** Within the context of this application, user emails are treated as unique identifiers.
-- **Limitation:** The system does not currently handle multi-currency transactions. All expenses are assumed to be in a single, Indian currency.
+- `GET /groups/:groupId/expenses` — List active expenses
+- `POST /groups/:groupId/expenses` — Create expense (supports `Idempotency-Key`)
+- `PUT /groups/:groupId/expenses/:expenseId` — Update expense (requires matching `version`; returns `409` on conflict)
+- `DELETE /groups/:groupId/expenses/:expenseId` — Soft-delete expense (creator only)
+- `GET /groups/:groupId/balances` — Pre-calculated member balances
+- `GET /groups/:groupId/settlements` — Simplified debt transfer suggestions
+- `GET /groups/:groupId/settlements/history` — Recorded settlement ledger
+- `POST /groups/:groupId/settlements` — Record a settlement transfer
