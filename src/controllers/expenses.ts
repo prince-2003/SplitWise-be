@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import {
   addExpenseToGroup,
+  ConflictError,
   getExpensesForGroup,
   getBalances,
   getSettlements,
@@ -9,9 +10,15 @@ import {
   recordSettlement,
   getSettlementHistory,
 } from "@/services/expenses";
-import { rotatePersonToken } from "@/middleware/auth";
+import { saveIdempotencyResult } from "@/middleware/auth";
 
 const handleError = (res: Response, error: unknown) => {
+  if (error instanceof ConflictError) {
+    return res.status(409).json({
+      message: error.message,
+      ...error.details,
+    });
+  }
   if (error instanceof Error) {
     if (error.message.includes("not found")) {
       return res.status(404).json({ message: error.message });
@@ -55,7 +62,7 @@ export const addExpenseHandler = async (req: Request, res: Response) => {
     };
 
     const newExpense = await addExpenseToGroup(groupId, expenseData);
-    await rotatePersonToken(res.locals.balanceId, res);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 201, newExpense);
     return res.status(201).json(newExpense);
   } catch (error) {
     return handleError(res, error);
@@ -94,14 +101,23 @@ export const getGroupSettlementsHandler = async (req: Request, res: Response) =>
 
 export const updateExpenseHandler = async (req: Request, res: Response) => {
   try {
-    const { expenseId } = req.params;
-    const { description, amount, paid_by, split_details } = req.body;
-    // verifiedPersonId is set by verifyPersonToken middleware — NOT from req.body
+    const { groupId, expenseId } = req.params;
+    const { description, amount, paid_by, split_details, expectedVersion } = req.body;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
 
-    const expenseData = { description, amount, paid_by, split_details };
-    const updatedExpense = await updateExpenseInGroup(expenseId, expenseData, verifiedPersonId);
-    await rotatePersonToken(res.locals.balanceId, res);
+    const expenseData = {
+      description,
+      amount,
+      paid_by: paid_by || verifiedPersonId,
+      split_details,
+    };
+    const updatedExpense = await updateExpenseInGroup(
+      expenseId,
+      expenseData,
+      verifiedPersonId,
+      expectedVersion
+    );
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, updatedExpense);
     return res.status(200).json(updatedExpense);
   } catch (error) {
     return handleError(res, error);
@@ -110,11 +126,10 @@ export const updateExpenseHandler = async (req: Request, res: Response) => {
 
 export const deleteExpenseHandler = async (req: Request, res: Response) => {
   try {
-    const { expenseId } = req.params;
-    // verifiedPersonId is set by verifyPersonToken middleware
+    const { groupId, expenseId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     await deleteExpenseFromGroup(expenseId, verifiedPersonId);
-    await rotatePersonToken(res.locals.balanceId, res);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null);
     return res.status(204).send();
   } catch (error) {
     return handleError(res, error);
@@ -125,7 +140,6 @@ export const recordSettlementHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
     const { to, amount, note } = req.body;
-    // The person paying is proven by their personToken in the middleware
     const verifiedPersonId: string = res.locals.verifiedPersonId;
 
     if (!to || !amount) {
@@ -136,7 +150,7 @@ export const recordSettlementHandler = async (req: Request, res: Response) => {
     }
 
     const settlement = await recordSettlement(groupId, verifiedPersonId, to, amount, note);
-    await rotatePersonToken(res.locals.balanceId, res);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 201, settlement);
     return res.status(201).json(settlement);
   } catch (error) {
     return handleError(res, error);

@@ -1,11 +1,11 @@
 import { Request, Response, NextFunction } from 'express';
 import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
-import { generateToken, hashToken, safeEqualHash } from '@/utils/crypto';
+import { IdempotencyRecord } from '@/models/idempotency';
+import { sha256Hex, verifyEcdsaSignature } from '@/utils/crypto';
 
 /**
  * Verifies the x-group-secret header matches the group's stored secret.
- * Attach this to any route that modifies a group (expenses, members, settlements).
  */
 export const verifyGroupSecret = async (
   req: Request,
@@ -47,57 +47,105 @@ export const verifyGroupSecret = async (
 };
 
 /**
- * Verifies the x-person-token header by hashing it with SHA-256 and comparing
- * against Balance.personTokenHash (the plaintext token is never stored in DB).
+ * Verifies a stateless ECDSA P-256 device signature + unique nonce (Idempotency-Key).
+ *
+ * Headers required:
+ *   x-person-id: Member's ObjectId
+ *   x-nonce: Unique UUID per mutation (acts as replay guard + idempotency key)
+ *   x-signature: Base64 ECDSA P-256 SHA-256 signature of `${METHOD}:${baseUrl}${path}:${nonce}:${sha256(rawBody)}`
  */
-export const verifyPersonToken = async (
+export const verifyDeviceSignature = async (
   req: Request,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
     const groupId = req.params.groupId;
-    const token = req.headers['x-person-token'] as string | undefined;
+    const personId = req.headers['x-person-id'] as string | undefined;
+    const nonce = req.headers['x-nonce'] as string | undefined;
+    const signature = req.headers['x-signature'] as string | undefined;
 
-    if (!token) {
+    if (!personId || !nonce || !signature) {
       res.status(401).json({
-        message: 'Missing x-person-token header. Claim your one-time invite token first.',
+        message: 'Missing device auth headers (x-person-id, x-nonce, x-signature).',
       });
       return;
     }
 
-    const incomingHash = hashToken(token);
-    const balance = await Balance.findOne({
+    // 1. Check idempotency cache first (handles half-acked tunnel drops & blocks replays)
+    const existing = await IdempotencyRecord.findOne({
+      key: nonce,
       group: groupId,
-      personTokenHash: incomingHash,
+      person: personId,
     }).lean();
 
-    if (!balance || !balance.personTokenHash || !safeEqualHash(incomingHash, balance.personTokenHash)) {
-      res.status(403).json({ message: 'Invalid or already-rotated person token.' });
+    if (existing) {
+      if (existing.statusCode === 204) {
+        res.status(204).send();
+        return;
+      }
+      res.status(existing.statusCode).json(existing.responseBody);
       return;
     }
 
-    res.locals.verifiedPersonId = balance.person.toString();
-    res.locals.balanceId = balance._id.toString();
+    // 2. Load member's registered ECDSA public keys (supports { kid, jwk } and legacy raw JWK)
+    const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
+    const rawEntries = [
+      ...(Array.isArray(balance?.publicKeys) ? balance.publicKeys : []),
+      ...(balance?.publicKeyJwk ? [balance.publicKeyJwk] : []),
+    ];
+    const keys: Record<string, any>[] = rawEntries.map((entry: any) =>
+      entry && entry.jwk ? entry.jwk : entry
+    );
+
+    if (!balance || keys.length === 0) {
+      res.status(403).json({
+        message: 'Device public key not registered for this member. Claim your invite first.',
+      });
+      return;
+    }
+
+    // 3. Reconstruct canonical payload and verify against any authorized device key
+    const apiPath = `${req.baseUrl}${req.path}`.replace(/\/+$/, '') || '/';
+    const rawBody: Buffer = (req as any).rawBody ?? Buffer.from('');
+    const bodyHash = sha256Hex(rawBody);
+    const canonical = `${req.method.toUpperCase()}:${apiPath}:${nonce}:${bodyHash}`;
+
+    const ok = keys.some((k) => verifyEcdsaSignature(k, canonical, signature));
+    if (!ok) {
+      res.status(403).json({ message: 'Invalid ECDSA device signature.' });
+      return;
+    }
+
+    res.locals.verifiedPersonId = personId;
+    res.locals.idempotencyKey = nonce;
     next();
   } catch {
-    res.status(500).json({ message: 'Error verifying person token.' });
+    res.status(500).json({ message: 'Error verifying device signature.' });
   }
 };
 
 /**
- * Rotates the user's private personToken after a verified mutation,
- * storing only the new SHA-256 hash in DB and returning the new plaintext token
- * in the `x-next-person-token` response header.
+ * Persists the response of a verified mutation under its nonce (Idempotency-Key)
+ * so retries after network drops return the cached result instead of duplicating or failing.
  */
-export const rotatePersonToken = async (
-  balanceId: string | undefined,
-  res: Response
+export const saveIdempotencyResult = async (
+  groupId: string,
+  personId: string,
+  nonce: string | undefined,
+  statusCode: number,
+  responseBody: any
 ): Promise<void> => {
-  if (!balanceId) return;
-  const nextToken = generateToken();
-  await Balance.findByIdAndUpdate(balanceId, {
-    personTokenHash: hashToken(nextToken),
-  });
-  res.setHeader('x-next-person-token', nextToken);
+  if (!nonce) return;
+  try {
+    await IdempotencyRecord.create({
+      key: nonce,
+      group: groupId,
+      person: personId,
+      statusCode,
+      responseBody,
+    });
+  } catch {
+    // Ignore duplicate key race if concurrent retry arrived simultaneously
+  }
 };

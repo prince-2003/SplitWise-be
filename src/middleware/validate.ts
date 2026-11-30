@@ -1,0 +1,119 @@
+import { Request, Response, NextFunction } from 'express';
+import { z, ZodSchema } from 'zod';
+import mongoose from 'mongoose';
+
+const objectIdSchema = z
+  .string()
+  .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+    message: 'Invalid ID format.',
+  });
+
+export const validateObjectIdParams = (...paramNames: string[]) => {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    for (const name of paramNames) {
+      const val = req.params[name];
+      if (!val || !mongoose.Types.ObjectId.isValid(val)) {
+        res.status(400).json({ message: `Invalid ${name} format.` });
+        return;
+      }
+    }
+    next();
+  };
+};
+
+export const validateBody = (schema: ZodSchema) => {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      const path = firstIssue?.path?.join('.') || 'body';
+      res.status(400).json({
+        message: `${path}: ${firstIssue?.message || 'Invalid request payload.'}`,
+      });
+      return;
+    }
+    req.body = parsed.data;
+    next();
+  };
+};
+
+// ── Schemas ───────────────────────────────────────────────────────────────────
+
+export const createUserSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required.').max(80),
+  email: z.string().trim().toLowerCase().email('Valid email is required.'),
+});
+
+const GROUP_CATEGORIES = [
+  'trip', 'travel', 'vacation', 'rent', 'apartment', 'house',
+  'food', 'restaurant', 'groceries', 'shopping', 'party',
+  'entertainment', 'utilities', 'office', 'default',
+] as const;
+
+export const createGroupSchema = z.object({
+  name: z.string().trim().min(1, 'Group name is required.').max(100),
+  category: z.enum(GROUP_CATEGORIES).default('default'),
+  members: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(80),
+        email: z.string().trim().toLowerCase().email(),
+      })
+    )
+    .min(1, 'At least one member is required.')
+    .max(50),
+});
+
+export const addMemberSchema = z.object({
+  member: z.object({
+    name: z.string().trim().min(1, 'Member name is required.').max(80),
+    email: z.string().trim().toLowerCase().email('Valid member email is required.'),
+  }),
+});
+
+export const claimTokenSchema = z.object({
+  claimToken: z.string().trim().min(16, 'Invalid claimToken.'),
+  deviceLabel: z.string().trim().max(80).optional(),
+  publicKeyJwk: z.object({
+    kty: z.literal('EC'),
+    crv: z.literal('P-256'),
+    x: z.string().min(1),
+    y: z.string().min(1),
+  }).passthrough(),
+});
+
+export const expenseSchema = z.object({
+  description: z.string().trim().min(1, 'Description is required.').max(200),
+  amount: z.number().positive('Amount must be greater than 0.').max(10_000_000),
+  paid_by: objectIdSchema.optional(),
+  expectedVersion: z.number().int().positive().optional(),
+  split_details: z
+    .array(
+      z.object({
+        id: objectIdSchema,
+        share: z.number().nonnegative('Share cannot be negative.'),
+      })
+    )
+    .min(1, 'At least one split participant is required.'),
+});
+
+export const settlementSchema = z.object({
+  to: objectIdSchema,
+  amount: z.number().positive('Settlement amount must be greater than 0.').max(10_000_000),
+  note: z.string().trim().max(200).optional(),
+});
+
+export const renameMeSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required.').max(80),
+});
+
+export const completeDeviceLinkSchema = z.object({
+  linkToken: z.string().trim().min(16, 'Invalid linkToken.'),
+  deviceLabel: z.string().trim().max(80).optional(),
+  publicKeyJwk: z.object({
+    kty: z.literal('EC'),
+    crv: z.literal('P-256'),
+    x: z.string().min(1),
+    y: z.string().min(1),
+  }).passthrough(),
+});

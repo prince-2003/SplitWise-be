@@ -1,14 +1,14 @@
-import { createPersonHandler, getAllPeopleHandler, getGroupByPatientIdHandler, getPersonByIdHandler } from "@/controllers/user";
+import { createPersonHandler, getGroupByPatientIdHandler, getPersonByIdHandler } from "@/controllers/user";
+import { createUserSchema, validateBody, validateObjectIdParams } from "@/middleware/validate";
 import { Router } from "express";
 
 const userRouter = Router();
 
-userRouter.get('/', getAllPeopleHandler);
+// Note: GET /users (global user directory) is intentionally disabled to prevent email enumeration.
+userRouter.post('/', validateBody(createUserSchema), createPersonHandler);
 
-userRouter.post('/', createPersonHandler);
+userRouter.get('/:personId', validateObjectIdParams('personId'), getPersonByIdHandler);
 
-userRouter.get('/:personId', getPersonByIdHandler);
-
-userRouter.get('/:patientID/groups', getGroupByPatientIdHandler);
+userRouter.get('/:patientID/groups', validateObjectIdParams('patientID'), getGroupByPatientIdHandler);
 
 export default userRouter;

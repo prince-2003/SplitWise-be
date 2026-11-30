@@ -4,6 +4,15 @@ import { Balance } from "@/models/balance";
 import { Settlement } from "@/models/settlement";
 import mongoose from "mongoose";
 
+export class ConflictError extends Error {
+  details: Record<string, any>;
+  constructor(message: string, details: Record<string, any>) {
+    super(message);
+    this.name = "ConflictError";
+    this.details = details;
+  }
+}
+
 const updateBalance = async (
   personId: string | mongoose.Types.ObjectId,
   groupId: string | mongoose.Types.ObjectId,
@@ -74,9 +83,9 @@ export const addExpenseToGroup = async (
 };
 
 export const getExpensesForGroup = async (groupId: string): Promise<any[]> => {
-  const expenses = await Expense.find({ group: groupId })
-    .populate("paid_by", "name email")
-    .populate("split_details.id", "name email")
+  const expenses = await Expense.find({ group: groupId, deletedAt: null })
+    .populate("paid_by", "name")
+    .populate("split_details.id", "name")
     .lean();
 
   const transformedExpenses = expenses.map((expense) => ({
@@ -100,11 +109,10 @@ export const deleteExpenseFromGroup = async (
 
   try {
     const expense = await Expense.findById(expenseId).session(session);
-    if (!expense) {
+    if (!expense || expense.deletedAt) {
       throw new Error("Expense not found.");
     }
 
-    // Only the person who paid (and thus has a personToken in this group) can delete
     if (expense.paid_by.toString() !== verifiedPersonId) {
       throw new Error("Only the person who paid this expense can delete it.");
     }
@@ -119,7 +127,12 @@ export const deleteExpenseFromGroup = async (
         session
       );
     }
-    await Expense.findByIdAndDelete(expenseId).session(session);
+    // Soft delete (tombstone) so offline edits receive a 409 Conflict instead of a blind 404
+    await Expense.findByIdAndUpdate(
+      expenseId,
+      { deletedAt: new Date(), deletedBy: verifiedPersonId },
+      { session }
+    );
 
     await session.commitTransaction();
   } catch (error) {
@@ -133,7 +146,8 @@ export const deleteExpenseFromGroup = async (
 export const updateExpenseInGroup = async (
   expenseId: string,
   newExpenseData: Partial<IExpense>,
-  verifiedPersonId: string  // comes from x-person-token header, NOT req.body
+  verifiedPersonId: string,
+  expectedVersion?: number
 ): Promise<IExpense> => {
   const session = await mongoose.startSession();
   session.startTransaction();
@@ -142,6 +156,26 @@ export const updateExpenseInGroup = async (
     const oldExpense = await Expense.findById(expenseId).session(session);
     if (!oldExpense) {
       throw new Error("Expense not found to update.");
+    }
+
+    if (oldExpense.deletedAt) {
+      throw new ConflictError("This expense was deleted while you were offline.", {
+        reason: "deleted",
+        deletedAt: oldExpense.deletedAt,
+      });
+    }
+
+    if (
+      expectedVersion !== undefined &&
+      (oldExpense.version ?? 1) !== expectedVersion
+    ) {
+      throw new ConflictError(
+        "This expense was modified by someone else while you were offline.",
+        {
+          reason: "version_mismatch",
+          currentVersion: oldExpense.version ?? 1,
+        }
+      );
     }
 
     if (oldExpense.paid_by.toString() !== verifiedPersonId) {
@@ -201,7 +235,13 @@ export const updateExpenseInGroup = async (
 
     const updatedExpense = await Expense.findByIdAndUpdate(
       expenseId,
-      { description, amount, paid_by, split_details },
+      {
+        description,
+        amount,
+        paid_by,
+        split_details,
+        version: (oldExpense.version ?? 1) + 1,
+      },
       { new: true, session }
     );
 
@@ -216,9 +256,8 @@ export const updateExpenseInGroup = async (
 };
 
 export const getBalances = async (groupId: string) => {
-  // Populate person name+email so the response is self-contained
   const balances = await Balance.find({ group: groupId })
-    .populate('person', 'name email')
+    .populate('person', 'name')
     .lean();
 
   if (!balances || balances.length === 0) {
@@ -226,15 +265,14 @@ export const getBalances = async (groupId: string) => {
   }
 
   return balances.map((b) => ({
-    person: b.person,  // { _id, name, email }
+    person: b.person,
     balance: b.amount,
   }));
 };
 
 export const getSettlements = async (groupId: string) => {
-  // Use raw amounts for the algorithm
   const rawBalances = await Balance.find({ group: groupId })
-    .populate('person', 'name email')
+    .populate('person', 'name')
     .lean();
 
   const debtors: { person: any; amount: number }[] = [];
@@ -293,7 +331,16 @@ export const recordSettlement = async (
       throw new Error("Both people must be members of this group.");
     }
 
+    if (fromPersonId === toPersonId) {
+      throw new Error("You cannot record a settlement with yourself.");
+    }
+
     if (amount <= 0) throw new Error("Settlement amount must be greater than zero.");
+
+    const fromBalDoc = await Balance.findOne({ person: fromPersonId, group: groupId }).session(session);
+    if (!fromBalDoc || fromBalDoc.amount >= -0.01) {
+      throw new Error("You do not have an outstanding debt to settle in this group.");
+    }
 
     // from pays to → from balance goes up (less owed), to balance goes down
     await updateBalance(fromPersonId, groupId, amount, session);
@@ -323,8 +370,8 @@ export const recordSettlement = async (
 /** Get all recorded settlement payments for a group */
 export const getSettlementHistory = async (groupId: string) => {
   return Settlement.find({ group: groupId })
-    .populate('from', 'name email')
-    .populate('to', 'name email')
+    .populate('from', 'name')
+    .populate('to', 'name')
     .sort({ settledAt: -1 })
     .lean();
 };

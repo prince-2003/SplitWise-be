@@ -1,5 +1,6 @@
 import { IPerson } from "@/models/user";
-import { createPerson, getAllPeople, getGroupByPatientId, getPersonById } from "@/services/user";
+import { createPerson, getAllPeople, getGroupByPatientId, getPersonById, updatePersonName } from "@/services/user";
+import { saveIdempotencyResult } from "@/middleware/auth";
 import { Request, Response } from 'express';
 
 export const getAllPeopleHandler = async (req: Request, res: Response) => {
@@ -31,6 +32,27 @@ export const createPersonHandler = async (req: Request, res: Response) => {
     res.status(201).json(newPerson);
   } catch (error) {
     res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const updateMyNameHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const { name } = req.body;
+
+    const updated = await updatePersonName(verifiedPersonId, name, groupId);
+    if (!updated) {
+      return res.status(404).json({ message: 'Person not found.' });
+    }
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, updated);
+    return res.status(200).json(updated);
+  } catch (error) {
+    if (error instanceof Error) {
+      const status = error.message.includes('already uses the name') ? 409 : 500;
+      return res.status(status).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
   }
 };
 

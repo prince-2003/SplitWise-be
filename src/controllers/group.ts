@@ -1,5 +1,18 @@
 import { Request, Response } from 'express';
-import { createGroup, addMember, getGroupById, claimMemberToken } from '@/services/group';
+import {
+  createGroup,
+  addMember,
+  getGroupById,
+  claimMemberToken,
+  getGroupInviteSecret,
+  rotateGroupInviteSecret,
+  createDeviceLinkToken,
+  completeDeviceLink,
+  listMyDevices,
+  revokeMyDevice,
+  createMemberRecoveryToken,
+} from '@/services/group';
+import { saveIdempotencyResult } from '@/middleware/auth';
 
 export const createGroupHandler = async (req: Request, res: Response) => {
   try {
@@ -62,7 +75,11 @@ export const addMemberToGroupHandler = async (req: Request, res: Response) => {
     });
   } catch (error) {
     if (error instanceof Error) {
-      const status = error.message.includes('already a member') ? 409 : 500;
+      const status =
+        error.message.includes('already a member') ||
+        error.message.includes('already in this group')
+          ? 409
+          : 500;
       return res.status(status).json({ message: error.message });
     }
     return res.status(500).json({ message: 'An unknown error occurred.' });
@@ -72,17 +89,120 @@ export const addMemberToGroupHandler = async (req: Request, res: Response) => {
 export const claimMemberTokenHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const { claimToken } = req.body;
+    const { claimToken, publicKeyJwk, deviceLabel } = req.body;
 
-    if (!claimToken) {
-      return res.status(400).json({ message: 'claimToken is required.' });
+    if (!claimToken || !publicKeyJwk) {
+      return res.status(400).json({ message: 'claimToken and publicKeyJwk are required.' });
     }
 
-    const result = await claimMemberToken(groupId, claimToken);
+    const result = await claimMemberToken(groupId, claimToken, publicKeyJwk, deviceLabel);
     return res.status(200).json(result);
   } catch (error) {
     if (error instanceof Error) {
       return res.status(403).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const getInviteSecretHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const groupSecret = await getGroupInviteSecret(groupId);
+    return res.status(200).json({ groupSecret });
+  } catch (error) {
+    if (error instanceof Error) {
+      return res.status(404).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const rotateInviteSecretHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const groupSecret = await rotateGroupInviteSecret(groupId);
+    const body = { groupSecret };
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, body);
+    return res.status(200).json(body);
+  } catch (error) {
+    if (error instanceof Error) {
+      return res.status(404).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const createDeviceLinkHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const result = await createDeviceLinkToken(groupId, verifiedPersonId);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result);
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error instanceof Error) {
+      return res.status(404).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const completeDeviceLinkHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const { linkToken, publicKeyJwk, deviceLabel } = req.body;
+    const result = await completeDeviceLink(groupId, linkToken, publicKeyJwk, deviceLabel);
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error instanceof Error) {
+      return res.status(403).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const listMyDevicesHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const devices = await listMyDevices(groupId, verifiedPersonId);
+    return res.status(200).json(devices);
+  } catch (error) {
+    if (error instanceof Error) {
+      return res.status(404).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const revokeMyDeviceHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, kid } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    await revokeMyDevice(groupId, verifiedPersonId, kid);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null);
+    return res.status(204).send();
+  } catch (error) {
+    if (error instanceof Error) {
+      return res.status(404).json({ message: error.message });
+    }
+    return res.status(500).json({ message: 'An unknown error occurred.' });
+  }
+};
+
+export const recoverMemberDeviceHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, personId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const result = await createMemberRecoveryToken(groupId, verifiedPersonId, personId);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result);
+    return res.status(200).json(result);
+  } catch (error) {
+    if (error instanceof Error) {
+      const status = error.message.includes('Only the group owner') ? 403 : 400;
+      return res.status(status).json({ message: error.message });
     }
     return res.status(500).json({ message: 'An unknown error occurred.' });
   }

@@ -13,6 +13,9 @@ export interface IExpense extends Document {
   paid_by: Types.ObjectId;
   group: Types.ObjectId;
   split_details: ISplitDetail[];
+  version: number;
+  deletedAt?: Date | null;
+  deletedBy?: Types.ObjectId | null;
 }
 
 const expenseSchema = new Schema<IExpense>({
@@ -47,7 +50,20 @@ const expenseSchema = new Schema<IExpense>({
       type: Number,
       required: true
     }
-  }]
+  }],
+  version: {
+    type: Number,
+    default: 1
+  },
+  deletedAt: {
+    type: Date,
+    default: null
+  },
+  deletedBy: {
+    type: Schema.Types.ObjectId,
+    ref: 'Person',
+    default: null
+  }
 }, {
   timestamps: true
 });

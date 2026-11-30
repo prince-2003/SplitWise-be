@@ -8,23 +8,58 @@ import {
   recordSettlementHandler,
   getSettlementHistoryHandler,
 } from "@/controllers/expenses";
-import { verifyGroupSecret, verifyPersonToken } from "@/middleware/auth";
+import { verifyGroupSecret, verifyDeviceSignature } from "@/middleware/auth";
+import {
+  expenseSchema,
+  settlementSchema,
+  validateBody,
+  validateObjectIdParams,
+} from "@/middleware/validate";
 import { Router } from "express";
 
 const expenseRouter = Router({ mergeParams: true });
 
-// ── READ ONLY (no auth needed — anyone with the groupId can view) ─────────────
-expenseRouter.get('/expenses', getExpensesHandler);
-expenseRouter.get('/balances', getGroupBalancesHandler);
-expenseRouter.get('/settlements', getGroupSettlementsHandler);
-expenseRouter.get('/settlements/history', getSettlementHistoryHandler);
+// Validate :groupId on every nested route
+expenseRouter.use(validateObjectIdParams('groupId'));
 
-// ── WRITE + OWNERSHIP (require groupSecret + rotating personToken) ──────────────
-expenseRouter.post('/expenses', verifyGroupSecret, verifyPersonToken, addExpenseHandler);
-expenseRouter.put('/expenses/:expenseId', verifyGroupSecret, verifyPersonToken, updateExpenseHandler);
-expenseRouter.delete('/expenses/:expenseId', verifyGroupSecret, verifyPersonToken, deleteExpenseHandler);
+// ── READ ONLY (require groupSecret so strangers with only groupId cannot read) ──
+expenseRouter.get('/expenses', verifyGroupSecret, getExpensesHandler);
+expenseRouter.get('/balances', verifyGroupSecret, getGroupBalancesHandler);
+expenseRouter.get('/settlements', verifyGroupSecret, getGroupSettlementsHandler);
+expenseRouter.get('/settlements/history', verifyGroupSecret, getSettlementHistoryHandler);
 
-// ── SETTLEMENT RECORDING (require personToken — the payer records it) ─────────
-expenseRouter.post('/settlements', verifyGroupSecret, verifyPersonToken, recordSettlementHandler);
+// ── WRITE + DEVICE SIGNATURE + IDEMPOTENCY + ZOD VALIDATION ───────────────────
+expenseRouter.post(
+  '/expenses',
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  validateBody(expenseSchema),
+  addExpenseHandler
+);
+
+expenseRouter.put(
+  '/expenses/:expenseId',
+  validateObjectIdParams('expenseId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  validateBody(expenseSchema),
+  updateExpenseHandler
+);
+
+expenseRouter.delete(
+  '/expenses/:expenseId',
+  validateObjectIdParams('expenseId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  deleteExpenseHandler
+);
+
+expenseRouter.post(
+  '/settlements',
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  validateBody(settlementSchema),
+  recordSettlementHandler
+);
 
 export default expenseRouter;

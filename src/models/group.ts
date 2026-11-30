@@ -5,6 +5,7 @@ export interface IGroup extends Document {
   name: string;
   category: 'trip' | 'travel' | 'vacation' | 'rent' | 'apartment' | 'house' | 'food' | 'restaurant' | 'groceries' | 'shopping' | 'party' | 'entertainment' | 'utilities' | 'office' | 'default';
   members: Types.ObjectId[];
+  owner?: Types.ObjectId;
   groupSecret: string; // shared secret embedded in the invite link
 }
 
@@ -18,6 +19,10 @@ const groupSchema = new Schema<IGroup>({
     type: Schema.Types.ObjectId,
     ref: 'Person'
   }],
+  owner: {
+    type: Schema.Types.ObjectId,
+    ref: 'Person'
+  },
   category: {
     type: String,
     enum: ['trip', 'travel', 'vacation', 'rent', 'apartment', 'house', 'food', 'restaurant', 'groceries', 'shopping', 'party', 'entertainment', 'utilities', 'office', 'default'],

@@ -55,13 +55,37 @@ export const getPersonById = async (personId: string): Promise<any | null> => {
 };
 
 export const createPerson = async (personData: IPerson): Promise<IPerson> => {
-  const existingPerson = await Person.findOne({ email: personData.email });
+  const email = personData.email.trim().toLowerCase();
+  const existingPerson = await Person.findOne({ email });
   if (existingPerson) {
-    Object.assign(existingPerson, personData);
-    return existingPerson.save();
+    // Do not overwrite existing user's name on unauthenticated POST /users
+    return existingPerson;
   }
-  const person = new Person(personData);
+  const person = new Person({ name: personData.name.trim(), email });
   return person.save();
+};
+
+export const updatePersonName = async (
+  personId: string,
+  name: string,
+  groupId?: string
+): Promise<IPerson | null> => {
+  const trimmed = name.trim();
+  const lower = trimmed.toLowerCase();
+
+  // Prevent duplicate display names in the user's groups
+  const query = groupId ? { _id: groupId } : { members: personId };
+  const groups = await Group.find(query).populate('members', 'name').lean();
+  for (const g of groups) {
+    const conflict = (g.members as any[]).some(
+      (m) => m._id.toString() !== personId && m.name?.trim().toLowerCase() === lower
+    );
+    if (conflict) {
+      throw new Error(`Another member in "${g.name}" already uses the name "${trimmed}".`);
+    }
+  }
+
+  return Person.findByIdAndUpdate(personId, { name: trimmed }, { new: true });
 };
 
 export const getGroupByPatientId = async (patientID: string) => {

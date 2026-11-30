@@ -1,24 +1,116 @@
 import {
   addMemberToGroupHandler,
   claimMemberTokenHandler,
+  completeDeviceLinkHandler,
+  createDeviceLinkHandler,
   createGroupHandler,
   getGroupHandler,
+  getInviteSecretHandler,
+  listMyDevicesHandler,
+  recoverMemberDeviceHandler,
+  revokeMyDeviceHandler,
+  rotateInviteSecretHandler,
 } from "@/controllers/group";
-import { verifyGroupSecret } from "@/middleware/auth";
+import { updateMyNameHandler } from "@/controllers/user";
+import { verifyDeviceSignature, verifyGroupSecret } from "@/middleware/auth";
+import {
+  addMemberSchema,
+  claimTokenSchema,
+  completeDeviceLinkSchema,
+  createGroupSchema,
+  renameMeSchema,
+  validateBody,
+  validateObjectIdParams,
+} from "@/middleware/validate";
 import { Router } from "express";
 
 const groupRouter = Router();
 
-// Create group — open (returns groupSecret + one-time claimTokens)
-groupRouter.post('/', createGroupHandler);
+groupRouter.post('/', validateBody(createGroupSchema), createGroupHandler);
 
-// Get a single group — open read (no emails or secret exposed)
-groupRouter.get('/:groupId', getGroupHandler);
+groupRouter.get('/:groupId', validateObjectIdParams('groupId'), verifyGroupSecret, getGroupHandler);
 
-// Add new member — requires groupSecret; refuses re-issuing for existing members
-groupRouter.post('/:groupId/members', verifyGroupSecret, addMemberToGroupHandler);
+groupRouter.post(
+  '/:groupId/members',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  validateBody(addMemberSchema),
+  addMemberToGroupHandler
+);
 
-// Exchange one-time public claimToken for a private rotating personToken
-groupRouter.post('/:groupId/claim', verifyGroupSecret, claimMemberTokenHandler);
+groupRouter.post(
+  '/:groupId/claim',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  validateBody(claimTokenSchema),
+  claimMemberTokenHandler
+);
+
+// Signed self-rename: only the member who proves ownership via ECDSA signature can rename themselves
+groupRouter.patch(
+  '/:groupId/me',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  validateBody(renameMeSchema),
+  updateMyNameHandler
+);
+
+// Google Drive-style invite link retrieval & rotation (requires ECDSA member proof)
+groupRouter.get(
+  '/:groupId/invite',
+  validateObjectIdParams('groupId'),
+  verifyDeviceSignature,
+  getInviteSecretHandler
+);
+
+groupRouter.post(
+  '/:groupId/invite/rotate',
+  validateObjectIdParams('groupId'),
+  verifyDeviceSignature,
+  rotateInviteSecretHandler
+);
+
+// Multi-device linking: Device A generates a 5-min linkToken; Device B exchanges it for its own publicKey
+groupRouter.post(
+  '/:groupId/devices/link',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  createDeviceLinkHandler
+);
+
+groupRouter.post(
+  '/:groupId/devices/complete',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  validateBody(completeDeviceLinkSchema),
+  completeDeviceLinkHandler
+);
+
+// List & revoke your own linked devices
+groupRouter.get(
+  '/:groupId/devices',
+  validateObjectIdParams('groupId'),
+  verifyDeviceSignature,
+  listMyDevicesHandler
+);
+
+groupRouter.delete(
+  '/:groupId/devices/:kid',
+  validateObjectIdParams('groupId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  revokeMyDeviceHandler
+);
+
+// Group Owner Recovery: issue a 5-min recovery link for a member who lost all devices
+groupRouter.post(
+  '/:groupId/members/:personId/recover',
+  validateObjectIdParams('groupId', 'personId'),
+  verifyGroupSecret,
+  verifyDeviceSignature,
+  recoverMemberDeviceHandler
+);
 
 export default groupRouter;

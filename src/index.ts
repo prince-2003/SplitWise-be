@@ -1,5 +1,7 @@
 import express, { Request, Response } from "express";
 import cors from "cors";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
 import mongoose from "mongoose";
 import dns from "dns";
 import expenseRouter from "@routers/expense";
@@ -16,6 +18,9 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const MONGODB_URI = process.env.MONGODB_URI || "";
 
+// Trust reverse proxy (Nginx / Render / Vercel) for accurate rate-limit IP detection
+app.set("trust proxy", 1);
+
 mongoose
   .connect(MONGODB_URI)
   .then(() => {
@@ -26,7 +31,34 @@ mongoose
     process.exit(1);
   });
 
-app.use(express.json());
+app.use(helmet());
+
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  limit: 1000,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: { message: "Too many requests, please try again later." },
+});
+
+const strictCreateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: { message: "Too many creation requests, please slow down." },
+});
+
+app.use(apiLimiter);
+
+app.use(
+  express.json({
+    limit: "100kb",
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 
 const allowedOrigins = process.env.CORS_ORIGINS
   ? process.env.CORS_ORIGINS.split(",")
@@ -35,15 +67,25 @@ const allowedOrigins = process.env.CORS_ORIGINS
 app.use(
   cors({
     origin: allowedOrigins,
-    methods: ["GET", "POST", "PUT", "DELETE"],
-    allowedHeaders: ["Content-Type", "Authorization", "x-group-secret", "x-person-token"],
-    exposedHeaders: ["x-next-person-token"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "x-group-secret",
+      "x-person-id",
+      "x-nonce",
+      "x-signature",
+    ],
   })
 );
 
 app.get("/health", (_req, res) => {
   res.status(200).send("OK");
 });
+
+// Apply strict limiter only to top-level creation endpoints, not all GET reads
+app.post("/groups", strictCreateLimiter);
+app.post("/users", strictCreateLimiter);
 
 app.use("/groups/:groupId", expenseRouter);
 app.use("/groups", groupRouter);
