@@ -167,7 +167,7 @@ export function notifyApprovalResolved(
 
 export function initDeviceAuthWs(server: http.Server) {
   const allowedOrigins = process.env.CORS_ORIGINS
-    ? process.env.CORS_ORIGINS.split(",")
+    ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim())
     : ["http://localhost:5173", "https://dev-dynamics-fe.vercel.app"];
 
   const wss = new WebSocketServer({

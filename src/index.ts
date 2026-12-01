@@ -22,7 +22,6 @@ const MONGODB_URI = process.env.MONGODB_URI || "";
 
 // Trust reverse proxy (Nginx / Render / Vercel) for accurate rate-limit IP detection
 app.set("trust proxy", 1);
-mongoose.set("sanitizeFilter", true);
 
 mongoose
   .connect(MONGODB_URI)
