@@ -39,16 +39,7 @@ const issueOneTimeClaimToken = async (
       !!existing.publicKeyJwk;
     return hasKey ? null : existing.claimToken ?? null;
   }
-  // Never issue a public claimToken for an existing user who already has a verified device elsewhere;
-  // they auto-unlock via their existing verified device (unlock-invited).
-  const hasAnyRegisteredDevice = await Balance.exists({
-    person: personId,
-    $or: [
-      { "publicKeys.0": { $exists: true } },
-      { publicKeyJwk: { $ne: null } },
-    ],
-  });
-  const claimToken = hasAnyRegisteredDevice ? null : generateToken();
+  const claimToken = generateToken();
   await Balance.create({
     person: personId,
     group: groupId,
@@ -194,6 +185,22 @@ export const claimMemberToken = async (
     throw new Error("Invalid ECDSA P-256 publicKeyJwk.");
   }
 
+  const existingDoc = await Balance.findOne({ group: groupId, claimToken }).select("person").lean();
+  if (!existingDoc) {
+    throw new Error("Invalid or already-claimed invite token.");
+  }
+
+  // Only treat this claimed key as account-trusted if the user has no other verified devices yet.
+  // If they already have a verified device elsewhere, this claimToken only unlocks THIS group.
+  const hasOtherVerifiedDevice = await Balance.exists({
+    person: existingDoc.person,
+    group: { $ne: groupId },
+    $or: [
+      { "publicKeys.0": { $exists: true } },
+      { publicKeyJwk: { $ne: null } },
+    ],
+  });
+
   const safeJwk = {
     kty: publicKeyJwk.kty,
     crv: publicKeyJwk.crv,
@@ -205,6 +212,7 @@ export const claimMemberToken = async (
     kid: computeKid(safeJwk),
     label: deviceLabel || "Primary device",
     addedAt: new Date().toISOString(),
+    trustedForAccount: !hasOtherVerifiedDevice,
     jwk: safeJwk,
   };
 

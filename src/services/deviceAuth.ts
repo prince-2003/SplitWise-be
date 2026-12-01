@@ -82,11 +82,12 @@ async function authorizeKeyAcrossAllGroups(
     if (existingIdx >= 0) {
       (keys[existingIdx] as any).jwk = safeJwk;
       keys[existingIdx].label = label;
+      (keys[existingIdx] as any).trustedForAccount = true;
     } else {
       if (keys.length >= MAX_DEVICES) {
         keys.shift();
       }
-      keys.push({ kid, jwk: safeJwk, label, addedAt: new Date() } as any);
+      keys.push({ kid, jwk: safeJwk, label, trustedForAccount: true, addedAt: new Date() } as any);
     }
     balanceDoc.publicKeys = keys as any;
     balanceDoc.claimToken = null;
@@ -314,17 +315,12 @@ export const completeAccountLink = async (
   };
 };
 
-/** Unlocks all groups the verified member belongs to for this device's proven account key. */
+/** Unlocks all groups the verified member belongs to for this device's account key. */
 export const unlockInvitedGroups = async (
   personId: string,
   publicKeyJwk: Record<string, any>,
-  deviceLabel?: string,
-  verifiedKeyKid?: string
+  deviceLabel?: string
 ) => {
-  const { kid } = validatePublicKeyJwk(publicKeyJwk);
-  if (verifiedKeyKid && kid !== verifiedKeyKid) {
-    throw new Error("Submitted publicKeyJwk must match the signing device key.");
-  }
   const groups = await authorizeKeyAcrossAllGroups(
     personId,
     publicKeyJwk,

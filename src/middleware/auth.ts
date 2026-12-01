@@ -77,17 +77,14 @@ export const verifyDeviceSignature = async (
       return;
     }
 
-    // 1. Load member's registered ECDSA public keys (supports { kid, jwk } and legacy raw JWK)
+    // 1. Load member's registered ECDSA public keys (supports { kid, jwk, trustedForAccount } and legacy raw JWK)
     const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
-    const rawEntries = [
+    const rawEntries: any[] = [
       ...(Array.isArray(balance?.publicKeys) ? balance.publicKeys : []),
-      ...(balance?.publicKeyJwk ? [balance.publicKeyJwk] : []),
+      ...(balance?.publicKeyJwk ? [{ jwk: balance.publicKeyJwk, trustedForAccount: true }] : []),
     ];
-    const keys: Record<string, any>[] = rawEntries.map((entry: any) =>
-      entry && entry.jwk ? entry.jwk : entry
-    );
 
-    if (!balance || keys.length === 0) {
+    if (!balance || rawEntries.length === 0) {
       res.status(403).json({
         message: 'Device public key not registered for this member. Claim your invite first.',
       });
@@ -101,11 +98,15 @@ export const verifyDeviceSignature = async (
     const bodyHash = sha256Hex(rawBody);
     const canonical = `${method}:${apiPath}:${nonce}:${bodyHash}`;
 
-    const matchedKey = keys.find((k) => verifyEcdsaSignature(k, canonical, signature));
-    if (!matchedKey) {
+    const matchedEntry = rawEntries.find((entry: any) => {
+      const k = entry && entry.jwk ? entry.jwk : entry;
+      return verifyEcdsaSignature(k, canonical, signature);
+    });
+    if (!matchedEntry) {
       res.status(403).json({ message: 'Invalid ECDSA device signature.' });
       return;
     }
+    const matchedKey = matchedEntry && matchedEntry.jwk ? matchedEntry.jwk : matchedEntry;
 
     // 3. Check idempotency cache after signature verification and verify method/path/bodyHash match
     const existing = await IdempotencyRecord.findOne({
@@ -134,6 +135,7 @@ export const verifyDeviceSignature = async (
     }
 
     res.locals.verifiedPersonId = personId;
+    res.locals.verifiedKeyTrusted = matchedEntry?.trustedForAccount !== false;
     res.locals.verifiedKeyKid =
       matchedKey?.x && matchedKey?.y
         ? sha256Hex(`${matchedKey.x}:${matchedKey.y}`).slice(0, 16)

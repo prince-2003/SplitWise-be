@@ -138,6 +138,11 @@ export const unlockInvitedGroupsHandler = async (
   res: Response
 ) => {
   try {
+    if (!res.locals.verifiedKeyTrusted) {
+      return res.status(403).json({
+        message: "Verify this device from an existing trusted device before unlocking other groups.",
+      });
+    }
     const { publicKeyJwk, deviceLabel } = req.body || {};
     if (!publicKeyJwk) {
       return res.status(400).json({ message: "publicKeyJwk is required." });
@@ -146,8 +151,7 @@ export const unlockInvitedGroupsHandler = async (
     const result = await unlockInvitedGroups(
       verifiedPersonId,
       publicKeyJwk,
-      deviceLabel,
-      res.locals.verifiedKeyKid
+      deviceLabel
     );
     await saveIdempotencyResult(req.params.groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result, res.locals.idempotencyMeta);
     res.status(200).json(result);
