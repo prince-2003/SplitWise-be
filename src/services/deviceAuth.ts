@@ -1,3 +1,4 @@
+import { createPublicKey, randomInt } from "crypto";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Group } from "@/models/group";
@@ -10,12 +11,15 @@ import {
 
 const TTL_MS = 5 * 60 * 1000;
 const MAX_DEVICES = 5;
+const MAX_PENDING_APPROVALS = 5;
 
 function validatePublicKeyJwk(publicKeyJwk: Record<string, any>) {
   if (
     !publicKeyJwk ||
     publicKeyJwk.kty !== "EC" ||
     publicKeyJwk.crv !== "P-256" ||
+    typeof publicKeyJwk.x !== "string" ||
+    typeof publicKeyJwk.y !== "string" ||
     !publicKeyJwk.x ||
     !publicKeyJwk.y
   ) {
@@ -28,6 +32,11 @@ function validatePublicKeyJwk(publicKeyJwk: Record<string, any>) {
     y: publicKeyJwk.y,
     ext: true,
   };
+  try {
+    createPublicKey({ key: safeJwk as any, format: "jwk" });
+  } catch {
+    throw new Error("Invalid ECDSA P-256 curve point.");
+  }
   const kid = sha256Hex(`${safeJwk.x}:${safeJwk.y}`).slice(0, 16);
   return { safeJwk, kid };
 }
@@ -53,7 +62,7 @@ async function authorizeKeyAcrossAllGroups(
 ): Promise<{ groupId: string; groupSecret: string }[]> {
   const { safeJwk, kid } = validatePublicKeyJwk(publicKeyJwk);
   const label = (deviceLabel || "Browser device").slice(0, 60);
-  const groups = await Group.find({ members: personId }).lean();
+  const groups = await Group.find({ members: personId }).select("+groupSecret").lean();
   const secrets: { groupId: string; groupSecret: string }[] = [];
 
   for (const g of groups) {
@@ -110,7 +119,7 @@ export const requestDeviceApproval = async (
 
   const { safeJwk, kid } = validatePublicKeyJwk(publicKeyJwk);
 
-  // If this exact device key already has a pending request, reuse it instead of spamming
+  // If this exact device key already has a pending request, rotate its pollToken and reuse it
   const existing = await DeviceAuthRequest.findOne({
     person: personId,
     kind: "approval",
@@ -119,6 +128,9 @@ export const requestDeviceApproval = async (
     expiresAt: { $gt: new Date() },
   });
   if (existing) {
+    const pollToken = generateToken();
+    existing.pollTokenHash = sha256Hex(pollToken);
+    await existing.save();
     const reqId = (existing._id as any).toString();
     notifyNewApprovalRequest(personId, {
       _id: reqId,
@@ -131,14 +143,27 @@ export const requestDeviceApproval = async (
       hasRegisteredDevices: true,
       requestId: reqId,
       code: existing.code,
+      pollToken,
     };
   }
 
-  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const pendingCount = await DeviceAuthRequest.countDocuments({
+    person: personId,
+    kind: "approval",
+    status: "pending",
+    expiresAt: { $gt: new Date() },
+  });
+  if (pendingCount >= MAX_PENDING_APPROVALS) {
+    throw new Error("Too many pending sign-in requests. Approve or wait for existing requests to expire.");
+  }
+
+  const code = String(randomInt(100000, 1000000));
+  const pollToken = generateToken();
   const reqDoc = await DeviceAuthRequest.create({
     person: personId,
     kind: "approval",
     code,
+    pollTokenHash: sha256Hex(pollToken),
     kid,
     publicKeyJwk: safeJwk,
     deviceLabel: (deviceLabel || "Browser device").slice(0, 60),
@@ -159,20 +184,35 @@ export const requestDeviceApproval = async (
     hasRegisteredDevices: true,
     requestId: reqId,
     code,
+    pollToken,
   };
 };
 
-export const getDeviceApprovalStatus = async (requestId: string) => {
-  const doc = await DeviceAuthRequest.findById(requestId);
+export const getDeviceApprovalStatus = async (requestId: string, pollToken?: string) => {
+  const doc = await DeviceAuthRequest.findById(requestId).lean();
   if (!doc || doc.kind !== "approval" || doc.expiresAt < new Date()) {
     return { status: "expired" as const };
   }
+  if (doc.pollTokenHash) {
+    if (!pollToken || sha256Hex(pollToken.trim()) !== doc.pollTokenHash) {
+      throw new Error("Unauthorized device approval poll.");
+    }
+  }
   if (doc.status === "approved") {
-    const groups = doc.approvedGroupSecrets || [];
-    doc.status = "completed";
-    doc.approvedGroupSecrets = [];
-    await doc.save();
-    return { status: "approved" as const, groups };
+    const consumed = await DeviceAuthRequest.findOneAndUpdate(
+      {
+        _id: requestId,
+        kind: "approval",
+        status: "approved",
+        expiresAt: { $gt: new Date() },
+      },
+      { $set: { status: "completed", approvedGroupSecrets: [] } },
+      { new: false }
+    ).lean();
+    if (!consumed) {
+      return { status: "completed" as const };
+    }
+    return { status: "approved" as const, groups: consumed.approvedGroupSecrets || [] };
   }
   return { status: doc.status };
 };
@@ -274,12 +314,17 @@ export const completeAccountLink = async (
   };
 };
 
-/** Unlocks all groups the verified member belongs to for this device's account key. */
+/** Unlocks all groups the verified member belongs to for this device's proven account key. */
 export const unlockInvitedGroups = async (
   personId: string,
   publicKeyJwk: Record<string, any>,
-  deviceLabel?: string
+  deviceLabel?: string,
+  verifiedKeyKid?: string
 ) => {
+  const { kid } = validatePublicKeyJwk(publicKeyJwk);
+  if (verifiedKeyKid && kid !== verifiedKeyKid) {
+    throw new Error("Submitted publicKeyJwk must match the signing device key.");
+  }
   const groups = await authorizeKeyAcrossAllGroups(
     personId,
     publicKeyJwk,

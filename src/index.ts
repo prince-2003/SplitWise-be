@@ -22,6 +22,7 @@ const MONGODB_URI = process.env.MONGODB_URI || "";
 
 // Trust reverse proxy (Nginx / Render / Vercel) for accurate rate-limit IP detection
 app.set("trust proxy", 1);
+mongoose.set("sanitizeFilter", true);
 
 mongoose
   .connect(MONGODB_URI)
@@ -85,9 +86,11 @@ app.get("/health", (_req, res) => {
   res.status(200).send("OK");
 });
 
-// Apply strict limiter only to top-level creation endpoints, not all GET reads
+// Apply strict limiter to top-level creation and unauthenticated device-auth endpoints
 app.post("/groups", strictCreateLimiter);
 app.post("/users", strictCreateLimiter);
+app.post("/users/device-auth/request", strictCreateLimiter);
+app.post("/users/device-auth/account-link/complete", strictCreateLimiter);
 
 app.use("/groups/:groupId", expenseRouter);
 app.use("/groups", groupRouter);

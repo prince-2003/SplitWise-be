@@ -28,6 +28,8 @@ import {
   completeDeviceLinkSchema,
   createGroupSchema,
   renameMeSchema,
+  respondDeviceApprovalSchema,
+  unlockInvitedSchema,
   validateBody,
   validateObjectIdParams,
 } from "@/middleware/validate";
@@ -160,6 +162,7 @@ groupRouter.post(
   validateObjectIdParams('groupId', 'requestId'),
   verifyGroupSecret,
   verifyDeviceSignature,
+  validateBody(respondDeviceApprovalSchema),
   respondToDeviceApprovalHandler
 );
 
@@ -176,6 +179,7 @@ groupRouter.post(
   validateObjectIdParams('groupId'),
   verifyGroupSecret,
   verifyDeviceSignature,
+  validateBody(unlockInvitedSchema),
   unlockInvitedGroupsHandler
 );
 

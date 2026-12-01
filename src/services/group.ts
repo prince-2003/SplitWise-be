@@ -39,7 +39,16 @@ const issueOneTimeClaimToken = async (
       !!existing.publicKeyJwk;
     return hasKey ? null : existing.claimToken ?? null;
   }
-  const claimToken = generateToken();
+  // Never issue a public claimToken for an existing user who already has a verified device elsewhere;
+  // they auto-unlock via their existing verified device (unlock-invited).
+  const hasAnyRegisteredDevice = await Balance.exists({
+    person: personId,
+    $or: [
+      { "publicKeys.0": { $exists: true } },
+      { publicKeyJwk: { $ne: null } },
+    ],
+  });
+  const claimToken = hasAnyRegisteredDevice ? null : generateToken();
   await Balance.create({
     person: personId,
     group: groupId,
@@ -219,19 +228,30 @@ export const claimMemberToken = async (
 
 /** Returns the group's invite secret for an already-verified member. */
 export const getGroupInviteSecret = async (groupId: string): Promise<string> => {
-  const group = await Group.findById(groupId).select("groupSecret").lean();
+  const group = await Group.findById(groupId).select("+groupSecret").lean();
   if (!group) throw new Error("Group not found.");
   return group.groupSecret;
 };
 
-/** Rotates the group's invite secret (invalidates old shared links, Google Drive style). */
-export const rotateGroupInviteSecret = async (groupId: string): Promise<string> => {
+/** Rotates the group's invite secret (owner-only; invalidates old shared links, Google Drive style). */
+export const rotateGroupInviteSecret = async (
+  groupId: string,
+  ownerPersonId: string
+): Promise<string> => {
+  const group = await Group.findById(groupId).lean();
+  if (!group) throw new Error("Group not found.");
+
+  const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
+  if (effectiveOwner !== ownerPersonId) {
+    throw new Error("Only the group owner can rotate the invite link.");
+  }
+
   const newSecret = randomUUID();
   const updated = await Group.findByIdAndUpdate(
     groupId,
     { groupSecret: newSecret },
     { new: true }
-  ).select("groupSecret").lean();
+  ).select("+groupSecret").lean();
   if (!updated) throw new Error("Group not found.");
   return updated.groupSecret;
 };
@@ -394,6 +414,8 @@ export const kickMember = async (
     }
 
     group.members = group.members.filter((m) => m.toString() !== targetPersonId);
+    // Rotate groupSecret so the removed member immediately loses read and enrollment access
+    group.groupSecret = randomUUID();
     await group.save({ session });
 
     if (balance) {

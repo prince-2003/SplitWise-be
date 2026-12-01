@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { saveIdempotencyResult } from "@/middleware/auth";
 import {
   completeAccountLink,
   createAccountLink,
@@ -28,10 +29,13 @@ export const requestDeviceApprovalHandler = async (req: Request, res: Response) 
 
 export const getDeviceApprovalStatusHandler = async (req: Request, res: Response) => {
   try {
-    const result = await getDeviceApprovalStatus(req.params.requestId);
+    const pollToken = (req.headers["x-poll-token"] as string | undefined) || (req.query.pollToken as string | undefined);
+    const result = await getDeviceApprovalStatus(req.params.requestId, pollToken);
     res.status(200).json(result);
   } catch (err) {
-    res.status(400).json({ message: (err as Error).message });
+    const msg = (err as Error).message;
+    const status = msg.includes("Unauthorized") ? 403 : 400;
+    res.status(status).json({ message: msg });
   }
 };
 
@@ -52,12 +56,17 @@ export const respondToDeviceApprovalHandler = async (
   res: Response
 ) => {
   try {
-    const action = req.body?.action === "deny" ? "deny" : "approve";
+    const action = req.body?.action;
+    if (action !== "approve" && action !== "deny") {
+      return res.status(400).json({ message: "action must be 'approve' or 'deny'." });
+    }
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
     const result = await respondToDeviceApproval(
       req.params.requestId,
-      res.locals.verifiedPersonId,
+      verifiedPersonId,
       action
     );
+    await saveIdempotencyResult(req.params.groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result, res.locals.idempotencyMeta);
     res.status(200).json(result);
   } catch (err) {
     res.status(400).json({ message: (err as Error).message });
@@ -65,11 +74,13 @@ export const respondToDeviceApprovalHandler = async (
 };
 
 export const createAccountLinkHandler = async (
-  _req: Request,
+  req: Request,
   res: Response
 ) => {
   try {
-    const result = await createAccountLink(res.locals.verifiedPersonId);
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const result = await createAccountLink(verifiedPersonId);
+    await saveIdempotencyResult(req.params.groupId, verifiedPersonId, res.locals.idempotencyKey, 201, result, res.locals.idempotencyMeta);
     res.status(201).json(result);
   } catch (err) {
     res.status(400).json({ message: (err as Error).message });
@@ -112,8 +123,10 @@ export const revokeAccountDeviceHandler = async (
   res: Response
 ) => {
   try {
-    const { kid } = req.params;
-    await revokeAccountDevice(res.locals.verifiedPersonId, kid);
+    const { kid, groupId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    await revokeAccountDevice(verifiedPersonId, kid);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null, res.locals.idempotencyMeta);
     res.status(204).send();
   } catch (err) {
     res.status(404).json({ message: (err as Error).message });
@@ -129,11 +142,14 @@ export const unlockInvitedGroupsHandler = async (
     if (!publicKeyJwk) {
       return res.status(400).json({ message: "publicKeyJwk is required." });
     }
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
     const result = await unlockInvitedGroups(
-      res.locals.verifiedPersonId,
+      verifiedPersonId,
       publicKeyJwk,
-      deviceLabel
+      deviceLabel,
+      res.locals.verifiedKeyKid
     );
+    await saveIdempotencyResult(req.params.groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result, res.locals.idempotencyMeta);
     res.status(200).json(result);
   } catch (err) {
     res.status(400).json({ message: (err as Error).message });

@@ -45,7 +45,7 @@ export const updateMyNameHandler = async (req: Request, res: Response) => {
     if (!updated) {
       return res.status(404).json({ message: 'Person not found.' });
     }
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, updated);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, updated, res.locals.idempotencyMeta);
     return res.status(200).json(updated);
   } catch (error) {
     if (error instanceof Error) {
@@ -67,10 +67,7 @@ export const getGroupByPatientIdHandler = async (req: Request, res: Response) =>
     
     
     return res.status(200).json(groups);
-  } catch (error) {
-    if (error instanceof Error) {
-      return res.status(500).json({ message: error.message });
-    }
+  } catch {
     return res.status(500).json({ message: 'An unknown error occurred.' });
   }
 }

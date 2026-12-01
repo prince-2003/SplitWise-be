@@ -2,9 +2,12 @@ import { Request, Response, NextFunction } from 'express';
 import { z, ZodSchema } from 'zod';
 import mongoose from 'mongoose';
 
+const isHexObjectId = (val: string) =>
+  /^[a-fA-F0-9]{24}$/.test(val) && mongoose.Types.ObjectId.isValid(val);
+
 const objectIdSchema = z
   .string()
-  .refine((val) => mongoose.Types.ObjectId.isValid(val), {
+  .refine(isHexObjectId, {
     message: 'Invalid ID format.',
   });
 
@@ -12,7 +15,7 @@ export const validateObjectIdParams = (...paramNames: string[]) => {
   return (req: Request, res: Response, next: NextFunction): void => {
     for (const name of paramNames) {
       const val = req.params[name];
-      if (!val || !mongoose.Types.ObjectId.isValid(val)) {
+      if (!val || !isHexObjectId(val)) {
         res.status(400).json({ message: `Invalid ${name} format.` });
         return;
       }
@@ -71,15 +74,17 @@ export const addMemberSchema = z.object({
   }),
 });
 
+const ecPublicKeyJwkSchema = z.object({
+  kty: z.literal('EC'),
+  crv: z.literal('P-256'),
+  x: z.string().min(1).max(256),
+  y: z.string().min(1).max(256),
+}).passthrough();
+
 export const claimTokenSchema = z.object({
   claimToken: z.string().trim().min(16, 'Invalid claimToken.'),
   deviceLabel: z.string().trim().max(80).optional(),
-  publicKeyJwk: z.object({
-    kty: z.literal('EC'),
-    crv: z.literal('P-256'),
-    x: z.string().min(1),
-    y: z.string().min(1),
-  }).passthrough(),
+  publicKeyJwk: ecPublicKeyJwkSchema,
 });
 
 export const expenseSchema = z.object({
@@ -110,10 +115,26 @@ export const renameMeSchema = z.object({
 export const completeDeviceLinkSchema = z.object({
   linkToken: z.string().trim().min(16, 'Invalid linkToken.'),
   deviceLabel: z.string().trim().max(80).optional(),
-  publicKeyJwk: z.object({
-    kty: z.literal('EC'),
-    crv: z.literal('P-256'),
-    x: z.string().min(1),
-    y: z.string().min(1),
-  }).passthrough(),
+  publicKeyJwk: ecPublicKeyJwkSchema,
+});
+
+export const deviceAuthRequestSchema = z.object({
+  email: z.string().trim().toLowerCase().email('Valid email is required.'),
+  deviceLabel: z.string().trim().max(80).optional(),
+  publicKeyJwk: ecPublicKeyJwkSchema,
+});
+
+export const accountLinkCompleteSchema = z.object({
+  accountLinkToken: z.string().trim().min(16, 'Invalid accountLinkToken.'),
+  deviceLabel: z.string().trim().max(80).optional(),
+  publicKeyJwk: ecPublicKeyJwkSchema,
+});
+
+export const respondDeviceApprovalSchema = z.object({
+  action: z.enum(['approve', 'deny']),
+});
+
+export const unlockInvitedSchema = z.object({
+  deviceLabel: z.string().trim().max(80).optional(),
+  publicKeyJwk: ecPublicKeyJwkSchema,
 });

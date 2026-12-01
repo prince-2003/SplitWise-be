@@ -64,11 +64,11 @@ export const addExpenseToGroup = async (
   const { description, amount, paid_by, split_details } = expenseData;
 
   return runInTransaction(async (session) => {
-    const totalSplit = split_details!.reduce(
-      (sum: number, split: ISplitDetail) => sum + split.share,
+    const totalSplitCents = split_details!.reduce(
+      (sum: number, split: ISplitDetail) => sum + Math.round(split.share * 100),
       0
     );
-    if (Math.abs(totalSplit - amount!) > 0.01) {
+    if (totalSplitCents !== Math.round(amount! * 100)) {
       throw new Error("The sum of splits must equal the total expense amount.");
     }
 
@@ -123,11 +123,12 @@ export const getExpensesForGroup = async (groupId: string): Promise<any[]> => {
 };
 
 export const deleteExpenseFromGroup = async (
+  groupId: string,
   expenseId: string,
   verifiedPersonId: string
 ): Promise<void> => {
   return runInTransaction(async (session) => {
-    const expense = await Expense.findById(expenseId).session(session);
+    const expense = await Expense.findOne({ _id: expenseId, group: groupId }).session(session);
     if (!expense || expense.deletedAt) {
       throw new Error("Expense not found.");
     }
@@ -156,13 +157,14 @@ export const deleteExpenseFromGroup = async (
 };
 
 export const updateExpenseInGroup = async (
+  groupId: string,
   expenseId: string,
   newExpenseData: Partial<IExpense>,
   verifiedPersonId: string,
   expectedVersion?: number
 ): Promise<IExpense> => {
   return runInTransaction(async (session) => {
-    const oldExpense = await Expense.findById(expenseId).session(session);
+    const oldExpense = await Expense.findOne({ _id: expenseId, group: groupId }).session(session);
     if (!oldExpense) {
       throw new Error("Expense not found to update.");
     }
@@ -213,9 +215,12 @@ export const updateExpenseInGroup = async (
       throw new Error("Missing required expense data.");
     }
 
-    // Validate new splits
-    const totalSplit = split_details.reduce((sum, split) => sum + split.share, 0);
-    if (Math.abs(totalSplit - amount) > 0.01) {
+    // Validate new splits (exact integer-cent equality)
+    const totalSplitCents = split_details.reduce(
+      (sum, split) => sum + Math.round(split.share * 100),
+      0
+    );
+    if (totalSplitCents !== Math.round(amount * 100)) {
       throw new Error("The sum of new splits must equal the new total amount.");
     }
 
@@ -340,6 +345,14 @@ export const recordSettlement = async (
     const fromBalDoc = await Balance.findOne({ person: fromPersonId, group: groupId }).session(session);
     if (!fromBalDoc || fromBalDoc.amount >= -0.01) {
       throw new Error("You do not have an outstanding debt to settle in this group.");
+    }
+    if (amount > Math.abs(fromBalDoc.amount) + 0.01) {
+      throw new Error("Settlement amount cannot exceed your outstanding debt.");
+    }
+
+    const toBalDoc = await Balance.findOne({ person: toPersonId, group: groupId }).session(session);
+    if (!toBalDoc || toBalDoc.amount <= 0.01) {
+      throw new Error("Recipient does not have a positive creditor balance in this group.");
     }
 
     // from pays to → from balance goes up (less owed), to balance goes down

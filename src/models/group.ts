@@ -31,7 +31,8 @@ const groupSchema = new Schema<IGroup>({
   groupSecret: {
     type: String,
     required: true,
-    default: () => randomUUID(), // auto-generated, never changes
+    select: false,
+    default: () => randomUUID(), // auto-generated, never changes unless rotated
   }
 }, {
   timestamps: true

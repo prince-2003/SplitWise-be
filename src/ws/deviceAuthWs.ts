@@ -13,6 +13,23 @@ type AuthedSocket = WebSocket & {
 
 const userSockets = new Map<string, Set<AuthedSocket>>();
 const requestSockets = new Map<string, Set<AuthedSocket>>();
+const usedWsNonces = new Map<string, number>();
+const WS_NONCE_TTL_MS = 10 * 60 * 1000;
+const isHexObjectId = (val: unknown): val is string =>
+  typeof val === "string" && /^[a-fA-F0-9]{24}$/.test(val);
+
+function consumeWsNonce(key: string): boolean {
+  const now = Date.now();
+  if (usedWsNonces.size > 5000) {
+    for (const [k, exp] of usedWsNonces) {
+      if (exp <= now) usedWsNonces.delete(k);
+    }
+  }
+  const existingExp = usedWsNonces.get(key);
+  if (existingExp && existingExp > now) return false;
+  usedWsNonces.set(key, now + WS_NONCE_TTL_MS);
+  return true;
+}
 
 function addToRoom(
   map: Map<string, Set<AuthedSocket>>,
@@ -51,16 +68,25 @@ function sendJson(ws: WebSocket, payload: unknown) {
 }
 
 async function verifyWsDeviceAuth(msg: {
-  personId?: string;
-  groupId?: string;
-  groupSecret?: string;
-  nonce?: string;
-  signature?: string;
+  personId?: unknown;
+  groupId?: unknown;
+  groupSecret?: unknown;
+  nonce?: unknown;
+  signature?: unknown;
 }): Promise<string | null> {
   const { personId, groupId, groupSecret, nonce, signature } = msg;
-  if (!personId || !groupId || !groupSecret || !nonce || !signature) return null;
+  if (
+    !isHexObjectId(personId) ||
+    !isHexObjectId(groupId) ||
+    typeof groupSecret !== "string" ||
+    typeof nonce !== "string" ||
+    !nonce ||
+    typeof signature !== "string"
+  ) {
+    return null;
+  }
 
-  const group = await Group.findById(groupId).select("groupSecret").lean();
+  const group = await Group.findById(groupId).select("+groupSecret").lean();
   if (!group || group.groupSecret !== groupSecret) return null;
 
   const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
@@ -71,11 +97,16 @@ async function verifyWsDeviceAuth(msg: {
   const keys: Record<string, any>[] = rawEntries.map((entry: any) =>
     entry && entry.jwk ? entry.jwk : entry
   );
-  if (keys.length === 0) return null;
+  if (!balance || keys.length === 0) return null;
 
   const canonical = `WS:/ws:${nonce}:${sha256Hex(Buffer.from(""))}`;
   const ok = keys.some((k) => verifyEcdsaSignature(k, canonical, signature));
-  return ok ? personId : null;
+  if (!ok) return null;
+
+  const nonceKey = `${groupId}:${personId}:${nonce}`;
+  if (!consumeWsNonce(nonceKey)) return null;
+
+  return balance.person.toString();
 }
 
 export async function replayPendingApprovalsToSocket(
@@ -135,7 +166,23 @@ export function notifyApprovalResolved(
 }
 
 export function initDeviceAuthWs(server: http.Server) {
-  const wss = new WebSocketServer({ server, path: "/ws" });
+  const allowedOrigins = process.env.CORS_ORIGINS
+    ? process.env.CORS_ORIGINS.split(",")
+    : ["http://localhost:5173", "https://dev-dynamics-fe.vercel.app"];
+
+  const wss = new WebSocketServer({
+    server,
+    path: "/ws",
+    maxPayload: 64 * 1024,
+    verifyClient: (info, cb) => {
+      const origin = info.origin;
+      if (!origin || allowedOrigins.includes(origin)) {
+        cb(true);
+      } else {
+        cb(false, 403, "Origin not allowed");
+      }
+    },
+  });
 
   wss.on("connection", (rawWs: WebSocket) => {
     const ws = rawWs as AuthedSocket;
@@ -154,16 +201,28 @@ export function initDeviceAuthWs(server: http.Server) {
             sendJson(ws, { type: "auth_error", message: "Invalid device signature" });
             return;
           }
+          if (ws.personId) {
+            userSockets.get(ws.personId)?.delete(ws);
+          }
           ws.personId = verifiedId;
           addToRoom(userSockets, verifiedId, ws);
           sendJson(ws, { type: "auth_ok", personId: verifiedId });
           await replayPendingApprovalsToSocket(verifiedId, ws);
-        } else if (msg?.type === "device_auth:ack" && ws.personId && msg.requestId) {
+        } else if (msg?.type === "device_auth:ack" && ws.personId && isHexObjectId(msg.requestId)) {
           sendJson(ws, { type: "device_auth:acked", requestId: msg.requestId });
-        } else if (msg?.type === "watch_request" && typeof msg.requestId === "string") {
+        } else if (msg?.type === "watch_request" && isHexObjectId(msg.requestId)) {
+          const doc = await DeviceAuthRequest.findById(msg.requestId);
+          if (doc?.pollTokenHash) {
+            if (typeof msg.pollToken !== "string" || sha256Hex(msg.pollToken.trim()) !== doc.pollTokenHash) {
+              sendJson(ws, { type: "auth_error", message: "Invalid pollToken" });
+              return;
+            }
+          }
+          if (ws.watchRequestId) {
+            requestSockets.get(ws.watchRequestId)?.delete(ws);
+          }
           ws.watchRequestId = msg.requestId;
           addToRoom(requestSockets, msg.requestId, ws);
-          const doc = await DeviceAuthRequest.findById(msg.requestId);
           if (!doc || doc.kind !== "approval" || doc.expiresAt < new Date()) {
             sendJson(ws, {
               type: "device_auth:resolved",
@@ -186,8 +245,14 @@ export function initDeviceAuthWs(server: http.Server) {
           }
         } else if (
           msg?.type === "device_auth:resolved_ack" &&
-          typeof msg.requestId === "string"
+          isHexObjectId(msg.requestId)
         ) {
+          const doc = await DeviceAuthRequest.findById(msg.requestId).select("pollTokenHash").lean();
+          if (doc?.pollTokenHash) {
+            if (typeof msg.pollToken !== "string" || sha256Hex(msg.pollToken.trim()) !== doc.pollTokenHash) {
+              return;
+            }
+          }
           await DeviceAuthRequest.findOneAndUpdate(
             { _id: msg.requestId, status: "approved" },
             { $set: { status: "completed", approvedGroupSecrets: [] } }

@@ -123,13 +123,14 @@ export const rotateInviteSecretHandler = async (req: Request, res: Response) => 
   try {
     const { groupId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
-    const groupSecret = await rotateGroupInviteSecret(groupId);
+    const groupSecret = await rotateGroupInviteSecret(groupId, verifiedPersonId);
     const body = { groupSecret };
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, body);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, body, res.locals.idempotencyMeta);
     return res.status(200).json(body);
   } catch (error) {
     if (error instanceof Error) {
-      return res.status(404).json({ message: error.message });
+      const status = error.message.includes('Only the group owner') ? 403 : 404;
+      return res.status(status).json({ message: error.message });
     }
     return res.status(500).json({ message: 'An unknown error occurred.' });
   }
@@ -140,7 +141,7 @@ export const createDeviceLinkHandler = async (req: Request, res: Response) => {
     const { groupId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     const result = await createDeviceLinkToken(groupId, verifiedPersonId);
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result, res.locals.idempotencyMeta);
     return res.status(200).json(result);
   } catch (error) {
     if (error instanceof Error) {
@@ -183,7 +184,7 @@ export const revokeMyDeviceHandler = async (req: Request, res: Response) => {
     const { groupId, kid } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     await revokeMyDevice(groupId, verifiedPersonId, kid);
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null, res.locals.idempotencyMeta);
     return res.status(204).send();
   } catch (error) {
     if (error instanceof Error) {
@@ -198,7 +199,7 @@ export const recoverMemberDeviceHandler = async (req: Request, res: Response) =>
     const { groupId, personId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     const result = await createMemberRecoveryToken(groupId, verifiedPersonId, personId);
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result, res.locals.idempotencyMeta);
     return res.status(200).json(result);
   } catch (error) {
     if (error instanceof Error) {
@@ -214,7 +215,7 @@ export const kickMemberHandler = async (req: Request, res: Response) => {
     const { groupId, personId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     await kickMember(groupId, verifiedPersonId, personId);
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null, res.locals.idempotencyMeta);
     return res.status(204).send();
   } catch (error) {
     if (error instanceof Error) {

@@ -62,7 +62,7 @@ export const addExpenseHandler = async (req: Request, res: Response) => {
     };
 
     const newExpense = await addExpenseToGroup(groupId, expenseData);
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 201, newExpense);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 201, newExpense, res.locals.idempotencyMeta);
     return res.status(201).json(newExpense);
   } catch (error) {
     return handleError(res, error);
@@ -105,19 +105,24 @@ export const updateExpenseHandler = async (req: Request, res: Response) => {
     const { description, amount, paid_by, split_details, expectedVersion } = req.body;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
 
+    if (paid_by && paid_by !== verifiedPersonId) {
+      return res.status(403).json({ message: "You can only assign paid_by to yourself." });
+    }
+
     const expenseData = {
       description,
       amount,
-      paid_by: paid_by || verifiedPersonId,
+      paid_by: verifiedPersonId as any,
       split_details,
     };
     const updatedExpense = await updateExpenseInGroup(
+      groupId,
       expenseId,
       expenseData,
       verifiedPersonId,
       expectedVersion
     );
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, updatedExpense);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, updatedExpense, res.locals.idempotencyMeta);
     return res.status(200).json(updatedExpense);
   } catch (error) {
     return handleError(res, error);
@@ -128,8 +133,8 @@ export const deleteExpenseHandler = async (req: Request, res: Response) => {
   try {
     const { groupId, expenseId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
-    await deleteExpenseFromGroup(expenseId, verifiedPersonId);
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null);
+    await deleteExpenseFromGroup(groupId, expenseId, verifiedPersonId);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null, res.locals.idempotencyMeta);
     return res.status(204).send();
   } catch (error) {
     return handleError(res, error);
@@ -150,7 +155,7 @@ export const recordSettlementHandler = async (req: Request, res: Response) => {
     }
 
     const settlement = await recordSettlement(groupId, verifiedPersonId, to, amount, note);
-    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 201, settlement);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 201, settlement, res.locals.idempotencyMeta);
     return res.status(201).json(settlement);
   } catch (error) {
     return handleError(res, error);

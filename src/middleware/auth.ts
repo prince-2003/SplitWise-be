@@ -27,7 +27,7 @@ export const verifyGroupSecret = async (
       return;
     }
 
-    const group = await Group.findById(groupId).select('groupSecret').lean();
+    const group = await Group.findById(groupId).select('+groupSecret').lean();
     if (!group) {
       res.status(404).json({ message: 'Group not found.' });
       return;
@@ -72,23 +72,12 @@ export const verifyDeviceSignature = async (
       return;
     }
 
-    // 1. Check idempotency cache first (handles half-acked tunnel drops & blocks replays)
-    const existing = await IdempotencyRecord.findOne({
-      key: nonce,
-      group: groupId,
-      person: personId,
-    }).lean();
-
-    if (existing) {
-      if (existing.statusCode === 204) {
-        res.status(204).send();
-        return;
-      }
-      res.status(existing.statusCode).json(existing.responseBody);
+    if (!/^[a-fA-F0-9]{24}$/.test(personId)) {
+      res.status(401).json({ message: 'Invalid x-person-id format.' });
       return;
     }
 
-    // 2. Load member's registered ECDSA public keys (supports { kid, jwk } and legacy raw JWK)
+    // 1. Load member's registered ECDSA public keys (supports { kid, jwk } and legacy raw JWK)
     const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
     const rawEntries = [
       ...(Array.isArray(balance?.publicKeys) ? balance.publicKeys : []),
@@ -105,20 +94,52 @@ export const verifyDeviceSignature = async (
       return;
     }
 
-    // 3. Reconstruct canonical payload and verify against any authorized device key
+    // 2. Reconstruct canonical payload and verify ECDSA signature BEFORE checking idempotency cache
+    const method = req.method.toUpperCase();
     const apiPath = `${req.baseUrl}${req.path}`.replace(/\/+$/, '') || '/';
     const rawBody: Buffer = (req as any).rawBody ?? Buffer.from('');
     const bodyHash = sha256Hex(rawBody);
-    const canonical = `${req.method.toUpperCase()}:${apiPath}:${nonce}:${bodyHash}`;
+    const canonical = `${method}:${apiPath}:${nonce}:${bodyHash}`;
 
-    const ok = keys.some((k) => verifyEcdsaSignature(k, canonical, signature));
-    if (!ok) {
+    const matchedKey = keys.find((k) => verifyEcdsaSignature(k, canonical, signature));
+    if (!matchedKey) {
       res.status(403).json({ message: 'Invalid ECDSA device signature.' });
       return;
     }
 
+    // 3. Check idempotency cache after signature verification and verify method/path/bodyHash match
+    const existing = await IdempotencyRecord.findOne({
+      key: nonce,
+      group: groupId,
+      person: personId,
+    }).lean();
+
+    if (existing) {
+      if (
+        (existing.method && existing.method !== method) ||
+        (existing.path && existing.path !== apiPath) ||
+        (existing.bodyHash && existing.bodyHash !== bodyHash)
+      ) {
+        res.status(409).json({
+          message: 'Idempotency key (x-nonce) reused with a different request method, path, or payload.',
+        });
+        return;
+      }
+      if (existing.statusCode === 204) {
+        res.status(204).send();
+        return;
+      }
+      res.status(existing.statusCode).json(existing.responseBody);
+      return;
+    }
+
     res.locals.verifiedPersonId = personId;
+    res.locals.verifiedKeyKid =
+      matchedKey?.x && matchedKey?.y
+        ? sha256Hex(`${matchedKey.x}:${matchedKey.y}`).slice(0, 16)
+        : undefined;
     res.locals.idempotencyKey = nonce;
+    res.locals.idempotencyMeta = { method, path: apiPath, bodyHash };
     next();
   } catch {
     res.status(500).json({ message: 'Error verifying device signature.' });
@@ -134,7 +155,8 @@ export const saveIdempotencyResult = async (
   personId: string,
   nonce: string | undefined,
   statusCode: number,
-  responseBody: any
+  responseBody: any,
+  meta?: { method?: string; path?: string; bodyHash?: string }
 ): Promise<void> => {
   if (!nonce) return;
   try {
@@ -142,6 +164,9 @@ export const saveIdempotencyResult = async (
       key: nonce,
       group: groupId,
       person: personId,
+      method: meta?.method,
+      path: meta?.path,
+      bodyHash: meta?.bodyHash,
       statusCode,
       responseBody,
     });

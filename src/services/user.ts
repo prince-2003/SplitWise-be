@@ -73,9 +73,8 @@ export const updatePersonName = async (
   const trimmed = name.trim();
   const lower = trimmed.toLowerCase();
 
-  // Prevent duplicate display names in the user's groups
-  const query = groupId ? { _id: groupId } : { members: personId };
-  const groups = await Group.find(query).populate('members', 'name').lean();
+  // Prevent duplicate display names across all groups the user belongs to (Person.name is global)
+  const groups = await Group.find({ members: personId }).populate('members', 'name').lean();
   for (const g of groups) {
     const conflict = (g.members as any[]).some(
       (m) => m._id.toString() !== personId && m.name?.trim().toLowerCase() === lower
@@ -89,7 +88,10 @@ export const updatePersonName = async (
 };
 
 export const getGroupByPatientId = async (patientID: string) => {
-  const groups = await Group.find({ members: patientID }).populate('members', 'name _id');
+  const groups = await Group.find({ members: patientID })
+    .select('-groupSecret')
+    .populate('members', 'name _id')
+    .lean();
   if (!groups || groups.length === 0) {
     return null;
   }

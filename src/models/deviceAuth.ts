@@ -4,6 +4,7 @@ export interface IDeviceAuthRequest extends Document {
   person: Types.ObjectId;
   kind: "approval" | "account_link";
   code?: string;
+  pollTokenHash?: string;
   tokenHash?: string;
   kid?: string;
   publicKeyJwk?: Record<string, any>;
@@ -27,6 +28,7 @@ const deviceAuthRequestSchema = new Schema<IDeviceAuthRequest>(
       required: true,
     },
     code: { type: String },
+    pollTokenHash: { type: String },
     tokenHash: { type: String, index: true },
     kid: { type: String },
     publicKeyJwk: { type: Schema.Types.Mixed },
