@@ -3,11 +3,13 @@ import { WebSocketServer, WebSocket } from "ws";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Group } from "@/models/group";
-import { sha256Hex, verifyEcdsaSignature } from "@/utils/crypto";
+import { computeKid, safeStringEqual, sha256Hex, verifyEcdsaSignature } from "@/utils/crypto";
 
 type AuthedSocket = WebSocket & {
   personId?: string;
   kid?: string;
+  legacyKid?: string;
+  trustedForAccount?: boolean;
   watchRequestId?: string;
   isAlive?: boolean;
 };
@@ -74,7 +76,13 @@ async function verifyWsDeviceAuth(msg: {
   groupSecret?: unknown;
   nonce?: unknown;
   signature?: unknown;
-}): Promise<{ personId: string; kid: string; revokedRequestId?: string } | null> {
+}): Promise<{
+  personId: string;
+  kid: string;
+  legacyKid?: string;
+  trustedForAccount: boolean;
+  revokedRequestId?: string;
+} | null> {
   const { personId, groupId, groupSecret, nonce, signature } = msg;
   if (
     !isHexObjectId(personId) ||
@@ -88,7 +96,7 @@ async function verifyWsDeviceAuth(msg: {
   }
 
   const group = await Group.findById(groupId).select("+groupSecret").lean();
-  if (!group || group.groupSecret !== groupSecret) return null;
+  if (!group || !safeStringEqual(group.groupSecret, groupSecret)) return null;
 
   const canonical = `WS:/ws:${nonce}:${sha256Hex(Buffer.from(""))}`;
   const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
@@ -121,6 +129,7 @@ async function verifyWsDeviceAuth(msg: {
     return {
       personId: personId.toString(),
       kid: matchedRev.kid || "",
+      trustedForAccount: false,
       revokedRequestId: (matchedRev._id as any).toString(),
     };
   }
@@ -129,13 +138,17 @@ async function verifyWsDeviceAuth(msg: {
   if (!consumeWsNonce(nonceKey)) return null;
 
   const matchedKey = matchedEntry && matchedEntry.jwk ? matchedEntry.jwk : matchedEntry;
-  const kid =
-    matchedEntry?.kid ||
-    (matchedKey?.x && matchedKey?.y
-      ? sha256Hex(`${matchedKey.x}:${matchedKey.y}`).slice(0, 16)
-      : "");
+  const canonicalKid =
+    matchedKey?.x && matchedKey?.y ? computeKid(matchedKey) : (matchedEntry?.kid || "");
+  const legacyKid =
+    matchedEntry?.kid && matchedEntry.kid !== canonicalKid ? matchedEntry.kid : undefined;
 
-  return { personId: balance!.person.toString(), kid };
+  return {
+    personId: balance!.person.toString(),
+    kid: canonicalKid,
+    legacyKid,
+    trustedForAccount: matchedEntry?.trustedForAccount !== false,
+  };
 }
 
 export async function replayPendingApprovalsToSocket(
@@ -165,14 +178,17 @@ export function notifyNewApprovalRequest(
 ) {
   const sockets = userSockets.get(personId);
   if (!sockets || sockets.size === 0) return false;
+  let notified = false;
   for (const ws of sockets) {
+    if (ws.trustedForAccount === false) continue;
     sendJson(ws, {
       type: "device_auth:pending",
       requests: [reqItem],
       replay: false,
     });
+    notified = true;
   }
-  return true;
+  return notified;
 }
 
 export function notifyApprovalResolved(
@@ -199,19 +215,20 @@ export function notifyDeviceRevoked(personId: string, kid: string, requestId?: s
   if (!sockets || sockets.size === 0) return false;
   let notified = false;
   for (const ws of sockets) {
-    if (!ws.kid || ws.kid === kid) {
+    const matchesSocket = !ws.kid || ws.kid === kid || ws.legacyKid === kid;
+    if (matchesSocket) {
       sendJson(ws, {
         type: "device:revoked",
         kid,
         ...(requestId ? { requestId } : {}),
       });
       notified = true;
-      if (ws.kid === kid) {
+      if (ws.kid === kid || ws.legacyKid === kid) {
         setTimeout(() => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.close(4001, "Device revoked");
           }
-        }, 500);
+        }, 3000);
       }
     }
   }
@@ -267,10 +284,16 @@ export function initDeviceAuthWs(server: http.Server) {
             return;
           }
           if (ws.personId) {
-            userSockets.get(ws.personId)?.delete(ws);
+            const oldSet = userSockets.get(ws.personId);
+            if (oldSet) {
+              oldSet.delete(ws);
+              if (oldSet.size === 0) userSockets.delete(ws.personId);
+            }
           }
           ws.personId = verified.personId;
           ws.kid = verified.kid;
+          ws.legacyKid = verified.legacyKid;
+          ws.trustedForAccount = verified.trustedForAccount;
           if (verified.revokedRequestId) {
             sendJson(ws, {
               type: "device:revoked",
@@ -281,29 +304,41 @@ export function initDeviceAuthWs(server: http.Server) {
               if (ws.readyState === WebSocket.OPEN) {
                 ws.close(4001, "Device revoked");
               }
-            }, 500);
+            }, 3000);
             return;
           }
           addToRoom(userSockets, verified.personId, ws);
           sendJson(ws, { type: "auth_ok", personId: verified.personId });
-          await replayPendingApprovalsToSocket(verified.personId, ws);
+          if (verified.trustedForAccount) {
+            await replayPendingApprovalsToSocket(verified.personId, ws);
+          }
         } else if (msg?.type === "device:revoked_ack" && ws.personId && isHexObjectId(msg.requestId)) {
           await DeviceAuthRequest.findOneAndUpdate(
             { _id: msg.requestId, person: ws.personId, kind: "revocation" },
             { $set: { status: "completed" } }
           );
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close(4001, "Device revoked");
+          }
         } else if (msg?.type === "device_auth:ack" && ws.personId && isHexObjectId(msg.requestId)) {
           sendJson(ws, { type: "device_auth:acked", requestId: msg.requestId });
         } else if (msg?.type === "watch_request" && isHexObjectId(msg.requestId)) {
           const doc = await DeviceAuthRequest.findById(msg.requestId);
           if (doc?.pollTokenHash) {
-            if (typeof msg.pollToken !== "string" || sha256Hex(msg.pollToken.trim()) !== doc.pollTokenHash) {
+            const providedHash = typeof msg.pollToken === "string" ? sha256Hex(msg.pollToken.trim()) : "";
+            const matchesCurrent = providedHash === doc.pollTokenHash;
+            const matchesPrev = !!doc.previousPollTokenHash && providedHash === doc.previousPollTokenHash;
+            if (!matchesCurrent && !matchesPrev) {
               sendJson(ws, { type: "auth_error", message: "Invalid pollToken" });
               return;
             }
           }
           if (ws.watchRequestId) {
-            requestSockets.get(ws.watchRequestId)?.delete(ws);
+            const oldSet = requestSockets.get(ws.watchRequestId);
+            if (oldSet) {
+              oldSet.delete(ws);
+              if (oldSet.size === 0) requestSockets.delete(ws.watchRequestId);
+            }
           }
           ws.watchRequestId = msg.requestId;
           addToRoom(requestSockets, msg.requestId, ws);
@@ -326,14 +361,25 @@ export function initDeviceAuthWs(server: http.Server) {
               requestId: msg.requestId,
               status: "denied",
             });
+          } else if (doc.status === "completed") {
+            sendJson(ws, {
+              type: "device_auth:resolved",
+              requestId: msg.requestId,
+              status: "completed",
+            });
           }
         } else if (
           msg?.type === "device_auth:resolved_ack" &&
           isHexObjectId(msg.requestId)
         ) {
-          const doc = await DeviceAuthRequest.findById(msg.requestId).select("pollTokenHash").lean();
+          const doc = await DeviceAuthRequest.findById(msg.requestId)
+            .select("pollTokenHash previousPollTokenHash")
+            .lean();
           if (doc?.pollTokenHash) {
-            if (typeof msg.pollToken !== "string" || sha256Hex(msg.pollToken.trim()) !== doc.pollTokenHash) {
+            const providedHash = typeof msg.pollToken === "string" ? sha256Hex(msg.pollToken.trim()) : "";
+            const matchesCurrent = providedHash === doc.pollTokenHash;
+            const matchesPrev = !!doc.previousPollTokenHash && providedHash === doc.previousPollTokenHash;
+            if (!matchesCurrent && !matchesPrev) {
               return;
             }
           }

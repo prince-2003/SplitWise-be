@@ -1,4 +1,12 @@
-import { createHash, createPublicKey, randomBytes, verify } from 'crypto';
+import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'crypto';
+
+/** Constant-time UTF-8 string comparison. */
+export function safeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
 
 /** Generates a cryptographically secure 256-bit hex token (used for one-time claimToken). */
 export function generateToken(): string {
@@ -8,6 +16,39 @@ export function generateToken(): string {
 /** Computes SHA-256 hex digest of a buffer or string. */
 export function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
+}
+
+/** Computes canonical 16-char hex kid for an ECDSA P-256 JWK. */
+export function computeKid(jwk: Record<string, any>): string {
+  return sha256Hex(`${jwk.x}:${jwk.y}`).slice(0, 16);
+}
+
+/** Validates an ECDSA P-256 public key JWK and returns a sanitized JWK + canonical kid. */
+export function validatePublicKeyJwk(publicKeyJwk: Record<string, any>) {
+  if (
+    !publicKeyJwk ||
+    publicKeyJwk.kty !== 'EC' ||
+    publicKeyJwk.crv !== 'P-256' ||
+    typeof publicKeyJwk.x !== 'string' ||
+    typeof publicKeyJwk.y !== 'string' ||
+    !publicKeyJwk.x ||
+    !publicKeyJwk.y
+  ) {
+    throw new Error('Invalid ECDSA P-256 publicKeyJwk.');
+  }
+  const safeJwk = {
+    kty: publicKeyJwk.kty,
+    crv: publicKeyJwk.crv,
+    x: publicKeyJwk.x,
+    y: publicKeyJwk.y,
+    ext: true,
+  };
+  try {
+    createPublicKey({ key: safeJwk as any, format: 'jwk' });
+  } catch {
+    throw new Error('Invalid ECDSA P-256 curve point.');
+  }
+  return { safeJwk, kid: computeKid(safeJwk) };
 }
 
 /**

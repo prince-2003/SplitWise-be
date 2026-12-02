@@ -13,6 +13,7 @@ export interface IBalance extends Document {
   /** Short-lived one-time token for linking a second device (5-min TTL). */
   deviceLinkToken?: string | null;
   deviceLinkExpiresAt?: Date | null;
+  deviceLinkTrusted?: boolean;
 }
 
 const balanceSchema = new Schema<IBalance>({
@@ -24,6 +25,7 @@ const balanceSchema = new Schema<IBalance>({
   claimToken: { type: String, default: null },
   deviceLinkToken: { type: String, default: null },
   deviceLinkExpiresAt: { type: Date, default: null },
+  deviceLinkTrusted: { type: Boolean, default: false },
 });
 
 balanceSchema.index({ person: 1, group: 1 }, { unique: true });

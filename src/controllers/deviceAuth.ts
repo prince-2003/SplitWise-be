@@ -40,11 +40,13 @@ export const getDeviceApprovalStatusHandler = async (req: Request, res: Response
 };
 
 export const listPendingDeviceApprovalsHandler = async (
-  _req: Request,
+  req: Request,
   res: Response
 ) => {
   try {
-    const list = await listPendingDeviceApprovals(res.locals.verifiedPersonId);
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const list = await listPendingDeviceApprovals(verifiedPersonId);
+    await saveIdempotencyResult(req.params.groupId, verifiedPersonId, res.locals.idempotencyKey, 200, list, res.locals.idempotencyMeta);
     res.status(200).json(list);
   } catch (err) {
     res.status(400).json({ message: (err as Error).message });
@@ -69,7 +71,9 @@ export const respondToDeviceApprovalHandler = async (
     await saveIdempotencyResult(req.params.groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result, res.locals.idempotencyMeta);
     res.status(200).json(result);
   } catch (err) {
-    res.status(400).json({ message: (err as Error).message });
+    const msg = (err as Error).message;
+    const status = msg.includes("not found or expired") ? 404 : 400;
+    res.status(status).json({ message: msg });
   }
 };
 
@@ -107,11 +111,13 @@ export const completeAccountLinkHandler = async (req: Request, res: Response) =>
 };
 
 export const listAccountDevicesHandler = async (
-  _req: Request,
+  req: Request,
   res: Response
 ) => {
   try {
-    const devices = await listAccountDevices(res.locals.verifiedPersonId);
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const devices = await listAccountDevices(verifiedPersonId);
+    await saveIdempotencyResult(req.params.groupId, verifiedPersonId, res.locals.idempotencyKey, 200, devices, res.locals.idempotencyMeta);
     res.status(200).json(devices);
   } catch (err) {
     res.status(400).json({ message: (err as Error).message });
@@ -129,7 +135,9 @@ export const revokeAccountDeviceHandler = async (
     await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null, res.locals.idempotencyMeta);
     res.status(204).send();
   } catch (err) {
-    res.status(404).json({ message: (err as Error).message });
+    const msg = (err as Error).message;
+    const status = msg.includes("not found") ? 404 : 500;
+    res.status(status).json({ message: msg });
   }
 };
 
@@ -156,6 +164,8 @@ export const unlockInvitedGroupsHandler = async (
     await saveIdempotencyResult(req.params.groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result, res.locals.idempotencyMeta);
     res.status(200).json(result);
   } catch (err) {
-    res.status(400).json({ message: (err as Error).message });
+    const msg = (err as Error).message;
+    const status = msg.includes("not found or expired") ? 404 : 400;
+    res.status(status).json({ message: msg });
   }
 };

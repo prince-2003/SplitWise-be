@@ -13,8 +13,10 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-// Use public DNS servers so Node's c-ares resolver can resolve MongoDB Atlas SRV records reliably on Windows
-dns.setServers(["8.8.8.8", "1.1.1.1"]);
+// Use public DNS servers on Windows when resolving MongoDB Atlas SRV records
+if (process.platform === "win32" && (process.env.MONGODB_URI || "").startsWith("mongodb+srv://")) {
+  dns.setServers(["8.8.8.8", "1.1.1.1"]);
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -22,16 +24,6 @@ const MONGODB_URI = process.env.MONGODB_URI || "";
 
 // Trust reverse proxy (Nginx / Render / Vercel) for accurate rate-limit IP detection
 app.set("trust proxy", 1);
-
-mongoose
-  .connect(MONGODB_URI)
-  .then(() => {
-    console.log("Connected to MongoDB");
-  })
-  .catch((error) => {
-    console.error("MongoDB connection error:", error);
-    process.exit(1);
-  });
 
 app.use(helmet());
 
@@ -63,7 +55,7 @@ app.use(
 );
 
 const allowedOrigins = process.env.CORS_ORIGINS
-  ? process.env.CORS_ORIGINS.split(",")
+  ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean)
   : ["http://localhost:5173", "https://dev-dynamics-fe.vercel.app"];
 
 app.use(
@@ -77,11 +69,17 @@ app.use(
       "x-person-id",
       "x-nonce",
       "x-signature",
+      "x-poll-token",
+      "Idempotency-Key",
     ],
   })
 );
 
 app.get("/health", (_req, res) => {
+  if (mongoose.connection.readyState !== 1) {
+    res.status(503).send("DB not ready");
+    return;
+  }
   res.status(200).send("OK");
 });
 
@@ -102,6 +100,15 @@ app.get("/", (_req: Request, res: Response) => {
 const server = http.createServer(app);
 initDeviceAuthWs(server);
 
-server.listen(PORT, () => {
-  console.log(`Server is running on http://localhost:${PORT}`);
-});
+mongoose
+  .connect(MONGODB_URI)
+  .then(() => {
+    console.log("Connected to MongoDB");
+    server.listen(PORT, () => {
+      console.log(`Server is running on http://localhost:${PORT}`);
+    });
+  })
+  .catch((error) => {
+    console.error("MongoDB connection error:", error);
+    process.exit(1);
+  });

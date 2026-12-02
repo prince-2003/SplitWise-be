@@ -38,4 +38,6 @@ const groupSchema = new Schema<IGroup>({
   timestamps: true
 });
 
+groupSchema.index({ members: 1 });
+
 export const Group = model<IGroup>('Group', groupSchema);

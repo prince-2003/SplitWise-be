@@ -13,17 +13,57 @@ export class ConflictError extends Error {
   }
 }
 
-const updateBalance = async (
+const toCents = (amount: number): number => Math.round(amount * 100);
+const fromCents = (cents: number): number => cents / 100;
+
+const addDeltaCents = (
+  map: Map<string, number>,
   personId: string | mongoose.Types.ObjectId,
+  deltaCents: number
+) => {
+  if (deltaCents === 0) return;
+  const key = personId.toString();
+  map.set(key, (map.get(key) ?? 0) + deltaCents);
+};
+
+const applyBalanceDeltas = async (
   groupId: string | mongoose.Types.ObjectId,
-  changeAmount: number,
+  deltasCents: Map<string, number>,
   session: mongoose.ClientSession
 ) => {
-  return Balance.findOneAndUpdate(
-    { person: personId, group: groupId },
-    { $inc: { amount: changeAmount } },
-    { new: true, upsert: true, session }
-  );
+  const nonZero = Array.from(deltasCents.entries()).filter(([, delta]) => delta !== 0);
+  if (nonZero.length === 0) return;
+
+  const personIds = nonZero.map(([id]) => id);
+  const existingDocs = await Balance.find({
+    group: groupId,
+    person: { $in: personIds },
+  })
+    .select("person amount")
+    .session(session)
+    .lean();
+
+  const existingByPerson = new Map<string, number>();
+  for (const doc of existingDocs) {
+    existingByPerson.set(doc.person.toString(), toCents(doc.amount || 0));
+  }
+
+  const ops = nonZero.map(([personId, deltaCents]) => {
+    const currentCents = existingByPerson.get(personId) ?? 0;
+    const nextAmount = fromCents(currentCents + deltaCents);
+    return {
+      updateOne: {
+        filter: { person: personId, group: groupId },
+        update: {
+          $set: { amount: nextAmount },
+          $setOnInsert: { publicKeys: [], publicKeyJwk: null, claimToken: null },
+        },
+        upsert: true,
+      },
+    };
+  });
+
+  await Balance.bulkWrite(ops, { session });
 };
 
 export const runInTransaction = async <T>(
@@ -43,7 +83,9 @@ export const runInTransaction = async <T>(
       }
       const isTransient =
         error?.hasErrorLabel?.("TransientTransactionError") ||
+        error?.hasErrorLabel?.("UnknownTransactionCommitResult") ||
         error?.errorLabels?.includes?.("TransientTransactionError") ||
+        error?.errorLabels?.includes?.("UnknownTransactionCommitResult") ||
         /Write conflict/i.test(error?.message || "");
       if (isTransient && attempt < maxAttempts) {
         await new Promise((r) => setTimeout(r, 40 * attempt));
@@ -64,11 +106,12 @@ export const addExpenseToGroup = async (
   const { description, amount, paid_by, split_details } = expenseData;
 
   return runInTransaction(async (session) => {
+    const amountCents = toCents(amount!);
     const totalSplitCents = split_details!.reduce(
-      (sum: number, split: ISplitDetail) => sum + Math.round(split.share * 100),
+      (sum: number, split: ISplitDetail) => sum + toCents(split.share),
       0
     );
-    if (totalSplitCents !== Math.round(amount! * 100)) {
+    if (totalSplitCents !== amountCents) {
       throw new Error("The sum of splits must equal the total expense amount.");
     }
 
@@ -77,13 +120,13 @@ export const addExpenseToGroup = async (
       throw new Error("Group not found.");
     }
 
-    const memberIds = group.members.map((id) => id.toString());
+    const memberIds = new Set(group.members.map((id) => id.toString()));
     const allInvolvedIds = [
       paid_by,
       ...split_details!.map((s: ISplitDetail) => s.id),
     ];
     for (const personId of allInvolvedIds) {
-      if (!memberIds.includes(personId!.toString())) {
+      if (!memberIds.has(personId!.toString())) {
         throw new Error(
           `Person with ID ${personId} is not a member of this group.`
         );
@@ -91,21 +134,24 @@ export const addExpenseToGroup = async (
     }
 
     const [newExpense] = await Expense.create(
-      [{ description, amount, paid_by, group: groupId, split_details }],
+      [{ description, amount: fromCents(amountCents), paid_by, group: groupId, split_details }],
       { session }
     );
 
-    await updateBalance(paid_by!, groupId, amount!, session);
-
+    const deltasCents = new Map<string, number>();
+    addDeltaCents(deltasCents, paid_by!, amountCents);
     for (const split of split_details!) {
-      await updateBalance(split.id.toString(), groupId, -split.share, session);
+      addDeltaCents(deltasCents, split.id, -toCents(split.share));
     }
+    await applyBalanceDeltas(groupId, deltasCents, session);
+
     return newExpense;
   });
 };
 
 export const getExpensesForGroup = async (groupId: string): Promise<any[]> => {
   const expenses = await Expense.find({ group: groupId, deletedAt: null })
+    .sort({ createdAt: -1 })
     .populate("paid_by", "name")
     .populate("split_details.id", "name")
     .lean();
@@ -113,8 +159,8 @@ export const getExpensesForGroup = async (groupId: string): Promise<any[]> => {
   const transformedExpenses = expenses.map((expense) => ({
     ...expense,
     split_details: expense.split_details.map((split: any) => ({
-      id: split.id._id,
-      name: split.id.name,
+      id: split.id?._id ?? split.id,
+      name: split.id?.name ?? "Former member",
       share: split.share,
     })),
   }));
@@ -125,11 +171,12 @@ export const getExpensesForGroup = async (groupId: string): Promise<any[]> => {
 export const deleteExpenseFromGroup = async (
   groupId: string,
   expenseId: string,
-  verifiedPersonId: string
+  verifiedPersonId: string,
+  expectedVersion?: number
 ): Promise<void> => {
   return runInTransaction(async (session) => {
     const expense = await Expense.findOne({ _id: expenseId, group: groupId }).session(session);
-    if (!expense || expense.deletedAt) {
+    if (!expense) {
       throw new Error("Expense not found.");
     }
 
@@ -137,16 +184,37 @@ export const deleteExpenseFromGroup = async (
       throw new Error("Only the person who paid this expense can delete it.");
     }
 
-    const { group, amount, paid_by, split_details } = expense;
-    await updateBalance(paid_by, group.toString(), -amount, session);
-    for (const split of split_details) {
-      await updateBalance(
-        split.id.toString(),
-        group.toString(),
-        split.share,
-        session
+    if (expense.deletedAt) {
+      if (expectedVersion !== undefined) {
+        throw new ConflictError("This expense was already deleted while you were offline.", {
+          reason: "deleted",
+          deletedAt: expense.deletedAt,
+        });
+      }
+      throw new Error("Expense not found.");
+    }
+
+    if (
+      expectedVersion !== undefined &&
+      (expense.version ?? 1) !== expectedVersion
+    ) {
+      throw new ConflictError(
+        "This expense was modified by someone else while you were offline.",
+        {
+          reason: "version_mismatch",
+          currentVersion: expense.version ?? 1,
+        }
       );
     }
+
+    const { group, amount, paid_by, split_details } = expense;
+    const deltasCents = new Map<string, number>();
+    addDeltaCents(deltasCents, paid_by, -toCents(amount));
+    for (const split of split_details) {
+      addDeltaCents(deltasCents, split.id, toCents(split.share));
+    }
+    await applyBalanceDeltas(group, deltasCents, session);
+
     // Soft delete (tombstone) so offline edits receive a 409 Conflict instead of a blind 404
     await Expense.findByIdAndUpdate(
       expenseId,
@@ -169,6 +237,10 @@ export const updateExpenseInGroup = async (
       throw new Error("Expense not found to update.");
     }
 
+    if (oldExpense.paid_by.toString() !== verifiedPersonId) {
+      throw new Error("Only the person who paid this expense can update it.");
+    }
+
     if (oldExpense.deletedAt) {
       throw new ConflictError("This expense was deleted while you were offline.", {
         reason: "deleted",
@@ -189,38 +261,19 @@ export const updateExpenseInGroup = async (
       );
     }
 
-    if (oldExpense.paid_by.toString() !== verifiedPersonId) {
-      throw new Error("Only the person who paid this expense can update it.");
-    }
-
-    // Reverse old balance effect
-    await updateBalance(
-      oldExpense.paid_by,
-      oldExpense.group.toString(),
-      -oldExpense.amount,
-      session
-    );
-    for (const split of oldExpense.split_details) {
-      await updateBalance(
-        split.id.toString(),
-        oldExpense.group.toString(),
-        split.share,
-        session
-      );
-    }
-
     const { description, amount, paid_by, split_details } = newExpenseData;
 
     if (!split_details || !amount || !paid_by) {
       throw new Error("Missing required expense data.");
     }
 
-    // Validate new splits (exact integer-cent equality)
+    // Validate new splits (exact integer-cent equality) before mutating balances
+    const newAmountCents = toCents(amount);
     const totalSplitCents = split_details.reduce(
-      (sum, split) => sum + Math.round(split.share * 100),
+      (sum, split) => sum + toCents(split.share),
       0
     );
-    if (totalSplitCents !== Math.round(amount * 100)) {
+    if (totalSplitCents !== newAmountCents) {
       throw new Error("The sum of new splits must equal the new total amount.");
     }
 
@@ -228,30 +281,31 @@ export const updateExpenseInGroup = async (
     const group = await Group.findById(oldExpense.group).session(session);
     if (!group) throw new Error("Group not found.");
 
-    const memberIds = group.members.map((id) => id.toString());
+    const memberIds = new Set(group.members.map((id) => id.toString()));
     const allInvolvedIds = [paid_by, ...split_details.map((s) => s.id)];
     for (const personId of allInvolvedIds) {
-      if (!memberIds.includes(personId!.toString())) {
+      if (!memberIds.has(personId!.toString())) {
         throw new Error(`Person with ID ${personId} is not a member of this group.`);
       }
     }
 
-    // Apply new balance effect
-    await updateBalance(paid_by, oldExpense.group.toString(), amount, session);
-    for (const split of split_details) {
-      await updateBalance(
-        split.id.toString(),
-        oldExpense.group.toString(),
-        -split.share,
-        session
-      );
+    // Compute combined net balance delta (reverse old + apply new) in a single bulkWrite
+    const deltasCents = new Map<string, number>();
+    addDeltaCents(deltasCents, oldExpense.paid_by, -toCents(oldExpense.amount));
+    for (const split of oldExpense.split_details) {
+      addDeltaCents(deltasCents, split.id, toCents(split.share));
     }
+    addDeltaCents(deltasCents, paid_by, newAmountCents);
+    for (const split of split_details) {
+      addDeltaCents(deltasCents, split.id, -toCents(split.share));
+    }
+    await applyBalanceDeltas(oldExpense.group, deltasCents, session);
 
     const updatedExpense = await Expense.findByIdAndUpdate(
       expenseId,
       {
         description,
-        amount,
+        amount: fromCents(newAmountCents),
         paid_by,
         split_details,
         version: (oldExpense.version ?? 1) + 1,
@@ -274,7 +328,7 @@ export const getBalances = async (groupId: string) => {
 
   return balances.map((b) => ({
     person: b.person,
-    balance: b.amount,
+    balance: fromCents(toCents(b.amount || 0)),
   }));
 };
 
@@ -283,38 +337,47 @@ export const getSettlements = async (groupId: string) => {
     .populate('person', 'name')
     .lean();
 
-  const debtors: { person: any; amount: number }[] = [];
-  const creditors: { person: any; amount: number }[] = [];
+  const debtors: { person: any; cents: number }[] = [];
+  const creditors: { person: any; cents: number }[] = [];
 
-  rawBalances.forEach((b) => {
-    if (b.amount < 0) {
-      debtors.push({ person: b.person, amount: -b.amount });
-    } else if (b.amount > 0) {
-      creditors.push({ person: b.person, amount: b.amount });
+  for (const b of rawBalances) {
+    const cents = toCents(b.amount || 0);
+    if (cents < 0) {
+      debtors.push({ person: b.person, cents: -cents });
+    } else if (cents > 0) {
+      creditors.push({ person: b.person, cents });
     }
-  });
-
-  debtors.sort((a, b) => b.amount - a.amount);
-  creditors.sort((a, b) => b.amount - a.amount);
+  }
 
   const transactions: { from: any; to: any; amount: number }[] = [];
 
   while (debtors.length > 0 && creditors.length > 0) {
-    const debtor = debtors[0];
-    const creditor = creditors[0];
-    const transactionAmount = Math.round(Math.min(debtor.amount, creditor.amount) * 100) / 100;
+    let maxDebtorIdx = 0;
+    for (let i = 1; i < debtors.length; i++) {
+      if (debtors[i].cents > debtors[maxDebtorIdx].cents) maxDebtorIdx = i;
+    }
+    let maxCreditorIdx = 0;
+    for (let i = 1; i < creditors.length; i++) {
+      if (creditors[i].cents > creditors[maxCreditorIdx].cents) maxCreditorIdx = i;
+    }
 
-    transactions.push({
-      from: debtor.person,
-      to: creditor.person,
-      amount: transactionAmount,
-    });
+    const debtor = debtors[maxDebtorIdx];
+    const creditor = creditors[maxCreditorIdx];
+    const transferCents = Math.min(debtor.cents, creditor.cents);
 
-    debtor.amount -= transactionAmount;
-    creditor.amount -= transactionAmount;
+    if (transferCents > 0) {
+      transactions.push({
+        from: debtor.person,
+        to: creditor.person,
+        amount: fromCents(transferCents),
+      });
+    }
 
-    if (debtor.amount < 0.01) debtors.shift();
-    if (creditor.amount < 0.01) creditors.shift();
+    debtor.cents -= transferCents;
+    creditor.cents -= transferCents;
+
+    if (debtor.cents === 0) debtors.splice(maxDebtorIdx, 1);
+    if (creditor.cents === 0) creditors.splice(maxCreditorIdx, 1);
   }
   return transactions;
 };
@@ -331,8 +394,8 @@ export const recordSettlement = async (
     const group = await Group.findById(groupId).session(session);
     if (!group) throw new Error("Group not found.");
 
-    const memberIds = group.members.map((id) => id.toString());
-    if (!memberIds.includes(fromPersonId) || !memberIds.includes(toPersonId)) {
+    const memberIds = new Set(group.members.map((id) => id.toString()));
+    if (!memberIds.has(fromPersonId) || !memberIds.has(toPersonId)) {
       throw new Error("Both people must be members of this group.");
     }
 
@@ -340,31 +403,39 @@ export const recordSettlement = async (
       throw new Error("You cannot record a settlement with yourself.");
     }
 
-    if (amount <= 0) throw new Error("Settlement amount must be greater than zero.");
+    const amountCents = toCents(amount);
+    if (amountCents <= 0) throw new Error("Settlement amount must be greater than zero.");
 
     const fromBalDoc = await Balance.findOne({ person: fromPersonId, group: groupId }).session(session);
-    if (!fromBalDoc || fromBalDoc.amount >= -0.01) {
+    const fromCentsVal = fromBalDoc ? toCents(fromBalDoc.amount || 0) : 0;
+    if (fromCentsVal >= 0) {
       throw new Error("You do not have an outstanding debt to settle in this group.");
     }
-    if (amount > Math.abs(fromBalDoc.amount) + 0.01) {
+    if (amountCents > Math.abs(fromCentsVal)) {
       throw new Error("Settlement amount cannot exceed your outstanding debt.");
     }
 
     const toBalDoc = await Balance.findOne({ person: toPersonId, group: groupId }).session(session);
-    if (!toBalDoc || toBalDoc.amount <= 0.01) {
+    const toCentsVal = toBalDoc ? toCents(toBalDoc.amount || 0) : 0;
+    if (toCentsVal <= 0) {
       throw new Error("Recipient does not have a positive creditor balance in this group.");
+    }
+    if (amountCents > toCentsVal) {
+      throw new Error("Settlement amount cannot exceed recipient's owed balance.");
     }
 
     // from pays to → from balance goes up (less owed), to balance goes down
-    await updateBalance(fromPersonId, groupId, amount, session);
-    await updateBalance(toPersonId, groupId, -amount, session);
+    const deltasCents = new Map<string, number>();
+    addDeltaCents(deltasCents, fromPersonId, amountCents);
+    addDeltaCents(deltasCents, toPersonId, -amountCents);
+    await applyBalanceDeltas(groupId, deltasCents, session);
 
     const settlement = await Settlement.create(
       [{
         group: groupId,
         from: fromPersonId,
         to: toPersonId,
-        amount,
+        amount: fromCents(amountCents),
         note,
       }],
       { session }

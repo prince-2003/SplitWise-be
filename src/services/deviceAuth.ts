@@ -1,9 +1,9 @@
-import { createPublicKey, randomInt } from "crypto";
+import { randomInt } from "crypto";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Group } from "@/models/group";
 import { Person } from "@/models/user";
-import { generateToken, sha256Hex } from "@/utils/crypto";
+import { computeKid, generateToken, sha256Hex, validatePublicKeyJwk } from "@/utils/crypto";
 import {
   notifyApprovalResolved,
   notifyDeviceRevoked,
@@ -14,39 +14,11 @@ const TTL_MS = 5 * 60 * 1000;
 const MAX_DEVICES = 5;
 const MAX_PENDING_APPROVALS = 5;
 
-function validatePublicKeyJwk(publicKeyJwk: Record<string, any>) {
-  if (
-    !publicKeyJwk ||
-    publicKeyJwk.kty !== "EC" ||
-    publicKeyJwk.crv !== "P-256" ||
-    typeof publicKeyJwk.x !== "string" ||
-    typeof publicKeyJwk.y !== "string" ||
-    !publicKeyJwk.x ||
-    !publicKeyJwk.y
-  ) {
-    throw new Error("Invalid ECDSA P-256 publicKeyJwk.");
-  }
-  const safeJwk = {
-    kty: publicKeyJwk.kty,
-    crv: publicKeyJwk.crv,
-    x: publicKeyJwk.x,
-    y: publicKeyJwk.y,
-    ext: true,
-  };
-  try {
-    createPublicKey({ key: safeJwk as any, format: "jwk" });
-  } catch {
-    throw new Error("Invalid ECDSA P-256 curve point.");
-  }
-  const kid = sha256Hex(`${safeJwk.x}:${safeJwk.y}`).slice(0, 16);
-  return { safeJwk, kid };
-}
-
 function getAllKidsForJwk(jwk: Record<string, any>, storedKid?: string): string[] {
   const kids = new Set<string>();
   if (storedKid) kids.add(storedKid);
   if (jwk?.x && jwk?.y) {
-    kids.add(sha256Hex(`${jwk.x}:${jwk.y}`).slice(0, 16));
+    kids.add(computeKid(jwk));
     kids.add(sha256Hex(`${jwk.x}.${jwk.y}`).slice(0, 16));
   }
   return Array.from(kids);
@@ -64,37 +36,96 @@ async function authorizeKeyAcrossAllGroups(
   const { safeJwk, kid } = validatePublicKeyJwk(publicKeyJwk);
   const label = (deviceLabel || "Browser device").slice(0, 60);
   const groups = await Group.find({ members: personId }).select("+groupSecret").lean();
+  if (groups.length === 0) return [];
+
+  const groupIds = groups.map((g) => g._id);
+  const existingBalances = await Balance.find({
+    person: personId,
+    group: { $in: groupIds },
+  }).lean();
+  const balanceByGroup = new Map<string, any>();
+  for (const b of existingBalances) {
+    balanceByGroup.set(b.group.toString(), b);
+  }
+
+  const evictedDevices = new Map<string, Record<string, any>>();
+  const bulkOps: any[] = [];
   const secrets: { groupId: string; groupSecret: string }[] = [];
+  const now = new Date();
 
   for (const g of groups) {
     const gid = g._id.toString();
-    let balanceDoc = await Balance.findOne({ person: personId, group: gid });
-    if (!balanceDoc) {
-      balanceDoc = await Balance.create({
-        person: personId,
-        group: gid,
-        amount: 0,
-        publicKeys: [],
-      });
-    }
+    const balanceDoc = balanceByGroup.get(gid);
+    const keys: any[] = Array.isArray(balanceDoc?.publicKeys)
+      ? [...balanceDoc.publicKeys]
+      : [];
 
-    const keys = balanceDoc.publicKeys || [];
     const existingIdx = keys.findIndex((k: any) => k.kid === kid);
     if (existingIdx >= 0) {
-      (keys[existingIdx] as any).jwk = safeJwk;
-      keys[existingIdx].label = label;
-      (keys[existingIdx] as any).trustedForAccount = true;
+      keys[existingIdx] = {
+        ...keys[existingIdx],
+        jwk: safeJwk,
+        label,
+        trustedForAccount: true,
+      };
     } else {
-      if (keys.length >= MAX_DEVICES) {
-        keys.shift();
+      while (keys.length >= MAX_DEVICES) {
+        const evicted = keys.shift();
+        const evictedJwk = evicted?.jwk || evicted;
+        if (evictedJwk?.x && evictedJwk?.y) {
+          const evictedKid = evicted?.kid || computeKid(evictedJwk);
+          if (evictedKid !== kid && !evictedDevices.has(evictedKid)) {
+            evictedDevices.set(evictedKid, evictedJwk);
+          }
+        }
       }
-      keys.push({ kid, jwk: safeJwk, label, trustedForAccount: true, addedAt: new Date() } as any);
+      keys.push({ kid, jwk: safeJwk, label, trustedForAccount: true, addedAt: now });
     }
-    balanceDoc.publicKeys = keys as any;
-    balanceDoc.claimToken = null;
-    balanceDoc.markModified("publicKeys");
-    await balanceDoc.save();
+
+    if (balanceDoc) {
+      bulkOps.push({
+        updateOne: {
+          filter: { _id: balanceDoc._id },
+          update: { $set: { publicKeys: keys, claimToken: null } },
+        },
+      });
+    } else {
+      bulkOps.push({
+        updateOne: {
+          filter: { person: personId, group: g._id },
+          update: {
+            $set: { publicKeys: keys, claimToken: null },
+            $setOnInsert: { amount: 0, publicKeyJwk: null },
+          },
+          upsert: true,
+        },
+      });
+    }
     secrets.push({ groupId: gid, groupSecret: g.groupSecret });
+  }
+
+  if (bulkOps.length > 0) {
+    await Balance.bulkWrite(bulkOps);
+  }
+
+  // Notify any devices evicted due to MAX_DEVICES cap
+  for (const [evictedKid, evictedJwk] of evictedDevices.entries()) {
+    const stillPresent = bulkOps.some((op) =>
+      (op.updateOne.update.$set.publicKeys || []).some(
+        (k: any) => (k.kid || (k.jwk?.x && k.jwk?.y ? computeKid(k.jwk) : "")) === evictedKid
+      )
+    );
+    if (!stillPresent) {
+      const revDoc = await DeviceAuthRequest.create({
+        person: personId,
+        kind: "revocation",
+        kid: evictedKid,
+        publicKeyJwk: evictedJwk,
+        status: "pending",
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      });
+      notifyDeviceRevoked(personId, evictedKid, (revDoc._id as any).toString());
+    }
   }
 
   return secrets;
@@ -113,7 +144,10 @@ export const requestDeviceApproval = async (
   const personId = person._id.toString();
   const hasRegisteredDevice = await Balance.exists({
     person: personId,
-    "publicKeys.0": { $exists: true },
+    $or: [
+      { "publicKeys.0": { $exists: true } },
+      { publicKeyJwk: { $ne: null } },
+    ],
   });
   if (!hasRegisteredDevice) {
     return { requiresApproval: false, hasRegisteredDevices: false };
@@ -121,7 +155,7 @@ export const requestDeviceApproval = async (
 
   const { safeJwk, kid } = validatePublicKeyJwk(publicKeyJwk);
 
-  // If this exact device key already has a pending request, rotate its pollToken and reuse it
+  // If this exact device key already has a pending request, preserve previousPollTokenHash so active polls don't 403
   const existing = await DeviceAuthRequest.findOne({
     person: personId,
     kind: "approval",
@@ -131,15 +165,22 @@ export const requestDeviceApproval = async (
   });
   if (existing) {
     const pollToken = generateToken();
+    existing.previousPollTokenHash = existing.pollTokenHash;
     existing.pollTokenHash = sha256Hex(pollToken);
+    if (existing.expiresAt.getTime() - Date.now() < TTL_MS - 60_000) {
+      existing.expiresAt = new Date(Date.now() + TTL_MS);
+    }
     await existing.save();
     const reqId = (existing._id as any).toString();
-    notifyNewApprovalRequest(personId, {
-      _id: reqId,
-      code: existing.code!,
-      deviceLabel: existing.deviceLabel,
-      createdAt: ((existing as any).createdAt || new Date()).toISOString(),
-    });
+    const createdMs = ((existing as any).createdAt ? new Date((existing as any).createdAt).getTime() : 0);
+    if (Date.now() - createdMs > 5000) {
+      notifyNewApprovalRequest(personId, {
+        _id: reqId,
+        code: existing.code!,
+        deviceLabel: existing.deviceLabel,
+        createdAt: ((existing as any).createdAt || new Date()).toISOString(),
+      });
+    }
     return {
       requiresApproval: true,
       hasRegisteredDevices: true,
@@ -196,25 +237,26 @@ export const getDeviceApprovalStatus = async (requestId: string, pollToken?: str
     return { status: "expired" as const };
   }
   if (doc.pollTokenHash) {
-    if (!pollToken || sha256Hex(pollToken.trim()) !== doc.pollTokenHash) {
+    const providedHash = pollToken ? sha256Hex(pollToken.trim()) : "";
+    const matchesCurrent = providedHash === doc.pollTokenHash;
+    const matchesPrevious = !!doc.previousPollTokenHash && providedHash === doc.previousPollTokenHash;
+    if (!pollToken || (!matchesCurrent && !matchesPrevious)) {
       throw new Error("Unauthorized device approval poll.");
     }
   }
+  if (doc.status === "processing") {
+    return { status: "pending" as const };
+  }
   if (doc.status === "approved") {
-    const consumed = await DeviceAuthRequest.findOneAndUpdate(
-      {
-        _id: requestId,
-        kind: "approval",
-        status: "approved",
-        expiresAt: { $gt: new Date() },
-      },
-      { $set: { status: "completed", approvedGroupSecrets: [] } },
-      { new: false }
-    ).lean();
-    if (!consumed) {
-      return { status: "completed" as const };
+    // Allow a 60s retry window so a dropped HTTP response does not strand the user, then auto-expire
+    const graceExpiry = new Date(Math.min(doc.expiresAt.getTime(), Date.now() + 60_000));
+    if (graceExpiry.getTime() < doc.expiresAt.getTime()) {
+      await DeviceAuthRequest.updateOne(
+        { _id: requestId, status: "approved" },
+        { $set: { expiresAt: graceExpiry } }
+      );
     }
-    return { status: "approved" as const, groups: consumed.approvedGroupSecrets || [] };
+    return { status: "approved" as const, groups: doc.approvedGroupSecrets || [] };
   }
   return { status: doc.status };
 };
@@ -237,32 +279,45 @@ export const respondToDeviceApproval = async (
   verifiedPersonId: string,
   action: "approve" | "deny"
 ) => {
-  const doc = await DeviceAuthRequest.findOne({
-    _id: requestId,
-    person: verifiedPersonId,
-    kind: "approval",
-    status: "pending",
-    expiresAt: { $gt: new Date() },
-  });
-  if (!doc) {
+  // Atomically claim the pending request to prevent concurrent approve/deny races
+  const claimed = await DeviceAuthRequest.findOneAndUpdate(
+    {
+      _id: requestId,
+      person: verifiedPersonId,
+      kind: "approval",
+      status: "pending",
+      expiresAt: { $gt: new Date() },
+    },
+    { $set: { status: action === "deny" ? "denied" : "processing" } },
+    { new: true }
+  );
+  if (!claimed) {
     throw new Error("Sign-in request not found or expired.");
   }
 
   if (action === "deny") {
-    doc.status = "denied";
-    await doc.save();
     notifyApprovalResolved(requestId, { status: "denied" });
     return { status: "denied" as const };
   }
 
-  const secrets = await authorizeKeyAcrossAllGroups(
-    verifiedPersonId,
-    doc.publicKeyJwk!,
-    doc.deviceLabel
-  );
-  doc.status = "approved";
-  doc.approvedGroupSecrets = secrets;
-  await doc.save();
+  let secrets: { groupId: string; groupSecret: string }[];
+  try {
+    secrets = await authorizeKeyAcrossAllGroups(
+      verifiedPersonId,
+      claimed.publicKeyJwk!,
+      claimed.deviceLabel
+    );
+    claimed.status = "approved";
+    claimed.approvedGroupSecrets = secrets;
+    await claimed.save();
+  } catch (err) {
+    await DeviceAuthRequest.updateOne(
+      { _id: requestId, status: "processing" },
+      { $set: { status: "pending" } }
+    );
+    throw err;
+  }
+
   notifyApprovalResolved(requestId, { status: "approved", groups: secrets });
   return { status: "approved" as const, groupCount: secrets.length };
 };
@@ -284,6 +339,9 @@ export const completeAccountLink = async (
   publicKeyJwk: Record<string, any>,
   deviceLabel?: string
 ) => {
+  // Validate the JWK curve point BEFORE consuming the one-time accountLinkToken
+  validatePublicKeyJwk(publicKeyJwk);
+
   const tokenHash = sha256Hex(accountLinkToken.trim());
   const doc = await DeviceAuthRequest.findOneAndUpdate(
     {
@@ -372,9 +430,10 @@ export const listAccountDevices = async (personId: string) => {
 
 /** Revokes a device key by kid across ALL groups the user belongs to. */
 export const revokeAccountDevice = async (personId: string, kid: string) => {
-  const balances = await Balance.find({ person: personId });
+  const balances = await Balance.find({ person: personId }).lean();
   let removedCount = 0;
   let removedJwk: Record<string, any> | null = null;
+  const bulkOps: any[] = [];
 
   for (const balance of balances) {
     const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
@@ -394,10 +453,14 @@ export const revokeAccountDevice = async (personId: string, kid: string) => {
     }
 
     if (filtered.length !== existing.length || clearLegacy) {
-      balance.publicKeys = filtered;
-      if (clearLegacy) balance.publicKeyJwk = null;
-      balance.markModified("publicKeys");
-      await balance.save();
+      const updateSet: Record<string, any> = { publicKeys: filtered };
+      if (clearLegacy) updateSet.publicKeyJwk = null;
+      bulkOps.push({
+        updateOne: {
+          filter: { _id: balance._id },
+          update: { $set: updateSet },
+        },
+      });
       removedCount += 1;
     }
   }
@@ -405,6 +468,8 @@ export const revokeAccountDevice = async (personId: string, kid: string) => {
   if (removedCount === 0) {
     throw new Error("Device not found.");
   }
+
+  await Balance.bulkWrite(bulkOps);
 
   let requestId: string | undefined;
   if (removedJwk) {

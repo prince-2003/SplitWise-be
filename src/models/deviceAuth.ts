@@ -9,8 +9,9 @@ export interface IDeviceAuthRequest extends Document {
   kid?: string;
   publicKeyJwk?: Record<string, any>;
   deviceLabel: string;
-  status: "pending" | "approved" | "denied" | "completed";
-  approvedGroupSecrets: { groupId: string; groupSecret: string }[];
+  status: "pending" | "processing" | "approved" | "denied" | "completed";
+  approvedGroupSecrets?: { groupId: string; groupSecret: string }[];
+  previousPollTokenHash?: string;
   expiresAt: Date;
 }
 
@@ -29,13 +30,14 @@ const deviceAuthRequestSchema = new Schema<IDeviceAuthRequest>(
     },
     code: { type: String },
     pollTokenHash: { type: String },
+    previousPollTokenHash: { type: String },
     tokenHash: { type: String, index: true },
     kid: { type: String },
     publicKeyJwk: { type: Schema.Types.Mixed },
     deviceLabel: { type: String, default: "Browser device" },
     status: {
       type: String,
-      enum: ["pending", "approved", "denied", "completed"],
+      enum: ["pending", "processing", "approved", "denied", "completed"],
       default: "pending",
     },
     approvedGroupSecrets: [
@@ -52,6 +54,8 @@ const deviceAuthRequestSchema = new Schema<IDeviceAuthRequest>(
   },
   { timestamps: true }
 );
+
+deviceAuthRequestSchema.index({ person: 1, kind: 1, status: 1, expiresAt: 1 });
 
 export const DeviceAuthRequest = model<IDeviceAuthRequest>(
   "DeviceAuthRequest",

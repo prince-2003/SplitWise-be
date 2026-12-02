@@ -1,33 +1,35 @@
 import { Group } from "@/models/group";
 import { Balance } from "@/models/balance";
+import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Person, IPerson } from "@/models/user";
-import { generateToken, sha256Hex } from "@/utils/crypto";
+import { computeKid, generateToken, sha256Hex, validatePublicKeyJwk } from "@/utils/crypto";
 import { runInTransaction } from "@/services/expenses";
 import { notifyDeviceRevoked, notifyGroupKicked } from "@/ws/deviceAuthWs";
 import { randomUUID } from "crypto";
 
-function computeKid(jwk: Record<string, any>): string {
-  return sha256Hex(`${jwk.x}:${jwk.y}`).slice(0, 16);
-}
-
 const findOrCreatePerson = async (personDetails: IPerson): Promise<IPerson> => {
-  let person = await Person.findOne({
-    email: personDetails.email.toLowerCase(),
-  });
-
-  if (!person) {
-    person = await Person.create({
-      email: personDetails.email.toLowerCase(),
-      name: personDetails.name,
-    });
+  const email = personDetails.email.trim().toLowerCase();
+  const name = personDetails.name.trim();
+  try {
+    const person = await Person.findOneAndUpdate(
+      { email },
+      { $setOnInsert: { email, name } },
+      { upsert: true, new: true }
+    );
+    return person!;
+  } catch (err: any) {
+    if (err?.code === 11000) {
+      const existing = await Person.findOne({ email });
+      if (existing) return existing;
+    }
+    throw err;
   }
-
-  return person;
 };
 
 /**
- * Creates a Balance record with a one-time public claimToken if none exists yet.
- * Never re-issues a claimToken or personToken for an already-claimed member.
+ * Creates a Balance record with a one-time public claimToken if none exists yet,
+ * or re-issues a claimToken if an unclaimed/kicked member had claimToken cleared.
+ * Never re-issues a claimToken for a member who already has a registered key.
  */
 const issueOneTimeClaimToken = async (
   personId: string,
@@ -38,7 +40,12 @@ const issueOneTimeClaimToken = async (
     const hasKey =
       (Array.isArray(existing.publicKeys) && existing.publicKeys.length > 0) ||
       !!existing.publicKeyJwk;
-    return hasKey ? null : existing.claimToken ?? null;
+    if (hasKey) return null;
+    if (existing.claimToken) return existing.claimToken;
+    const newToken = generateToken();
+    existing.claimToken = newToken;
+    await existing.save();
+    return newToken;
   }
   const claimToken = generateToken();
   await Balance.create({
@@ -57,34 +64,69 @@ export const createGroup = async (
   members: IPerson[],
   category: string
 ) => {
+  const seenEmails = new Set<string>();
+  const seenInputNames = new Set<string>();
+  for (const m of members) {
+    const email = m.email.trim().toLowerCase();
+    const memberName = m.name.trim().toLowerCase();
+    if (seenEmails.has(email)) {
+      throw new Error(`Duplicate member email "${email}" in group.`);
+    }
+    if (seenInputNames.has(memberName)) {
+      throw new Error(`A member named "${m.name.trim()}" is duplicated in this group. Please use distinct names.`);
+    }
+    seenEmails.add(email);
+    seenInputNames.add(memberName);
+  }
+
   const memberDocs = await Promise.all(
     members.map((member) => findOrCreatePerson(member))
   );
 
-  const memberIds = memberDocs.map((doc) => doc._id);
-
-  const newGroup = await Group.create({
-    name,
-    members: memberIds,
-    owner: memberIds[0],
-    category,
-  });
-
-  // Issue one-time claimTokens for all initial members
-  const claimTokens: Record<string, string> = {};
+  // Also check resolved Person.name collisions in case existing accounts share a display name
+  const seenResolvedNames = new Set<string>();
   for (const doc of memberDocs) {
-    const ct = await issueOneTimeClaimToken(
-      doc._id!.toString(),
-      newGroup._id!.toString()
-    );
-    if (ct) claimTokens[doc._id!.toString()] = ct;
+    const resolvedLower = doc.name.trim().toLowerCase();
+    if (seenResolvedNames.has(resolvedLower)) {
+      throw new Error(`A member named "${doc.name}" is already in this group. Please use distinct names.`);
+    }
+    seenResolvedNames.add(resolvedLower);
   }
 
-  return {
-    group: newGroup,
-    groupSecret: newGroup.groupSecret,
-    claimTokens,
-  };
+  const memberIds = memberDocs.map((doc) => doc._id);
+
+  return runInTransaction(async (session) => {
+    const [newGroup] = await Group.create(
+      [{
+        name,
+        members: memberIds,
+        owner: memberIds[0],
+        category,
+      }],
+      { session }
+    );
+
+    const claimTokens: Record<string, string> = {};
+    const balanceDocs = memberDocs.map((doc) => {
+      const ct = generateToken();
+      claimTokens[doc._id!.toString()] = ct;
+      return {
+        person: doc._id,
+        group: newGroup._id,
+        amount: 0,
+        claimToken: ct,
+        publicKeyJwk: null,
+        publicKeys: [],
+      };
+    });
+    await Balance.insertMany(balanceDocs, { session });
+
+    return {
+      group: newGroup,
+      groupSecret: newGroup.groupSecret,
+      claimTokens,
+    };
+  });
 };
 
 export const getGroupById = async (groupId: string) => {
@@ -176,15 +218,7 @@ export const claimMemberToken = async (
   publicKeyJwk: Record<string, any>,
   deviceLabel?: string
 ): Promise<{ personId: string }> => {
-  if (
-    !publicKeyJwk ||
-    publicKeyJwk.kty !== "EC" ||
-    publicKeyJwk.crv !== "P-256" ||
-    !publicKeyJwk.x ||
-    !publicKeyJwk.y
-  ) {
-    throw new Error("Invalid ECDSA P-256 publicKeyJwk.");
-  }
+  const { safeJwk, kid } = validatePublicKeyJwk(publicKeyJwk);
 
   const existingDoc = await Balance.findOne({ group: groupId, claimToken }).select("person").lean();
   if (!existingDoc) {
@@ -202,16 +236,9 @@ export const claimMemberToken = async (
     ],
   });
 
-  const safeJwk = {
-    kty: publicKeyJwk.kty,
-    crv: publicKeyJwk.crv,
-    x: publicKeyJwk.x,
-    y: publicKeyJwk.y,
-    ext: true,
-  };
   const deviceEntry = {
-    kid: computeKid(safeJwk),
-    label: deviceLabel || "Primary device",
+    kid,
+    label: (deviceLabel || "Primary device").slice(0, 60),
     addedAt: new Date().toISOString(),
     trustedForAccount: !hasOtherVerifiedDevice,
     jwk: safeJwk,
@@ -221,7 +248,12 @@ export const claimMemberToken = async (
     { group: groupId, claimToken },
     {
       $set: { claimToken: null, publicKeyJwk: null },
-      $push: { publicKeys: deviceEntry },
+      $push: {
+        publicKeys: {
+          $each: [deviceEntry],
+          $slice: -5,
+        },
+      },
     },
     { new: true }
   );
@@ -268,39 +300,34 @@ export const rotateGroupInviteSecret = async (
 /** Generates a 5-minute single-use token so an existing device can authorize a second device. */
 export const createDeviceLinkToken = async (
   groupId: string,
-  personId: string
+  personId: string,
+  trusted = true
 ): Promise<{ linkToken: string; expiresAt: Date }> => {
   const linkToken = generateToken();
   const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
   const updated = await Balance.findOneAndUpdate(
     { group: groupId, person: personId },
-    { $set: { deviceLinkToken: linkToken, deviceLinkExpiresAt: expiresAt } },
+    {
+      $set: {
+        deviceLinkToken: linkToken,
+        deviceLinkExpiresAt: expiresAt,
+        deviceLinkTrusted: trusted,
+      },
+    },
     { new: true }
   );
   if (!updated) throw new Error("Member balance record not found.");
   return { linkToken, expiresAt };
 };
 
-/** Consumes a deviceLinkToken and appends the new device's ECDSA public key to publicKeys[]. */
+/** Consumes a deviceLinkToken and registers the new device's ECDSA public key (deduplicated, max 5). */
 export const completeDeviceLink = async (
   groupId: string,
   linkToken: string,
   publicKeyJwk: Record<string, any>,
   deviceLabel?: string
 ): Promise<{ personId: string; person: { _id: string; name: string; email: string } }> => {
-  const safeJwk = {
-    kty: publicKeyJwk.kty,
-    crv: publicKeyJwk.crv,
-    x: publicKeyJwk.x,
-    y: publicKeyJwk.y,
-    ext: true,
-  };
-  const deviceEntry = {
-    kid: computeKid(safeJwk),
-    label: deviceLabel || "Linked device",
-    addedAt: new Date().toISOString(),
-    jwk: safeJwk,
-  };
+  const { safeJwk, kid } = validatePublicKeyJwk(publicKeyJwk);
 
   const balance = await Balance.findOneAndUpdate(
     {
@@ -309,26 +336,94 @@ export const completeDeviceLink = async (
       deviceLinkExpiresAt: { $gt: new Date() },
     },
     {
-      $set: { deviceLinkToken: null, deviceLinkExpiresAt: null },
-      $push: {
-        publicKeys: {
-          $each: [deviceEntry],
-          $slice: -5,
-        },
+      $set: {
+        deviceLinkToken: null,
+        deviceLinkExpiresAt: null,
+        deviceLinkTrusted: false,
+        claimToken: null,
       },
     },
-    { new: true }
+    { new: false }
   ).populate("person", "name email");
 
   if (!balance) {
     throw new Error("Invalid or expired device link token.");
   }
 
+  const label = (deviceLabel || "Linked device").slice(0, 60);
+  const trustedForAccount = Boolean(balance.deviceLinkTrusted);
+  const existingKeys = Array.isArray(balance.publicKeys) ? [...balance.publicKeys] : [];
+  const existingIdx = existingKeys.findIndex((k: any) => k.kid === kid);
+  const evictedDevices: { kid: string; jwk: Record<string, any> }[] = [];
+
+  if (existingIdx >= 0) {
+    existingKeys[existingIdx] = {
+      ...existingKeys[existingIdx],
+      kid,
+      label,
+      jwk: safeJwk,
+      trustedForAccount:
+        trustedForAccount || existingKeys[existingIdx].trustedForAccount === true,
+    };
+  } else {
+    existingKeys.push({
+      kid,
+      label,
+      addedAt: new Date().toISOString(),
+      trustedForAccount,
+      jwk: safeJwk,
+    });
+    while (existingKeys.length > 5) {
+      const evicted = existingKeys.shift();
+      const evictedJwk = evicted?.jwk || evicted;
+      if (evictedJwk?.x && evictedJwk?.y) {
+        const evictedKid = evicted?.kid || computeKid(evictedJwk);
+        if (evictedKid !== kid) {
+          evictedDevices.push({ kid: evictedKid, jwk: evictedJwk });
+        }
+      }
+    }
+  }
+
+  await Balance.updateOne(
+    { _id: balance._id },
+    { $set: { publicKeys: existingKeys } }
+  );
+
   const personDoc = balance.person as any;
+  const personIdStr = personDoc._id.toString();
+
+  for (const ev of evictedDevices) {
+    const otherBalances = await Balance.find({ person: personIdStr, group: { $ne: groupId } })
+      .select("publicKeys publicKeyJwk")
+      .lean();
+    const activeElsewhere = otherBalances.some((b) => {
+      const entries: any[] = [
+        ...(Array.isArray(b.publicKeys) ? b.publicKeys : []),
+        ...(b.publicKeyJwk ? [b.publicKeyJwk] : []),
+      ];
+      return entries.some((e: any) => {
+        const j = e.jwk || e;
+        return e.kid === ev.kid || (j?.x && j?.y && computeKid(j) === ev.kid);
+      });
+    });
+    if (!activeElsewhere) {
+      const revDoc = await DeviceAuthRequest.create({
+        person: personIdStr,
+        kind: "revocation",
+        kid: ev.kid,
+        publicKeyJwk: ev.jwk,
+        status: "pending",
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      });
+      notifyDeviceRevoked(personIdStr, ev.kid, (revDoc._id as any).toString());
+    }
+  }
+
   return {
-    personId: personDoc._id.toString(),
+    personId: personIdStr,
     person: {
-      _id: personDoc._id.toString(),
+      _id: personIdStr,
       name: personDoc.name,
       email: personDoc.email,
     },
@@ -388,7 +483,21 @@ export const revokeMyDevice = async (groupId: string, personId: string, kid: str
   if (clearLegacy) balance.publicKeyJwk = null;
   balance.markModified("publicKeys");
   await balance.save();
-  notifyDeviceRevoked(personId, kid);
+
+  // Only kill the user's account-wide WS session if this kid is not still active in other groups
+  const remainingBalances = await Balance.find({ person: personId, group: { $ne: groupId } })
+    .select("publicKeys publicKeyJwk")
+    .lean();
+  const stillActiveElsewhere = remainingBalances.some((b) => {
+    const entries: any[] = [
+      ...(Array.isArray(b.publicKeys) ? b.publicKeys : []),
+      ...(b.publicKeyJwk ? [b.publicKeyJwk] : []),
+    ];
+    return entries.some((e: any) => matchesKid(e.jwk || e, e.kid));
+  });
+  if (!stillActiveElsewhere) {
+    notifyDeviceRevoked(personId, kid);
+  }
 };
 
 /**
@@ -419,7 +528,7 @@ export const kickMember = async (
     }
 
     const balance = await Balance.findOne({ group: groupId, person: targetPersonId }).session(session);
-    if (balance && Math.abs(balance.amount || 0) >= 0.01) {
+    if (balance && Math.abs(Math.round((balance.amount || 0) * 100)) >= 1) {
       throw new Error("Cannot remove a member with an unsettled balance. Please settle up first.");
     }
 
@@ -463,5 +572,5 @@ export const createMemberRecoveryToken = async (
     throw new Error("Target person is not a member of this group.");
   }
 
-  return createDeviceLinkToken(groupId, targetPersonId);
+  return createDeviceLinkToken(groupId, targetPersonId, false);
 };

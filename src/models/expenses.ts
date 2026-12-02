@@ -68,4 +68,6 @@ const expenseSchema = new Schema<IExpense>({
   timestamps: true
 });
 
+expenseSchema.index({ group: 1, deletedAt: 1, createdAt: -1 });
+
 export const Expense = model<IExpense>('Expense', expenseSchema);

@@ -56,13 +56,21 @@ export const getPersonById = async (personId: string): Promise<any | null> => {
 
 export const createPerson = async (personData: IPerson): Promise<IPerson> => {
   const email = personData.email.trim().toLowerCase();
-  const existingPerson = await Person.findOne({ email });
-  if (existingPerson) {
-    // Do not overwrite existing user's name on unauthenticated POST /users
-    return existingPerson;
+  const name = personData.name.trim();
+  try {
+    const person = await Person.findOneAndUpdate(
+      { email },
+      { $setOnInsert: { name, email } },
+      { upsert: true, new: true }
+    );
+    return person!;
+  } catch (err: any) {
+    if (err?.code === 11000) {
+      const existing = await Person.findOne({ email });
+      if (existing) return existing;
+    }
+    throw err;
   }
-  const person = new Person({ name: personData.name.trim(), email });
-  return person.save();
 };
 
 export const updatePersonName = async (
@@ -92,8 +100,5 @@ export const getGroupByPatientId = async (patientID: string) => {
     .select('-groupSecret')
     .populate('members', 'name _id')
     .lean();
-  if (!groups || groups.length === 0) {
-    return null;
-  }
-  return groups;
+  return groups || [];
 };

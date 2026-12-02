@@ -20,4 +20,6 @@ const settlementSchema = new Schema<ISettlement>({
   timestamps: true
 });
 
+settlementSchema.index({ group: 1, settledAt: -1 });
+
 export const Settlement = model<ISettlement>('Settlement', settlementSchema);

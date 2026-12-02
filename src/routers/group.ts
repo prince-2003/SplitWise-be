@@ -21,7 +21,7 @@ import {
   unlockInvitedGroupsHandler,
 } from "@/controllers/deviceAuth";
 import { updateMyNameHandler } from "@/controllers/user";
-import { verifyDeviceSignature, verifyGroupSecret } from "@/middleware/auth";
+import { requireTrustedDevice, verifyDeviceSignature, verifyGroupSecret } from "@/middleware/auth";
 import {
   addMemberSchema,
   claimTokenSchema,
@@ -147,6 +147,7 @@ groupRouter.delete(
   validateObjectIdParams('groupId'),
   verifyGroupSecret,
   verifyDeviceSignature,
+  requireTrustedDevice,
   revokeAccountDeviceHandler
 );
 groupRouter.get(
@@ -154,6 +155,7 @@ groupRouter.get(
   validateObjectIdParams('groupId'),
   verifyGroupSecret,
   verifyDeviceSignature,
+  requireTrustedDevice,
   listPendingDeviceApprovalsHandler
 );
 
@@ -162,6 +164,7 @@ groupRouter.post(
   validateObjectIdParams('groupId', 'requestId'),
   verifyGroupSecret,
   verifyDeviceSignature,
+  requireTrustedDevice,
   validateBody(respondDeviceApprovalSchema),
   respondToDeviceApprovalHandler
 );
@@ -171,6 +174,7 @@ groupRouter.post(
   validateObjectIdParams('groupId'),
   verifyGroupSecret,
   verifyDeviceSignature,
+  requireTrustedDevice,
   createAccountLinkHandler
 );
 
@@ -179,6 +183,7 @@ groupRouter.post(
   validateObjectIdParams('groupId'),
   verifyGroupSecret,
   verifyDeviceSignature,
+  requireTrustedDevice,
   validateBody(unlockInvitedSchema),
   unlockInvitedGroupsHandler
 );

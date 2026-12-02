@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
 import { IdempotencyRecord } from '@/models/idempotency';
-import { sha256Hex, verifyEcdsaSignature } from '@/utils/crypto';
+import { safeStringEqual, sha256Hex, verifyEcdsaSignature } from '@/utils/crypto';
 
 /**
  * Verifies the x-group-secret header matches the group's stored secret.
@@ -33,7 +33,7 @@ export const verifyGroupSecret = async (
       return;
     }
 
-    if (group.groupSecret !== secret) {
+    if (!safeStringEqual(group.groupSecret, secret)) {
       res.status(403).json({
         message: 'Invalid group secret. Make sure you are using the correct invite link.',
       });
@@ -108,14 +108,14 @@ export const verifyDeviceSignature = async (
     }
     const matchedKey = matchedEntry && matchedEntry.jwk ? matchedEntry.jwk : matchedEntry;
 
-    // 3. Check idempotency cache after signature verification and verify method/path/bodyHash match
-    const existing = await IdempotencyRecord.findOne({
-      key: nonce,
-      group: groupId,
-      person: personId,
-    }).lean();
-
-    if (existing) {
+    // 3. Check or acquire idempotency record atomically to prevent concurrent duplicate execution
+    const handleExistingIdempotency = (existing: any): boolean => {
+      if (existing.statusCode === 0) {
+        res.status(409).json({
+          message: 'A request with this x-nonce is already in progress. Please retry shortly.',
+        });
+        return true;
+      }
       if (
         (existing.method && existing.method !== method) ||
         (existing.path && existing.path !== apiPath) ||
@@ -124,15 +124,90 @@ export const verifyDeviceSignature = async (
         res.status(409).json({
           message: 'Idempotency key (x-nonce) reused with a different request method, path, or payload.',
         });
-        return;
+        return true;
       }
       if (existing.statusCode === 204) {
         res.status(204).send();
-        return;
+        return true;
       }
       res.status(existing.statusCode).json(existing.responseBody);
+      return true;
+    };
+
+    const existing = await IdempotencyRecord.findOne({
+      key: nonce,
+      group: groupId,
+      person: personId,
+    }).lean();
+
+    if (existing) {
+      handleExistingIdempotency(existing);
       return;
     }
+
+    const lockDoc = {
+      key: nonce,
+      group: groupId,
+      person: personId,
+      method,
+      path: apiPath,
+      bodyHash,
+      statusCode: 0,
+      responseBody: null,
+    };
+
+    try {
+      await IdempotencyRecord.create(lockDoc);
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        const concurrent = await IdempotencyRecord.findOne({
+          key: nonce,
+          group: groupId,
+          person: personId,
+        }).lean();
+        if (concurrent) {
+          handleExistingIdempotency(concurrent);
+          return;
+        }
+        // First request released its failed lock between create and findOne; retry acquiring once
+        try {
+          await IdempotencyRecord.create(lockDoc);
+        } catch (retryErr: any) {
+          if (retryErr?.code === 11000) {
+            const retriedConcurrent = await IdempotencyRecord.findOne({
+              key: nonce,
+              group: groupId,
+              person: personId,
+            }).lean();
+            if (retriedConcurrent) {
+              handleExistingIdempotency(retriedConcurrent);
+              return;
+            }
+            res.status(409).json({
+              message: 'A request with this x-nonce is already in progress. Please retry shortly.',
+            });
+            return;
+          }
+          throw retryErr;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    // Release the in-flight lock if the handler exits without calling saveIdempotencyResult (e.g., 4xx/5xx)
+    const releasePendingLock = () => {
+      IdempotencyRecord.deleteOne({
+        key: nonce,
+        group: groupId,
+        person: personId,
+        statusCode: 0,
+      }).catch(() => {});
+    };
+    res.once('finish', releasePendingLock);
+    res.once('close', () => {
+      if (!res.writableEnded) releasePendingLock();
+    });
 
     res.locals.verifiedPersonId = personId;
     res.locals.verifiedKeyTrusted = matchedEntry?.trustedForAccount !== false;
@@ -149,6 +224,24 @@ export const verifyDeviceSignature = async (
 };
 
 /**
+ * Ensures the verified ECDSA device key is trusted for account-wide operations
+ * (prevents group-only or owner-recovered keys from unlocking/managing other groups).
+ */
+export const requireTrustedDevice = (
+  _req: Request,
+  res: Response,
+  next: NextFunction
+): void => {
+  if (!res.locals.verifiedKeyTrusted) {
+    res.status(403).json({
+      message: 'Verify this device from an existing trusted device before managing account-wide access.',
+    });
+    return;
+  }
+  next();
+};
+
+/**
  * Persists the response of a verified mutation under its nonce (Idempotency-Key)
  * so retries after network drops return the cached result instead of duplicating or failing.
  */
@@ -162,16 +255,19 @@ export const saveIdempotencyResult = async (
 ): Promise<void> => {
   if (!nonce) return;
   try {
-    await IdempotencyRecord.create({
-      key: nonce,
-      group: groupId,
-      person: personId,
-      method: meta?.method,
-      path: meta?.path,
-      bodyHash: meta?.bodyHash,
-      statusCode,
-      responseBody,
-    });
+    await IdempotencyRecord.findOneAndUpdate(
+      { key: nonce, group: groupId, person: personId },
+      {
+        $set: {
+          method: meta?.method,
+          path: meta?.path,
+          bodyHash: meta?.bodyHash,
+          statusCode,
+          responseBody,
+        },
+      },
+      { upsert: true }
+    );
   } catch {
     // Ignore duplicate key race if concurrent retry arrived simultaneously
   }

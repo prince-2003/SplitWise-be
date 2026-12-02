@@ -87,16 +87,27 @@ export const claimTokenSchema = z.object({
   publicKeyJwk: ecPublicKeyJwkSchema,
 });
 
+const hasAtMostTwoDecimals = (val: number) =>
+  Number.isFinite(val) && Math.abs(Math.round(val * 100) - val * 100) < 1e-6;
+
 export const expenseSchema = z.object({
   description: z.string().trim().min(1, 'Description is required.').max(200),
-  amount: z.number().positive('Amount must be greater than 0.').max(10_000_000),
+  amount: z
+    .number()
+    .min(0.01, 'Amount must be at least 0.01.')
+    .max(10_000_000)
+    .refine(hasAtMostTwoDecimals, { message: 'Amount must have at most 2 decimal places.' }),
   paid_by: objectIdSchema.optional(),
   expectedVersion: z.number().int().positive().optional(),
   split_details: z
     .array(
       z.object({
         id: objectIdSchema,
-        share: z.number().nonnegative('Share cannot be negative.'),
+        share: z
+          .number()
+          .nonnegative('Share cannot be negative.')
+          .max(10_000_000)
+          .refine(hasAtMostTwoDecimals, { message: 'Share must have at most 2 decimal places.' }),
       })
     )
     .min(1, 'At least one split participant is required.'),
@@ -104,7 +115,11 @@ export const expenseSchema = z.object({
 
 export const settlementSchema = z.object({
   to: objectIdSchema,
-  amount: z.number().positive('Settlement amount must be greater than 0.').max(10_000_000),
+  amount: z
+    .number()
+    .min(0.01, 'Settlement amount must be at least 0.01.')
+    .max(10_000_000)
+    .refine(hasAtMostTwoDecimals, { message: 'Settlement amount must have at most 2 decimal places.' }),
   note: z.string().trim().max(200).optional(),
 });
 

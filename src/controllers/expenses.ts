@@ -133,7 +133,15 @@ export const deleteExpenseHandler = async (req: Request, res: Response) => {
   try {
     const { groupId, expenseId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
-    await deleteExpenseFromGroup(groupId, expenseId, verifiedPersonId);
+    const rawVersion = req.body?.expectedVersion ?? req.query?.expectedVersion;
+    let expectedVersion: number | undefined;
+    if (rawVersion !== undefined) {
+      if (!/^[1-9]\d*$/.test(String(rawVersion))) {
+        return res.status(400).json({ message: "expectedVersion must be a positive integer." });
+      }
+      expectedVersion = Number(rawVersion);
+    }
+    await deleteExpenseFromGroup(groupId, expenseId, verifiedPersonId, expectedVersion);
     await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 204, null, res.locals.idempotencyMeta);
     return res.status(204).send();
   } catch (error) {

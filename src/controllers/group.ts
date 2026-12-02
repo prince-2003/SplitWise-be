@@ -36,7 +36,10 @@ export const createGroupHandler = async (req: Request, res: Response) => {
     });
   } catch (error) {
     if (error instanceof Error) {
-      return res.status(500).json({ message: error.message });
+      const msg = error.message;
+      const status =
+        msg.toLowerCase().includes('duplicate') || msg.includes('already') ? 409 : 400;
+      return res.status(status).json({ message: msg });
     }
     return res.status(500).json({ message: 'An unknown error occurred.' });
   }
@@ -52,7 +55,10 @@ export const getGroupHandler = async (req: Request, res: Response) => {
     return res.status(200).json(group);
   } catch (error) {
     if (error instanceof Error) {
-      return res.status(500).json({ message: error.message });
+      const msg = error.message;
+      const status =
+        msg.toLowerCase().includes('duplicate') || msg.includes('already') ? 409 : 400;
+      return res.status(status).json({ message: msg });
     }
     return res.status(500).json({ message: 'An unknown error occurred.' });
   }
@@ -109,8 +115,11 @@ export const claimMemberTokenHandler = async (req: Request, res: Response) => {
 export const getInviteSecretHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
     const groupSecret = await getGroupInviteSecret(groupId);
-    return res.status(200).json({ groupSecret });
+    const body = { groupSecret };
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, body, res.locals.idempotencyMeta);
+    return res.status(200).json(body);
   } catch (error) {
     if (error instanceof Error) {
       return res.status(404).json({ message: error.message });
@@ -140,7 +149,11 @@ export const createDeviceLinkHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
-    const result = await createDeviceLinkToken(groupId, verifiedPersonId);
+    const result = await createDeviceLinkToken(
+      groupId,
+      verifiedPersonId,
+      Boolean(res.locals.verifiedKeyTrusted)
+    );
     await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, result, res.locals.idempotencyMeta);
     return res.status(200).json(result);
   } catch (error) {
@@ -170,6 +183,7 @@ export const listMyDevicesHandler = async (req: Request, res: Response) => {
     const { groupId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     const devices = await listMyDevices(groupId, verifiedPersonId);
+    await saveIdempotencyResult(groupId, verifiedPersonId, res.locals.idempotencyKey, 200, devices, res.locals.idempotencyMeta);
     return res.status(200).json(devices);
   } catch (error) {
     if (error instanceof Error) {
