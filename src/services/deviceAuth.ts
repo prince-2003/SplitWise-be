@@ -6,6 +6,7 @@ import { Person } from "@/models/user";
 import { generateToken, sha256Hex } from "@/utils/crypto";
 import {
   notifyApprovalResolved,
+  notifyDeviceRevoked,
   notifyNewApprovalRequest,
 } from "@/ws/deviceAuthWs";
 
@@ -398,4 +399,6 @@ export const revokeAccountDevice = async (personId: string, kid: string) => {
   if (removedCount === 0) {
     throw new Error("Device not found.");
   }
+
+  notifyDeviceRevoked(personId, kid);
 };

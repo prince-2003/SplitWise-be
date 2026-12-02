@@ -3,6 +3,7 @@ import { Balance } from "@/models/balance";
 import { Person, IPerson } from "@/models/user";
 import { generateToken, sha256Hex } from "@/utils/crypto";
 import { runInTransaction } from "@/services/expenses";
+import { notifyDeviceRevoked, notifyGroupKicked } from "@/ws/deviceAuthWs";
 import { randomUUID } from "crypto";
 
 function computeKid(jwk: Record<string, any>): string {
@@ -387,6 +388,7 @@ export const revokeMyDevice = async (groupId: string, personId: string, kid: str
   if (clearLegacy) balance.publicKeyJwk = null;
   balance.markModified("publicKeys");
   await balance.save();
+  notifyDeviceRevoked(personId, kid);
 };
 
 /**
@@ -436,6 +438,7 @@ export const kickMember = async (
       await balance.save({ session });
     }
   });
+  notifyGroupKicked(targetPersonId, groupId);
 };
 
 /**
