@@ -374,17 +374,23 @@ export const listAccountDevices = async (personId: string) => {
 export const revokeAccountDevice = async (personId: string, kid: string) => {
   const balances = await Balance.find({ person: personId });
   let removedCount = 0;
+  let removedJwk: Record<string, any> | null = null;
 
   for (const balance of balances) {
     const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
     const filtered = existing.filter((e: any) => {
       const jwk = e.jwk || e;
-      return !getAllKidsForJwk(jwk, e.kid).includes(kid);
+      const match = getAllKidsForJwk(jwk, e.kid).includes(kid);
+      if (match && !removedJwk && jwk?.x && jwk?.y) {
+        removedJwk = jwk;
+      }
+      return !match;
     });
 
     let clearLegacy = false;
     if (balance.publicKeyJwk && getAllKidsForJwk(balance.publicKeyJwk).includes(kid)) {
       clearLegacy = true;
+      if (!removedJwk) removedJwk = balance.publicKeyJwk;
     }
 
     if (filtered.length !== existing.length || clearLegacy) {
@@ -400,5 +406,18 @@ export const revokeAccountDevice = async (personId: string, kid: string) => {
     throw new Error("Device not found.");
   }
 
-  notifyDeviceRevoked(personId, kid);
+  let requestId: string | undefined;
+  if (removedJwk) {
+    const revDoc = await DeviceAuthRequest.create({
+      person: personId,
+      kind: "revocation",
+      kid,
+      publicKeyJwk: removedJwk,
+      status: "pending",
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    });
+    requestId = (revDoc._id as any).toString();
+  }
+
+  notifyDeviceRevoked(personId, kid, requestId);
 };

@@ -2,7 +2,7 @@ import { Schema, model, Document, Types } from "mongoose";
 
 export interface IDeviceAuthRequest extends Document {
   person: Types.ObjectId;
-  kind: "approval" | "account_link";
+  kind: "approval" | "account_link" | "revocation";
   code?: string;
   pollTokenHash?: string;
   tokenHash?: string;
@@ -24,7 +24,7 @@ const deviceAuthRequestSchema = new Schema<IDeviceAuthRequest>(
     },
     kind: {
       type: String,
-      enum: ["approval", "account_link"],
+      enum: ["approval", "account_link", "revocation"],
       required: true,
     },
     code: { type: String },

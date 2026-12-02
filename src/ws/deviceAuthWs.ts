@@ -74,7 +74,7 @@ async function verifyWsDeviceAuth(msg: {
   groupSecret?: unknown;
   nonce?: unknown;
   signature?: unknown;
-}): Promise<{ personId: string; kid: string } | null> {
+}): Promise<{ personId: string; kid: string; revokedRequestId?: string } | null> {
   const { personId, groupId, groupSecret, nonce, signature } = msg;
   if (
     !isHexObjectId(personId) ||
@@ -90,19 +90,40 @@ async function verifyWsDeviceAuth(msg: {
   const group = await Group.findById(groupId).select("+groupSecret").lean();
   if (!group || group.groupSecret !== groupSecret) return null;
 
+  const canonical = `WS:/ws:${nonce}:${sha256Hex(Buffer.from(""))}`;
   const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
   const rawEntries = [
     ...(Array.isArray(balance?.publicKeys) ? balance.publicKeys : []),
     ...(balance?.publicKeyJwk ? [balance.publicKeyJwk] : []),
   ];
-  if (!balance || rawEntries.length === 0) return null;
+  const matchedEntry = balance
+    ? rawEntries.find((entry: any) => {
+        const k = entry && entry.jwk ? entry.jwk : entry;
+        return verifyEcdsaSignature(k, canonical, signature);
+      })
+    : undefined;
 
-  const canonical = `WS:/ws:${nonce}:${sha256Hex(Buffer.from(""))}`;
-  const matchedEntry = rawEntries.find((entry: any) => {
-    const k = entry && entry.jwk ? entry.jwk : entry;
-    return verifyEcdsaSignature(k, canonical, signature);
-  });
-  if (!matchedEntry) return null;
+  if (!matchedEntry) {
+    // Check if this is a previously revoked device reconnecting to receive its revocation notice
+    const pendingRevocations = await DeviceAuthRequest.find({
+      person: personId,
+      kind: "revocation",
+      status: "pending",
+      expiresAt: { $gt: new Date() },
+    }).lean();
+    const matchedRev = pendingRevocations.find(
+      (r) => r.publicKeyJwk && verifyEcdsaSignature(r.publicKeyJwk, canonical, signature)
+    );
+    if (!matchedRev) return null;
+
+    const nonceKey = `${groupId}:${personId}:${nonce}`;
+    if (!consumeWsNonce(nonceKey)) return null;
+    return {
+      personId: personId.toString(),
+      kid: matchedRev.kid || "",
+      revokedRequestId: (matchedRev._id as any).toString(),
+    };
+  }
 
   const nonceKey = `${groupId}:${personId}:${nonce}`;
   if (!consumeWsNonce(nonceKey)) return null;
@@ -114,7 +135,7 @@ async function verifyWsDeviceAuth(msg: {
       ? sha256Hex(`${matchedKey.x}:${matchedKey.y}`).slice(0, 16)
       : "");
 
-  return { personId: balance.person.toString(), kid };
+  return { personId: balance!.person.toString(), kid };
 }
 
 export async function replayPendingApprovalsToSocket(
@@ -173,7 +194,7 @@ export function notifyApprovalResolved(
   return true;
 }
 
-export function notifyDeviceRevoked(personId: string, kid: string) {
+export function notifyDeviceRevoked(personId: string, kid: string, requestId?: string) {
   const sockets = userSockets.get(personId);
   if (!sockets || sockets.size === 0) return false;
   let notified = false;
@@ -182,6 +203,7 @@ export function notifyDeviceRevoked(personId: string, kid: string) {
       sendJson(ws, {
         type: "device:revoked",
         kid,
+        ...(requestId ? { requestId } : {}),
       });
       notified = true;
       if (ws.kid === kid) {
@@ -189,7 +211,7 @@ export function notifyDeviceRevoked(personId: string, kid: string) {
           if (ws.readyState === WebSocket.OPEN) {
             ws.close(4001, "Device revoked");
           }
-        }, 100);
+        }, 500);
       }
     }
   }
@@ -249,9 +271,27 @@ export function initDeviceAuthWs(server: http.Server) {
           }
           ws.personId = verified.personId;
           ws.kid = verified.kid;
+          if (verified.revokedRequestId) {
+            sendJson(ws, {
+              type: "device:revoked",
+              kid: verified.kid,
+              requestId: verified.revokedRequestId,
+            });
+            setTimeout(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.close(4001, "Device revoked");
+              }
+            }, 500);
+            return;
+          }
           addToRoom(userSockets, verified.personId, ws);
           sendJson(ws, { type: "auth_ok", personId: verified.personId });
           await replayPendingApprovalsToSocket(verified.personId, ws);
+        } else if (msg?.type === "device:revoked_ack" && ws.personId && isHexObjectId(msg.requestId)) {
+          await DeviceAuthRequest.findOneAndUpdate(
+            { _id: msg.requestId, person: ws.personId, kind: "revocation" },
+            { $set: { status: "completed" } }
+          );
         } else if (msg?.type === "device_auth:ack" && ws.personId && isHexObjectId(msg.requestId)) {
           sendJson(ws, { type: "device_auth:acked", requestId: msg.requestId });
         } else if (msg?.type === "watch_request" && isHexObjectId(msg.requestId)) {
