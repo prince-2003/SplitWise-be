@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
+import * as wsMod from '@/ws/deviceAuthWs';
 import {
   addExpenseToGroup,
   ConflictError,
@@ -19,6 +20,7 @@ import {
   recordSettlementHandler,
   updateExpenseHandler,
 } from '@/controllers/expenses';
+import { requireSelfBodyField } from '@/middleware/auth';
 import { Expense } from '@/models/expenses';
 import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
@@ -349,7 +351,7 @@ describe('services/expenses & controllers/expenses', () => {
     // Owner with expectedVersion on already deleted -> ConflictError
     await assert.rejects(
       () => deleteExpenseFromGroup(groupId, expenseId, alice, 2),
-      (err: any) => err instanceof ConflictError && err.details.reason === 'deleted'
+      (err: any) => err instanceof ConflictError && err.details?.reason === 'deleted'
     );
 
     // Active expense with version mismatch -> ConflictError
@@ -369,7 +371,7 @@ describe('services/expenses & controllers/expenses', () => {
     );
     await assert.rejects(
       () => deleteExpenseFromGroup(groupId, expenseId, alice, 1),
-      (err: any) => err instanceof ConflictError && err.details.reason === 'version_mismatch'
+      (err: any) => err instanceof ConflictError && err.details?.reason === 'version_mismatch'
     );
 
     // Successful delete via controller reading expectedVersion from query
@@ -389,6 +391,9 @@ describe('services/expenses & controllers/expenses', () => {
       tombstoned = update;
       return createQueryMock({ _id: expenseId, ...update });
     });
+    t.mock.method(Group, 'findById', () =>
+      createQueryMock({ _id: groupId, members: [alice, bob] })
+    );
     t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
 
     const reqDelBad = createMockReq({
@@ -548,7 +553,7 @@ describe('services/expenses & controllers/expenses', () => {
     assert.equal(byPerson.get(creditor), 0.04);
   });
 
-  it('addExpenseHandler rejects paid_by mismatch with 403 and getSettlementHistory queries sorted desc', async (t) => {
+  it('requireSelfBodyField rejects paid_by mismatch with 403 and getSettlementHistory queries sorted desc', async (t) => {
     const groupId = newObjectId();
     const alice = newObjectId();
     const bob = newObjectId();
@@ -559,11 +564,90 @@ describe('services/expenses & controllers/expenses', () => {
     });
     const res = createMockRes();
     res.locals.verifiedPersonId = alice;
-    await addExpenseHandler(req, res as any);
+    let nextCalled = false;
+    requireSelfBodyField('paid_by')(req, res as any, () => {
+      nextCalled = true;
+    });
+    assert.equal(nextCalled, false);
     assert.equal(res.statusCode, 403);
 
     t.mock.method(Settlement, 'find', () => createQueryMock([{ _id: newObjectId(), amount: 5 }]));
     const hist = await getSettlementHistory(groupId);
     assert.equal(hist.length, 1);
+  });
+
+  it('emits query:invalidate strictly AFTER transaction commit for expense & settlement mutations, and never on abort', async (t) => {
+    const groupId = newObjectId();
+    const alice = newObjectId();
+    const bob = newObjectId();
+
+    const events: any[] = [];
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (personIds: string[], keys: string[][], actor?: any) => {
+      events.push({ personIds, keys, actor });
+      return true;
+    });
+
+    // 1. Aborted transaction must NOT emit query:invalidate
+    const failSession = createMockSession();
+    t.mock.method(mongoose, 'startSession', async () => failSession as any);
+    t.mock.method(Group, 'findById', () => createQueryMock({ _id: groupId, members: [alice, bob] }));
+    await assert.rejects(() =>
+      addExpenseToGroup(groupId, {
+        description: 'Bad split',
+        amount: 10,
+        paid_by: alice as any,
+        split_details: [{ id: alice as any, share: 5 }],
+      })
+    );
+    assert.equal(failSession.aborted, 1);
+    assert.equal(events.length, 0);
+
+    // 2. Committed addExpense emits ['group', groupId, 'expenses'|'balances'|'settlements'] AFTER commit
+    const okSession = createMockSession();
+    t.mock.method(mongoose, 'startSession', async () => okSession as any);
+    t.mock.method(Expense, 'create', async (docs: any[]) => [{ _id: newObjectId(), ...docs[0] }]);
+    t.mock.method(Balance, 'find', () => createQueryMock([]));
+    t.mock.method(Balance, 'bulkWrite', async () => ({}));
+    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+
+    const reqAdd = createMockReq({
+      params: { groupId },
+      body: {
+        description: 'Lunch',
+        amount: 10,
+        split_details: [
+          { id: alice, share: 5 },
+          { id: bob, share: 5 },
+        ],
+      },
+    });
+    const resAdd = createMockRes();
+    resAdd.locals.verifiedPersonId = alice;
+    resAdd.locals.verifiedKeyKid = 'kid-alice';
+    await addExpenseHandler(reqAdd, resAdd as any);
+    assert.equal(resAdd.statusCode, 201);
+    assert.equal(okSession.committed, 1);
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0].personIds, [alice, bob]);
+    assert.deepEqual(events[0].keys, [
+      ['group', groupId, 'expenses'],
+      ['group', groupId, 'balances'],
+      ['group', groupId, 'settlements'],
+    ]);
+    assert.deepEqual(events[0].actor, { personId: alice, kid: 'kid-alice' });
+
+    // 3. Committed recordSettlement emits settlements, settlementsHistory, balances
+    t.mock.method(Balance, 'findOne', (filter: any) =>
+      createQueryMock(filter.person === bob ? { person: bob, amount: -5 } : { person: alice, amount: 5 })
+    );
+    t.mock.method(Settlement, 'create', async (docs: any[]) => [{ _id: newObjectId(), ...docs[0] }]);
+    await recordSettlement(groupId, bob, alice, 5, 'Cash', { personId: bob, kid: 'kid-bob' });
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[1].keys, [
+      ['group', groupId, 'settlements'],
+      ['group', groupId, 'settlementsHistory'],
+      ['group', groupId, 'balances'],
+    ]);
+    assert.deepEqual(events[1].actor, { personId: bob, kid: 'kid-bob' });
   });
 });

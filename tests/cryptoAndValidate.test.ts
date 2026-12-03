@@ -13,6 +13,7 @@ import {
   createUserSchema,
   deviceAuthRequestSchema,
   expenseSchema,
+  joinGroupSchema,
   respondDeviceApprovalSchema,
   settlementSchema,
   validateBody,
@@ -264,5 +265,32 @@ describe('middleware/validate', () => {
     assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'approve' }).success, true);
     assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'deny' }).success, true);
     assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'ignore' }).success, false);
+
+    assert.equal(
+      createUserSchema.safeParse({
+        name: 'Alice',
+        email: 'alice@example.com',
+        publicKeyJwk: kp.publicKeyJwk,
+        deviceLabel: 'Laptop',
+      }).success,
+      true
+    );
+
+    assert.equal(
+      joinGroupSchema.safeParse({
+        name: 'Bob',
+        email: 'BOB@example.com',
+        publicKeyJwk: kp.publicKeyJwk,
+        deviceLabel: 'Phone',
+      }).success,
+      true
+    );
+    assert.equal(
+      joinGroupSchema.safeParse({
+        name: 'Bob',
+        email: 'bob@example.com',
+      }).success,
+      false
+    );
   });
 });

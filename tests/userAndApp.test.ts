@@ -4,14 +4,12 @@ import http from 'http';
 import mongoose from 'mongoose';
 import {
   createPerson,
-  getAllPeople,
-  getGroupByPatientId,
-  getPersonById,
+  getMyGroups,
   updatePersonName,
 } from '@/services/user';
 import {
   createPersonHandler,
-  getGroupByPatientIdHandler,
+  getMyGroupsHandler,
   updateMyNameHandler,
 } from '@/controllers/user';
 import { Person } from '@/models/user';
@@ -19,6 +17,7 @@ import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
 import { Expense } from '@/models/expenses';
 import { IdempotencyRecord } from '@/models/idempotency';
+import * as wsMod from '@/ws/deviceAuthWs';
 import {
   createMockReq,
   createMockRes,
@@ -30,19 +29,108 @@ import {
 } from './helpers/testUtils';
 
 describe('services/user & controllers/user', () => {
-  it('createPerson performs atomic upsert and handles 11000 duplicate key race', async (t) => {
+  it('createPerson performs atomic upsert, handles 11000 race, and registers Person.publicKeys[] only when 0 keys exist', async (t) => {
+    const personId = newObjectId();
+    const kp1 = generateTestKeyPair();
+    const kp2 = generateTestKeyPair();
+
     let capturedArgs: any;
     t.mock.method(Person, 'findOneAndUpdate', async (filter: any, update: any, opts: any) => {
       capturedArgs = { filter, update, opts };
-      return { _id: newObjectId(), email: filter.email, name: update.$setOnInsert.name };
+      return { _id: personId, email: filter.email, name: update.$setOnInsert.name, publicKeys: [] };
     });
 
-    const p1 = await createPerson({ email: '  Alice@Example.COM ', name: '  Alice  ' } as any);
+    const p1 = await createPerson({ email: '  Alice@Example.COM ', name: '  Alice  ' });
     assert.equal(p1.email, 'alice@example.com');
     assert.equal(p1.name, 'Alice');
     assert.deepEqual(capturedArgs.filter, { email: 'alice@example.com' });
     assert.deepEqual(capturedArgs.update, { $setOnInsert: { name: 'Alice', email: 'alice@example.com' } });
     assert.deepEqual(capturedArgs.opts, { upsert: true, new: true });
+
+    // Brand new person with publicKeyJwk -> stores in Person.publicKeys[]
+    t.mock.method(Balance, 'exists', async () => null);
+    t.mock.method(Group, 'exists', async () => null);
+    let callIdx = 0;
+    t.mock.method(Person, 'findOneAndUpdate', async (filter: any, update: any) => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return { _id: personId, email: 'alice@example.com', name: 'Alice', publicKeys: [] };
+      }
+      assert.deepEqual(filter, { _id: personId, 'publicKeys.0': { $exists: false } });
+      return {
+        _id: personId,
+        email: 'alice@example.com',
+        name: 'Alice',
+        publicKeys: update.$push.publicKeys.$each,
+      };
+    });
+
+    const pWithKey = await createPerson({
+      email: 'alice@example.com',
+      name: 'Alice',
+      publicKeyJwk: kp1.publicKeyJwk,
+      deviceLabel: 'Laptop',
+    });
+    assert.equal(pWithKey.publicKeys!.length, 1);
+    assert.equal(pWithKey.publicKeys![0].kid, kp1.kid);
+    assert.equal(pWithKey.publicKeys![0].label, 'Laptop');
+
+    // Existing person who ALREADY has a key in Person.publicKeys -> NEVER adds kp2
+    let pushedSecondKey = false;
+    t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => {
+      if (update.$push) pushedSecondKey = true;
+      return {
+        _id: personId,
+        email: 'alice@example.com',
+        name: 'Alice',
+        publicKeys: [{ kid: kp1.kid, jwk: kp1.publicKeyJwk, label: 'Laptop' }],
+      };
+    });
+    const pExistingPersonKey = await createPerson({
+      email: 'alice@example.com',
+      name: 'Alice',
+      publicKeyJwk: kp2.publicKeyJwk,
+    });
+    assert.equal(pushedSecondKey, false);
+    assert.equal(pExistingPersonKey.publicKeys!.length, 1);
+
+    // Existing pre-invited person with 0 keys in Person.publicKeys but existing Balance/Group -> NEVER adds kp2
+    t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => {
+      if (update.$push) pushedSecondKey = true;
+      return { _id: personId, email: 'alice@example.com', name: 'Alice', publicKeys: [] };
+    });
+    t.mock.method(Balance, 'exists', async () => ({ _id: newObjectId() }));
+    await createPerson({
+      email: 'alice@example.com',
+      name: 'Alice',
+      publicKeyJwk: kp2.publicKeyJwk,
+    });
+    assert.equal(pushedSecondKey, false);
+
+    // Controller returns { _id, name, email, keyRegistered } without leaking publicKeys
+    t.mock.method(Balance, 'exists', async () => null);
+    t.mock.method(Group, 'exists', async () => null);
+    let ctrlCallIdx = 0;
+    t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => {
+      ctrlCallIdx += 1;
+      if (ctrlCallIdx === 1) {
+        return { _id: personId, email: 'new@example.com', name: 'New', publicKeys: [] };
+      }
+      return {
+        _id: personId,
+        email: 'new@example.com',
+        name: 'New',
+        publicKeys: update.$push.publicKeys.$each,
+      };
+    });
+    const reqNew = createMockReq({
+      body: { email: 'new@example.com', name: 'New', publicKeyJwk: kp1.publicKeyJwk },
+    });
+    const resNew = createMockRes();
+    await createPersonHandler(reqNew, resNew as any);
+    assert.equal(resNew.statusCode, 201);
+    assert.equal(resNew.body.keyRegistered, true);
+    assert.equal('publicKeys' in resNew.body, false);
 
     // Simulate E11000 race -> falls back to Person.findOne({ email })
     t.mock.method(Person, 'findOneAndUpdate', async () => {
@@ -51,12 +139,12 @@ describe('services/user & controllers/user', () => {
       throw err;
     });
     t.mock.method(Person, 'findOne', async () => ({
-      _id: newObjectId(),
+      _id: personId,
       email: 'alice@example.com',
       name: 'Existing Alice',
     }));
 
-    const pRace = await createPerson({ email: 'alice@example.com', name: 'Alice' } as any);
+    const pRace = await createPerson({ email: 'alice@example.com', name: 'Alice' });
     assert.equal(pRace.name, 'Existing Alice');
 
     // Controller maps ValidationError to 400
@@ -71,7 +159,7 @@ describe('services/user & controllers/user', () => {
     assert.equal(resErr.statusCode, 400);
   });
 
-  it('getGroupByPatientId returns [] when user has no groups and excludes groupSecret', async (t) => {
+  it('getMyGroups returns [] when user has no groups, excludes groupSecret, and saves account idempotency', async (t) => {
     const personId = newObjectId();
     let capturedSelect: any;
     t.mock.method(Group, 'find', () => {
@@ -89,33 +177,30 @@ describe('services/user & controllers/user', () => {
       };
       return chain;
     });
+    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
 
-    const groups = await getGroupByPatientId(personId);
+    const groups = await getMyGroups(personId);
     assert.deepEqual(groups, []);
     assert.equal(capturedSelect, '-groupSecret');
 
-    const req = createMockReq({ params: { patientID: personId } });
+    const req = createMockReq({ params: {} });
     const res = createMockRes();
-    await getGroupByPatientIdHandler(req, res as any);
+    res.locals.verifiedPersonId = personId;
+    res.locals.idempotencyKey = 'n-my-groups';
+    await getMyGroupsHandler(req, res as any);
     assert.equal(res.statusCode, 200);
     assert.deepEqual(res.body, []);
-
-    const reqMissing = createMockReq({ params: {} });
-    const resMissing = createMockRes();
-    await getGroupByPatientIdHandler(reqMissing, resMissing as any);
-    assert.equal(resMissing.statusCode, 400);
   });
 
-  it('updatePersonName enforces cross-group uniqueness (409) and updates when unique (200)', async (t) => {
+  it('updatePersonName enforces cross-group uniqueness (409), updates when unique (200), and emits query:invalidate', async (t) => {
     const personId = newObjectId();
     const otherId = newObjectId();
     const groupId = newObjectId();
 
-    // Another member in another group already uses the target name (case-insensitive)
     t.mock.method(Group, 'find', () =>
       createQueryMock([
         {
-          _id: newObjectId(),
+          _id: groupId,
           name: 'Work Lunch',
           members: [
             { _id: personId, name: 'Alice' },
@@ -132,7 +217,12 @@ describe('services/user & controllers/user', () => {
     assert.equal(resConflict.statusCode, 409);
     assert.match(resConflict.body.message, /Work Lunch/);
 
-    // Unique name updates Person and saves idempotency result
+    const invEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][], actor?: any) => {
+      invEvents.push({ ids, keys, actor });
+      return true;
+    });
+
     t.mock.method(Person, 'findByIdAndUpdate', async (_id: string, update: any) => ({
       _id: personId,
       name: update.name,
@@ -143,40 +233,39 @@ describe('services/user & controllers/user', () => {
     const reqOk = createMockReq({ params: { groupId }, body: { name: '  Alice Cooper  ' } });
     const resOk = createMockRes();
     resOk.locals.verifiedPersonId = personId;
+    resOk.locals.verifiedKeyKid = 'kid-alice';
     resOk.locals.idempotencyKey = 'n-rename';
     await updateMyNameHandler(reqOk, resOk as any);
     assert.equal(resOk.statusCode, 200);
     assert.equal(resOk.body.name, 'Alice Cooper');
+    assert.equal(invEvents.length, 2);
+    assert.deepEqual(invEvents[0].keys, [
+      ['group', groupId, 'detail'],
+      ['group', groupId, 'expenses'],
+      ['group', groupId, 'balances'],
+      ['group', groupId, 'settlements'],
+      ['group', groupId, 'settlementsHistory'],
+      ['user', personId, 'groups'],
+    ]);
+    assert.deepEqual(invEvents[1].keys, [
+      ['group', groupId, 'detail'],
+      ['group', groupId, 'expenses'],
+      ['group', groupId, 'balances'],
+      ['group', groupId, 'settlements'],
+      ['group', groupId, 'settlementsHistory'],
+      ['user', otherId, 'groups'],
+    ]);
 
-    // Missing person returns 404
     t.mock.method(Person, 'findByIdAndUpdate', async () => null);
     const res404 = createMockRes();
     res404.locals.verifiedPersonId = personId;
     await updateMyNameHandler(reqOk, res404 as any);
     assert.equal(res404.statusCode, 404);
   });
-
-  it('getAllPeople and getPersonById query Person and Balance', async (t) => {
-    const personId = newObjectId();
-    t.mock.method(Person, 'aggregate', async () => [{ _id: personId, name: 'Alice', groups: [] }]);
-    const all = await getAllPeople();
-    assert.equal(all.length, 1);
-
-    t.mock.method(Person, 'findById', () => createQueryMock(null));
-    assert.equal(await getPersonById(personId), null);
-
-    t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, name: 'Alice' }));
-    t.mock.method(Balance, 'find', () =>
-      createQueryMock([{ group: { _id: newObjectId(), name: 'Trip' }, amount: 12.5 }])
-    );
-    const detail = await getPersonById(personId);
-    assert.equal(detail.balances.length, 1);
-    assert.equal(detail.balances[0].amount, 12.5);
-  });
 });
 
-describe('src/index.ts HTTP app wiring & end-to-end signed request', () => {
-  it('mounts health, root, CORS, rawBody capture, disabled GET /users, and signed POST /groups/:groupId/expenses', async (t) => {
+describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
+  it('enforces v2 routes, removes legacy routes, requires ECDSA for expense reads/addMember, and supports /users/me/groups & /users/device-auth/*', async (t) => {
     const prevPort = process.env.PORT;
     process.env.PORT = '0';
 
@@ -188,16 +277,15 @@ describe('src/index.ts HTTP app wiring & end-to-end signed request', () => {
       return capturedServer;
     }) as any);
 
-    const wsMod = require('@/ws/deviceAuthWs');
-    const origInitWs = wsMod.initDeviceAuthWs;
-    t.mock.method(wsMod, 'initDeviceAuthWs', (srv: http.Server) => {
+    const wsInitMod = require('@/ws/deviceAuthWs');
+    const origInitWs = wsInitMod.initDeviceAuthWs;
+    t.mock.method(wsInitMod, 'initDeviceAuthWs', (srv: http.Server) => {
       capturedWss = origInitWs(srv);
       return capturedWss;
     });
 
     t.mock.method(mongoose, 'connect', async () => mongoose);
 
-    // Load src/index.ts cleanly
     const indexPath = require.resolve('@/index');
     delete require.cache[indexPath];
     require('@/index');
@@ -210,58 +298,111 @@ describe('src/index.ts HTTP app wiring & end-to-end signed request', () => {
       const { port } = capturedServer!.address() as { port: number };
       const baseUrl = `http://127.0.0.1:${port}`;
 
-      // 1. Root route
+      // 1. Root & /health
       const rootRes = await fetch(`${baseUrl}/`);
       assert.equal(rootRes.status, 200);
       assert.equal(await rootRes.text(), 'Welcome, to SplitWiser!');
 
-      // 2. /health reflects mongoose.connection.readyState
       const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
       Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });
       const healthDown = await fetch(`${baseUrl}/health`);
       assert.equal(healthDown.status, 503);
-
       Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
       const healthUp = await fetch(`${baseUrl}/health`);
       assert.equal(healthUp.status, 200);
-      assert.equal(await healthUp.text(), 'OK');
       if (origReadyState) {
         Object.defineProperty(mongoose.connection, 'readyState', origReadyState);
       }
 
-      // 3. Disabled PII enumeration endpoints return 404
-      const getUsersRes = await fetch(`${baseUrl}/users`);
-      assert.equal(getUsersRes.status, 404);
-      const getUserByIdRes = await fetch(`${baseUrl}/users/${newObjectId()}`);
-      assert.equal(getUserByIdRes.status, 404);
+      // 2. Removed legacy & PII enumeration endpoints return 404
+      const gid = newObjectId();
+      const pid = newObjectId();
+      assert.equal((await fetch(`${baseUrl}/users`)).status, 404);
+      assert.equal((await fetch(`${baseUrl}/users/${pid}`)).status, 404);
+      assert.equal((await fetch(`${baseUrl}/users/${pid}/groups`)).status, 404);
+      assert.equal((await fetch(`${baseUrl}/groups/${gid}/device-auth/devices`)).status, 404);
 
-      // 4. CORS allows configured origin
+      // 3. CORS allows configured origin
       const corsRes = await fetch(`${baseUrl}/`, {
         headers: { Origin: 'http://localhost:5173' },
       });
       assert.equal(corsRes.headers.get('access-control-allow-origin'), 'http://localhost:5173');
 
-      // 5. End-to-end signed POST /groups/:groupId/expenses through real Express middleware stack
-      const groupId = newObjectId();
+      // 4. GET /groups/:groupId/expenses rejects x-group-secret alone (401), requires ECDSA headers
+      const groupSecret = 'e2e-group-secret';
+      const readWithSecretOnly = await fetch(`${baseUrl}/groups/${gid}/expenses`, {
+        headers: { 'x-group-secret': groupSecret },
+      });
+      assert.equal(readWithSecretOnly.status, 401);
+
+      // POST /groups/:groupId/members also rejects x-group-secret alone (401)
+      const addMemberSecretOnly = await fetch(`${baseUrl}/groups/${gid}/members`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-group-secret': groupSecret },
+        body: JSON.stringify({ member: { name: 'Bob', email: 'bob@example.com' } }),
+      });
+      assert.equal(addMemberSecretOnly.status, 401);
+
+      // 5. Account-level GET /users/me/groups & GET /users/device-auth/devices work via Person.publicKeys[]
+      const kp = generateTestKeyPair();
       const alice = newObjectId();
       const bob = newObjectId();
-      const kp = generateTestKeyPair();
-      const groupSecret = 'e2e-group-secret';
 
-      t.mock.method(Group, 'findById', () =>
-        createQueryMock({ _id: groupId, groupSecret, members: [alice, bob] })
-      );
-      t.mock.method(Balance, 'findOne', () =>
+      t.mock.method(Person, 'findById', () =>
         createQueryMock({
-          group: groupId,
-          person: alice,
-          publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, trustedForAccount: true }],
+          _id: alice,
+          name: 'Alice',
+          publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Laptop' }],
         })
       );
+      t.mock.method(Group, 'find', () =>
+        createQueryMock([{ _id: gid, name: 'Trip', members: [{ _id: alice, name: 'Alice' }] }])
+      );
+      t.mock.method(Balance, 'find', () => createQueryMock([]));
       t.mock.method(IdempotencyRecord, 'findOne', () => createQueryMock(null));
       t.mock.method(IdempotencyRecord, 'create', async (doc: any) => doc);
       t.mock.method(IdempotencyRecord, 'deleteOne', async () => ({ deletedCount: 1 }));
       t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+
+      const nMe = `nme-${newObjectId()}`;
+      const sigMe = kp.signHttp('GET', '/users/me/groups', nMe, '');
+      const myGroupsRes = await fetch(`${baseUrl}/users/me/groups`, {
+        headers: { 'x-person-id': alice, 'x-nonce': nMe, 'x-signature': sigMe },
+      });
+      assert.equal(myGroupsRes.status, 200);
+      const myGroupsJson: any = await myGroupsRes.json();
+      assert.equal(myGroupsJson.length, 1);
+      assert.equal(myGroupsJson[0].name, 'Trip');
+
+      const nDev = `ndev-${newObjectId()}`;
+      const sigDev = kp.signHttp('GET', '/users/device-auth/devices', nDev, '');
+      const accDevsRes = await fetch(`${baseUrl}/users/device-auth/devices`, {
+        headers: { 'x-person-id': alice, 'x-nonce': nDev, 'x-signature': sigDev },
+      });
+      assert.equal(accDevsRes.status, 200);
+      const accDevsJson: any = await accDevsRes.json();
+      assert.equal(accDevsJson.length, 1);
+      assert.equal(accDevsJson[0].kid, kp.kid);
+
+      // 6. Signed GET /groups/:groupId/expenses & POST /groups/:groupId/expenses through real Express stack
+      t.mock.method(Group, 'findById', () =>
+        createQueryMock({ _id: gid, groupSecret, members: [alice, bob] })
+      );
+      t.mock.method(Balance, 'findOne', () =>
+        createQueryMock({
+          group: gid,
+          person: alice,
+          publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, trustedForAccount: true }],
+        })
+      );
+      t.mock.method(Expense, 'find', () => createQueryMock([]));
+
+      const nRead = `nread-${newObjectId()}`;
+      const sigRead = kp.signHttp('GET', `/groups/${gid}/expenses`, nRead, '');
+      const expReadRes = await fetch(`${baseUrl}/groups/${gid}/expenses`, {
+        headers: { 'x-person-id': alice, 'x-nonce': nRead, 'x-signature': sigRead },
+      });
+      assert.equal(expReadRes.status, 200);
 
       const session = createMockSession();
       t.mock.method(mongoose, 'startSession', async () => session as any);
@@ -285,13 +426,12 @@ describe('src/index.ts HTTP app wiring & end-to-end signed request', () => {
         ],
       });
       const nonce = `e2e-${newObjectId()}`;
-      const sig = kp.signHttp('POST', `/groups/${groupId}/expenses`, nonce, payloadStr);
+      const sig = kp.signHttp('POST', `/groups/${gid}/expenses`, nonce, payloadStr);
 
-      const expRes = await fetch(`${baseUrl}/groups/${groupId}/expenses`, {
+      const expRes = await fetch(`${baseUrl}/groups/${gid}/expenses`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-group-secret': groupSecret,
           'x-person-id': alice,
           'x-nonce': nonce,
           'x-signature': sig,

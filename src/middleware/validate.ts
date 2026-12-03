@@ -42,9 +42,18 @@ export const validateBody = (schema: ZodSchema) => {
 
 // ── Schemas ───────────────────────────────────────────────────────────────────
 
+const ecPublicKeyJwkSchema = z.object({
+  kty: z.literal('EC'),
+  crv: z.literal('P-256'),
+  x: z.string().min(1).max(256),
+  y: z.string().min(1).max(256),
+}).passthrough();
+
 export const createUserSchema = z.object({
   name: z.string().trim().min(1, 'Name is required.').max(80),
   email: z.string().trim().toLowerCase().email('Valid email is required.'),
+  publicKeyJwk: ecPublicKeyJwkSchema.optional(),
+  deviceLabel: z.string().trim().max(80).optional(),
 });
 
 const GROUP_CATEGORIES = [
@@ -67,19 +76,19 @@ export const createGroupSchema = z.object({
     .max(50),
 });
 
+export const joinGroupSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required.').max(80),
+  email: z.string().trim().toLowerCase().email('Valid email is required.'),
+  publicKeyJwk: ecPublicKeyJwkSchema,
+  deviceLabel: z.string().trim().max(80).optional(),
+});
+
 export const addMemberSchema = z.object({
   member: z.object({
     name: z.string().trim().min(1, 'Member name is required.').max(80),
     email: z.string().trim().toLowerCase().email('Valid member email is required.'),
   }),
 });
-
-const ecPublicKeyJwkSchema = z.object({
-  kty: z.literal('EC'),
-  crv: z.literal('P-256'),
-  x: z.string().min(1).max(256),
-  y: z.string().min(1).max(256),
-}).passthrough();
 
 export const claimTokenSchema = z.object({
   claimToken: z.string().trim().min(16, 'Invalid claimToken.'),

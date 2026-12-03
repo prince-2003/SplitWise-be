@@ -3,7 +3,9 @@ import { WebSocketServer, WebSocket } from "ws";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Group } from "@/models/group";
-import { computeKid, safeStringEqual, sha256Hex, verifyEcdsaSignature } from "@/utils/crypto";
+import { Person } from "@/models/user";
+import { safeStringEqual, sha256Hex, verifyEcdsaSignature } from "@/utils/crypto";
+import { extractKidInfo, findMatchingKeyEntry } from "@/utils/deviceKeys";
 
 type AuthedSocket = WebSocket & {
   personId?: string;
@@ -86,30 +88,66 @@ async function verifyWsDeviceAuth(msg: {
   const { personId, groupId, groupSecret, nonce, signature } = msg;
   if (
     !isHexObjectId(personId) ||
-    !isHexObjectId(groupId) ||
-    typeof groupSecret !== "string" ||
     typeof nonce !== "string" ||
     !nonce ||
-    typeof signature !== "string"
+    typeof signature !== "string" ||
+    !signature
   ) {
     return null;
   }
 
-  const group = await Group.findById(groupId).select("+groupSecret").lean();
-  if (!group || !safeStringEqual(group.groupSecret, groupSecret)) return null;
-
+  const hasGroupScope = groupId !== undefined || groupSecret !== undefined;
   const canonical = `WS:/ws:${nonce}:${sha256Hex(Buffer.from(""))}`;
-  const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
-  const rawEntries = [
-    ...(Array.isArray(balance?.publicKeys) ? balance.publicKeys : []),
-    ...(balance?.publicKeyJwk ? [balance.publicKeyJwk] : []),
-  ];
-  const matchedEntry = balance
-    ? rawEntries.find((entry: any) => {
-        const k = entry && entry.jwk ? entry.jwk : entry;
-        return verifyEcdsaSignature(k, canonical, signature);
-      })
-    : undefined;
+  let balances: any[] = [];
+  let nonceKey: string;
+  let matchedPersonKeyEntry: any = undefined;
+
+  if (hasGroupScope) {
+    if (!isHexObjectId(groupId) || typeof groupSecret !== "string" || !groupSecret) {
+      return null;
+    }
+    const group = await Group.findById(groupId).select("+groupSecret").lean();
+    if (
+      !group ||
+      !group.groupSecret ||
+      !safeStringEqual(group.groupSecret, groupSecret) ||
+      !Array.isArray(group.members) ||
+      !group.members.some((m: any) => m.toString() === personId)
+    ) {
+      return null;
+    }
+    const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
+    if (balance) balances = [balance];
+    nonceKey = `${groupId}:${personId}:${nonce}`;
+  } else {
+    nonceKey = `account:${personId}:${nonce}`;
+    const person = await Person.findById(personId).select("publicKeys").lean();
+    const personEntries = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
+    matchedPersonKeyEntry = findMatchingKeyEntry(personEntries, canonical, signature);
+
+    if (!matchedPersonKeyEntry) {
+      const groups = await Group.find({ members: personId }).select("_id").lean();
+      const groupIds = groups.map((g: any) => g._id);
+      balances =
+        groupIds.length > 0
+          ? await Balance.find({ person: personId, group: { $in: groupIds } }).lean()
+          : [];
+    }
+  }
+
+  let matchedBalance: any = undefined;
+  let matchedEntry: any = matchedPersonKeyEntry;
+  if (!matchedEntry) {
+    for (const b of balances) {
+      const rawEntries = Array.isArray(b?.publicKeys) ? b.publicKeys : [];
+      const found = findMatchingKeyEntry(rawEntries, canonical, signature);
+      if (found) {
+        matchedBalance = b;
+        matchedEntry = found;
+        break;
+      }
+    }
+  }
 
   if (!matchedEntry) {
     // Check if this is a previously revoked device reconnecting to receive its revocation notice
@@ -124,7 +162,6 @@ async function verifyWsDeviceAuth(msg: {
     );
     if (!matchedRev) return null;
 
-    const nonceKey = `${groupId}:${personId}:${nonce}`;
     if (!consumeWsNonce(nonceKey)) return null;
     return {
       personId: personId.toString(),
@@ -134,20 +171,15 @@ async function verifyWsDeviceAuth(msg: {
     };
   }
 
-  const nonceKey = `${groupId}:${personId}:${nonce}`;
   if (!consumeWsNonce(nonceKey)) return null;
 
-  const matchedKey = matchedEntry && matchedEntry.jwk ? matchedEntry.jwk : matchedEntry;
-  const canonicalKid =
-    matchedKey?.x && matchedKey?.y ? computeKid(matchedKey) : (matchedEntry?.kid || "");
-  const legacyKid =
-    matchedEntry?.kid && matchedEntry.kid !== canonicalKid ? matchedEntry.kid : undefined;
+  const { canonicalKid, legacyKid } = extractKidInfo(matchedEntry);
 
   return {
-    personId: balance!.person.toString(),
-    kid: canonicalKid,
+    personId: matchedBalance?.person?.toString() || personId.toString(),
+    kid: canonicalKid || "",
     legacyKid,
-    trustedForAccount: matchedEntry?.trustedForAccount !== false,
+    trustedForAccount: matchedPersonKeyEntry ? true : matchedEntry?.trustedForAccount !== false,
   };
 }
 
@@ -247,6 +279,54 @@ export function notifyGroupKicked(personId: string, groupId: string) {
   return true;
 }
 
+export interface QueryInvalidationActor {
+  personId?: string;
+  kid?: string;
+}
+
+function emitQueryInvalidation(
+  personIds: string[],
+  keys: string[][],
+  actor: QueryInvalidationActor | undefined,
+  trustedOnly: boolean
+): boolean {
+  if (!keys || keys.length === 0) return false;
+  let sent = false;
+  const payload = {
+    type: "query:invalidate",
+    keys,
+    ...(actor?.personId ? { actorPersonId: actor.personId } : {}),
+    ...(actor?.kid ? { actorKid: actor.kid } : {}),
+  };
+  const uniqueIds = new Set(personIds.map((id) => id.toString()));
+  for (const personId of uniqueIds) {
+    const sockets = userSockets.get(personId);
+    if (!sockets || sockets.size === 0) continue;
+    for (const ws of sockets) {
+      if (trustedOnly && ws.trustedForAccount === false) continue;
+      sendJson(ws, payload);
+      sent = true;
+    }
+  }
+  return sent;
+}
+
+export function notifyQueryInvalidation(
+  personIds: string[],
+  keys: string[][],
+  actor?: QueryInvalidationActor
+): boolean {
+  return emitQueryInvalidation(personIds, keys, actor, false);
+}
+
+export function notifyTrustedQueryInvalidation(
+  personIds: string[],
+  keys: string[][],
+  actor?: QueryInvalidationActor
+): boolean {
+  return emitQueryInvalidation(personIds, keys, actor, true);
+}
+
 export function initDeviceAuthWs(server: http.Server) {
   const allowedOrigins = process.env.CORS_ORIGINS
     ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim())
@@ -280,7 +360,11 @@ export function initDeviceAuthWs(server: http.Server) {
         if (msg?.type === "auth_device") {
           const verified = await verifyWsDeviceAuth(msg);
           if (!verified) {
-            sendJson(ws, { type: "auth_error", message: "Invalid device signature" });
+            sendJson(ws, {
+              type: "auth_error",
+              code: "device_auth_failed",
+              message: "Invalid device signature",
+            });
             return;
           }
           if (ws.personId) {
@@ -329,7 +413,11 @@ export function initDeviceAuthWs(server: http.Server) {
             const matchesCurrent = providedHash === doc.pollTokenHash;
             const matchesPrev = !!doc.previousPollTokenHash && providedHash === doc.previousPollTokenHash;
             if (!matchesCurrent && !matchesPrev) {
-              sendJson(ws, { type: "auth_error", message: "Invalid pollToken" });
+              sendJson(ws, {
+                type: "auth_error",
+                code: "poll_token_invalid",
+                message: "Invalid pollToken",
+              });
               return;
             }
           }

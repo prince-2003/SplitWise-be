@@ -7,58 +7,69 @@ import {
   updateExpenseHandler,
   recordSettlementHandler,
   getSettlementHistoryHandler,
-} from "@/controllers/expenses";
-import { verifyGroupSecret, verifyDeviceSignature } from "@/middleware/auth";
+} from '@/controllers/expenses';
+import {
+  authenticateGroupDevice,
+  enforceIdempotency,
+  requireGroupMember,
+  requireSelfBodyField,
+} from '@/middleware/auth';
 import {
   expenseSchema,
   settlementSchema,
   validateBody,
   validateObjectIdParams,
-} from "@/middleware/validate";
-import { Router } from "express";
+} from '@/middleware/validate';
+import { Router } from 'express';
 
 const expenseRouter = Router({ mergeParams: true });
 
 // Validate :groupId on every nested route
 expenseRouter.use(validateObjectIdParams('groupId'));
 
-// ── READ ONLY (require groupSecret so strangers with only groupId cannot read) ──
-expenseRouter.get('/expenses', verifyGroupSecret, getExpensesHandler);
-expenseRouter.get('/balances', verifyGroupSecret, getGroupBalancesHandler);
-expenseRouter.get('/settlements', verifyGroupSecret, getGroupSettlementsHandler);
-expenseRouter.get('/settlements/history', verifyGroupSecret, getSettlementHistoryHandler);
+// ── READ ONLY (strictly ECDSA-authenticated group members) ───────────────────
+expenseRouter.get('/expenses', authenticateGroupDevice, requireGroupMember, getExpensesHandler);
+expenseRouter.get('/balances', authenticateGroupDevice, requireGroupMember, getGroupBalancesHandler);
+expenseRouter.get('/settlements', authenticateGroupDevice, requireGroupMember, getGroupSettlementsHandler);
+expenseRouter.get('/settlements/history', authenticateGroupDevice, requireGroupMember, getSettlementHistoryHandler);
 
-// ── WRITE + DEVICE SIGNATURE + IDEMPOTENCY + ZOD VALIDATION ───────────────────
+// ── WRITE: DEVICE AUTH -> GROUP MEMBERSHIP -> VALIDATION -> SELF FIELD -> IDEMPOTENCY
 expenseRouter.post(
   '/expenses',
-  verifyGroupSecret,
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
   validateBody(expenseSchema),
+  requireSelfBodyField('paid_by'),
+  enforceIdempotency,
   addExpenseHandler
 );
 
 expenseRouter.put(
   '/expenses/:expenseId',
   validateObjectIdParams('expenseId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
   validateBody(expenseSchema),
+  requireSelfBodyField('paid_by'),
+  enforceIdempotency,
   updateExpenseHandler
 );
 
 expenseRouter.delete(
   '/expenses/:expenseId',
   validateObjectIdParams('expenseId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
   deleteExpenseHandler
 );
 
 expenseRouter.post(
   '/settlements',
-  verifyGroupSecret,
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
   validateBody(settlementSchema),
+  enforceIdempotency,
   recordSettlementHandler
 );
 

@@ -1,8 +1,17 @@
 import { Schema, model, Document } from 'mongoose';
 
+export interface IPersonPublicKey {
+  kid: string;
+  jwk: Record<string, any>;
+  label: string;
+  addedAt: Date | string;
+}
+
 export interface IPerson extends Document {
   email: string;
   name: string;
+  /** Account-trusted ECDSA P-256 public keys (max 5). */
+  publicKeys?: IPersonPublicKey[];
 }
 
 const personSchema = new Schema<IPerson>({
@@ -18,6 +27,10 @@ const personSchema = new Schema<IPerson>({
     type: String,
     required: [true, 'Name is required.'],
     trim: true
+  },
+  publicKeys: {
+    type: [Schema.Types.Mixed],
+    default: []
   }
 }, {
   timestamps: true

@@ -1,82 +1,86 @@
 import { Balance } from '@/models/balance';
 import { Group } from '@/models/group';
 import { Person, IPerson } from '@/models/user';
+import { ConflictError } from '@/utils/errors';
+import { parsePublicKeyJwk } from '@/utils/deviceKeys';
+import { notifyQueryInvalidation, QueryInvalidationActor } from '@/ws/deviceAuthWs';
 
+export interface CreatePersonInput {
+  name: string;
+  email: string;
+  publicKeyJwk?: Record<string, any>;
+  deviceLabel?: string;
+}
 
-
-export const getAllPeople = async (): Promise<any[]> => {
-  return Person.aggregate([
-    {
-      $lookup: {
-        from: 'groups',
-        localField: '_id',
-        foreignField: 'members',
-        as: 'groups'
-      }
-    },
-   
-    {
-      $project: {
-        _id: 1,
-        name: 1,
-        email: 1,
-        createdAt: 1,
-        updatedAt: 1,
-        groups: {
-          $map: {
-            input: '$groups',
-            as: 'group',
-            in: {
-              _id: '$$group._id',
-              name: '$$group.name'
-            }
-          }
-        }
-      }
-    }
-  ]);
-};
-
-export const getPersonById = async (personId: string): Promise<any | null> => {
-  const person = await Person.findById(personId).lean();
-  if (!person) {
-    return null;
-  }
-
-  const balances = await Balance.find({ person: personId })
-    .populate('group', 'name'); 
-
-  const balanceDetails = balances.map(b => ({
-    group: b.group, 
-    amount: b.amount
-  }));
-
-  return { ...person, balances: balanceDetails };
-};
-
-export const createPerson = async (personData: IPerson): Promise<IPerson> => {
+export const createPerson = async (personData: CreatePersonInput): Promise<IPerson> => {
   const email = personData.email.trim().toLowerCase();
   const name = personData.name.trim();
+
+  let parsedKey: { safeJwk: Record<string, any>; kid: string } | null = null;
+  if (personData.publicKeyJwk) {
+    parsedKey = parsePublicKeyJwk(personData.publicKeyJwk);
+  }
+
+  let person: IPerson | null = null;
   try {
-    const person = await Person.findOneAndUpdate(
+    person = await Person.findOneAndUpdate(
       { email },
       { $setOnInsert: { name, email } },
       { upsert: true, new: true }
     );
-    return person!;
   } catch (err: any) {
     if (err?.code === 11000) {
       const existing = await Person.findOne({ email });
-      if (existing) return existing;
+      if (existing) person = existing;
+      else throw err;
+    } else {
+      throw err;
     }
-    throw err;
   }
+
+  if (parsedKey && person) {
+    const hasPersonKeys = Array.isArray(person.publicKeys) && person.publicKeys.length > 0;
+    const hasExistingMembershipOrBalance =
+      !hasPersonKeys &&
+      Boolean(
+        (await Balance.exists({ person: person._id })) ||
+          (await Group.exists({ members: person._id }))
+      );
+
+    if (!hasPersonKeys && !hasExistingMembershipOrBalance) {
+      const entry = {
+        kid: parsedKey.kid,
+        jwk: parsedKey.safeJwk,
+        label: (personData.deviceLabel || 'Primary device').slice(0, 60),
+        addedAt: new Date().toISOString(),
+      };
+      const updated = await Person.findOneAndUpdate(
+        { _id: person._id, 'publicKeys.0': { $exists: false } },
+        { $push: { publicKeys: { $each: [entry], $slice: -5 } } },
+        { new: true }
+      );
+      if (updated) {
+        person = updated;
+      }
+    }
+  }
+
+  return person!;
+};
+
+export const getMyGroups = async (personId: string) => {
+  const groups = await Group.find({ members: personId })
+    .select('-groupSecret')
+    .populate('members', 'name _id')
+    .lean();
+  return groups || [];
 };
 
 export const updatePersonName = async (
   personId: string,
   name: string,
-  groupId?: string
+  _groupId?: string,
+  actor?: QueryInvalidationActor
 ): Promise<IPerson | null> => {
   const trimmed = name.trim();
   const lower = trimmed.toLowerCase();
@@ -88,17 +92,35 @@ export const updatePersonName = async (
       (m) => m._id.toString() !== personId && m.name?.trim().toLowerCase() === lower
     );
     if (conflict) {
-      throw new Error(`Another member in "${g.name}" already uses the name "${trimmed}".`);
+      throw new ConflictError(`Another member in "${g.name}" already uses the name "${trimmed}".`);
     }
   }
 
-  return Person.findByIdAndUpdate(personId, { name: trimmed }, { new: true });
-};
+  const updated = await Person.findByIdAndUpdate(personId, { name: trimmed }, { new: true });
+  if (!updated) return null;
 
-export const getGroupByPatientId = async (patientID: string) => {
-  const groups = await Group.find({ members: patientID })
-    .select('-groupSecret')
-    .populate('members', 'name _id')
-    .lean();
-  return groups || [];
+  const keysByMember = new Map<string, string[][]>();
+  for (const g of groups) {
+    const gid = g._id.toString();
+    const groupKeys: string[][] = [
+      ['group', gid, 'detail'],
+      ['group', gid, 'expenses'],
+      ['group', gid, 'balances'],
+      ['group', gid, 'settlements'],
+      ['group', gid, 'settlementsHistory'],
+    ];
+    for (const m of (g.members as any[]) || []) {
+      const mId = (m?._id ?? m).toString();
+      const existingKeys = keysByMember.get(mId) || [];
+      existingKeys.push(...groupKeys);
+      keysByMember.set(mId, existingKeys);
+    }
+  }
+
+  for (const [mId, keys] of keysByMember.entries()) {
+    keys.push(['user', mId, 'groups']);
+    notifyQueryInvalidation([mId], keys, actor);
+  }
+
+  return updated;
 };

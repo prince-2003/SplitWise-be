@@ -2,7 +2,7 @@ import { Schema, model, Document, Types } from 'mongoose';
 
 export interface IIdempotencyRecord extends Document {
   key: string;
-  group: Types.ObjectId;
+  group: Types.ObjectId | null;
   person: Types.ObjectId;
   method?: string;
   path?: string;
@@ -14,7 +14,7 @@ export interface IIdempotencyRecord extends Document {
 
 const idempotencySchema = new Schema<IIdempotencyRecord>({
   key: { type: String, required: true },
-  group: { type: Schema.Types.ObjectId, ref: 'Group', required: true },
+  group: { type: Schema.Types.ObjectId, ref: 'Group', required: false, default: null },
   person: { type: Schema.Types.ObjectId, ref: 'Person', required: true },
   method: { type: String },
   path: { type: String },

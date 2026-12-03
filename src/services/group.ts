@@ -2,12 +2,45 @@ import { Group } from "@/models/group";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Person, IPerson } from "@/models/user";
-import { computeKid, generateToken, sha256Hex, validatePublicKeyJwk } from "@/utils/crypto";
+import { computeKid, generateToken } from "@/utils/crypto";
+import {
+  MAX_DEVICES,
+  matchesKid,
+  parsePublicKeyJwk,
+  removePersonPublicKey,
+  upsertPersonPublicKey,
+} from "@/utils/deviceKeys";
+import {
+  BadRequestError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+} from "@/utils/errors";
 import { runInTransaction } from "@/services/expenses";
-import { notifyDeviceRevoked, notifyGroupKicked } from "@/ws/deviceAuthWs";
+import {
+  notifyDeviceRevoked,
+  notifyGroupKicked,
+  notifyQueryInvalidation,
+  QueryInvalidationActor,
+} from "@/ws/deviceAuthWs";
 import { randomUUID } from "crypto";
 
-const findOrCreatePerson = async (personDetails: IPerson): Promise<IPerson> => {
+const formatSafeGroup = (group: any) => ({
+  _id: group._id,
+  name: group.name,
+  category: group.category,
+  owner: group.owner,
+  members: Array.isArray(group.members)
+    ? group.members.map((m: any) =>
+        m && typeof m === "object" && "_id" in m
+          ? { _id: m._id, name: m.name }
+          : { _id: m }
+      )
+    : [],
+  createdAt: group.createdAt,
+});
+
+const findOrCreatePerson = async (personDetails: Pick<IPerson, "email" | "name">): Promise<IPerson> => {
   const email = personDetails.email.trim().toLowerCase();
   const name = personDetails.name.trim();
   try {
@@ -37,9 +70,7 @@ const issueOneTimeClaimToken = async (
 ): Promise<string | null> => {
   const existing = await Balance.findOne({ person: personId, group: groupId });
   if (existing) {
-    const hasKey =
-      (Array.isArray(existing.publicKeys) && existing.publicKeys.length > 0) ||
-      !!existing.publicKeyJwk;
+    const hasKey = Array.isArray(existing.publicKeys) && existing.publicKeys.length > 0;
     if (hasKey) return null;
     if (existing.claimToken) return existing.claimToken;
     const newToken = generateToken();
@@ -53,7 +84,6 @@ const issueOneTimeClaimToken = async (
     group: groupId,
     amount: 0,
     claimToken,
-    publicKeyJwk: null,
     publicKeys: [],
   });
   return claimToken;
@@ -64,16 +94,19 @@ export const createGroup = async (
   members: IPerson[],
   category: string
 ) => {
+  if (!Array.isArray(members) || members.length === 0) {
+    throw new BadRequestError("At least one member is required.");
+  }
   const seenEmails = new Set<string>();
   const seenInputNames = new Set<string>();
   for (const m of members) {
     const email = m.email.trim().toLowerCase();
     const memberName = m.name.trim().toLowerCase();
     if (seenEmails.has(email)) {
-      throw new Error(`Duplicate member email "${email}" in group.`);
+      throw new ConflictError(`Duplicate member email "${email}" in group.`);
     }
     if (seenInputNames.has(memberName)) {
-      throw new Error(`A member named "${m.name.trim()}" is duplicated in this group. Please use distinct names.`);
+      throw new ConflictError(`A member named "${m.name.trim()}" is duplicated in this group. Please use distinct names.`);
     }
     seenEmails.add(email);
     seenInputNames.add(memberName);
@@ -88,14 +121,14 @@ export const createGroup = async (
   for (const doc of memberDocs) {
     const resolvedLower = doc.name.trim().toLowerCase();
     if (seenResolvedNames.has(resolvedLower)) {
-      throw new Error(`A member named "${doc.name}" is already in this group. Please use distinct names.`);
+      throw new ConflictError(`A member named "${doc.name}" is already in this group. Please use distinct names.`);
     }
     seenResolvedNames.add(resolvedLower);
   }
 
   const memberIds = memberDocs.map((doc) => doc._id);
 
-  return runInTransaction(async (session) => {
+  const txResult = await runInTransaction(async (session) => {
     const [newGroup] = await Group.create(
       [{
         name,
@@ -115,7 +148,6 @@ export const createGroup = async (
         group: newGroup._id,
         amount: 0,
         claimToken: ct,
-        publicKeyJwk: null,
         publicKeys: [],
       };
     });
@@ -127,26 +159,36 @@ export const createGroup = async (
       claimTokens,
     };
   });
+
+  for (const mId of memberIds) {
+    const idStr = mId!.toString();
+    notifyQueryInvalidation([idStr], [["user", idStr, "groups"]]);
+  }
+
+  return txResult;
 };
 
 export const getGroupById = async (groupId: string) => {
-  // Only expose _id and name for members — never expose email or groupSecret
+  // Only expose _id, name, category, owner, members: [{ _id, name }], createdAt — never expose email or groupSecret
   const group = await Group.findById(groupId)
     .populate("members", "name")
     .lean();
 
   if (!group) return null;
 
-  const { groupSecret: _secret, ...safeGroup } = group as any;
-  return safeGroup;
+  return formatSafeGroup(group);
 };
 
-export const addMember = async (groupId: string, memberDetails: IPerson) => {
+export const addMember = async (
+  groupId: string,
+  memberDetails: IPerson,
+  actor?: QueryInvalidationActor
+) => {
   const existingGroup = await Group.findById(groupId)
     .populate("members", "name email")
     .lean();
   if (!existingGroup) {
-    throw new Error("Group not found.");
+    throw new NotFoundError("Group not found.");
   }
 
   const inputEmail = memberDetails.email?.trim().toLowerCase();
@@ -156,7 +198,7 @@ export const addMember = async (groupId: string, memberDetails: IPerson) => {
       (m: any) => m.email?.trim().toLowerCase() === inputEmail
     )
   ) {
-    throw new Error("Person is already a member of this group.");
+    throw new ConflictError("Person is already a member of this group.");
   }
 
   const inputName = memberDetails.name?.trim().toLowerCase();
@@ -166,7 +208,7 @@ export const addMember = async (groupId: string, memberDetails: IPerson) => {
       (m: any) => m.name?.trim().toLowerCase() === inputName
     )
   ) {
-    throw new Error(
+    throw new ConflictError(
       `A member named "${memberDetails.name.trim()}" is already in this group. Please use a distinct name.`
     );
   }
@@ -178,7 +220,7 @@ export const addMember = async (groupId: string, memberDetails: IPerson) => {
   );
 
   if (alreadyMember) {
-    throw new Error("Person is already a member of this group.");
+    throw new ConflictError("Person is already a member of this group.");
   }
 
   const targetName = (person.name || memberDetails.name).trim().toLowerCase();
@@ -186,7 +228,7 @@ export const addMember = async (groupId: string, memberDetails: IPerson) => {
     (m: any) => m.name?.trim().toLowerCase() === targetName
   );
   if (duplicateName) {
-    throw new Error(
+    throw new ConflictError(
       `A member named "${person.name}" is already in this group. Please use a distinct name.`
     );
   }
@@ -202,9 +244,193 @@ export const addMember = async (groupId: string, memberDetails: IPerson) => {
     groupId
   );
 
+  const memberIds = new Set<string>(
+    (updatedGroup?.members || []).map((m: any) => (m?._id ?? m).toString())
+  );
+  memberIds.add(person._id!.toString());
+  for (const mId of memberIds) {
+    notifyQueryInvalidation(
+      [mId],
+      [
+        ["group", groupId, "detail"],
+        ["user", mId, "groups"],
+      ],
+      actor
+    );
+  }
+
   return {
     group: updatedGroup,
     claimToken,
+  };
+};
+
+/**
+ * Allows a user with a valid invite secret (`x-group-secret`) to join a group directly
+ * by registering their ECDSA P-256 public key.
+ */
+export const joinGroup = async (
+  groupId: string,
+  input: {
+    name: string;
+    email: string;
+    publicKeyJwk: Record<string, any>;
+    deviceLabel?: string;
+  }
+) => {
+  const { safeJwk, kid } = parsePublicKeyJwk(input.publicKeyJwk);
+
+  const existingGroup = await Group.findById(groupId)
+    .populate("members", "name email")
+    .lean();
+  if (!existingGroup) {
+    throw new NotFoundError("Group not found.");
+  }
+
+  const normalizedEmail = input.email.trim().toLowerCase();
+  if (
+    existingGroup.members.some(
+      (m: any) => m.email?.trim().toLowerCase() === normalizedEmail
+    )
+  ) {
+    throw new ConflictError("Person is already a member of this group.");
+  }
+
+  const inputNameLower = input.name.trim().toLowerCase();
+  if (
+    existingGroup.members.some(
+      (m: any) => m.name?.trim().toLowerCase() === inputNameLower
+    )
+  ) {
+    throw new ConflictError(
+      `A member named "${input.name.trim()}" is already in this group. Please use a distinct name.`
+    );
+  }
+
+  const person = await findOrCreatePerson({
+    name: input.name,
+    email: normalizedEmail,
+  });
+
+  const personIdStr = person._id!.toString();
+  if (existingGroup.members.some((m: any) => m._id.toString() === personIdStr)) {
+    throw new ConflictError("Person is already a member of this group.");
+  }
+
+  const resolvedNameLower = (person.name || input.name).trim().toLowerCase();
+  if (
+    existingGroup.members.some(
+      (m: any) => m.name?.trim().toLowerCase() === resolvedNameLower
+    )
+  ) {
+    throw new ConflictError(
+      `A member named "${person.name}" is already in this group. Please use a distinct name.`
+    );
+  }
+
+  const personKeys = Array.isArray(person.publicKeys) ? person.publicKeys : [];
+  const sameKidInPerson = personKeys.some((k: any) => k?.kid === kid);
+  const hasDifferentPersonKey = personKeys.some((k: any) => k?.kid !== kid);
+  const hasOtherBalanceKey =
+    !sameKidInPerson &&
+    !hasDifferentPersonKey &&
+    Boolean(
+      await Balance.exists({
+        person: person._id,
+        group: { $ne: groupId },
+        "publicKeys.0": { $exists: true },
+      })
+    );
+  const trustedForAccount =
+    sameKidInPerson || (!hasDifferentPersonKey && !hasOtherBalanceKey);
+
+  const addedAt = new Date().toISOString();
+  const label = (input.deviceLabel || "Primary device").slice(0, 60);
+  const deviceEntry = {
+    kid,
+    label,
+    addedAt,
+    trustedForAccount,
+    jwk: safeJwk,
+  };
+
+  const updatedGroup = await Group.findByIdAndUpdate(
+    groupId,
+    { $addToSet: { members: person._id } },
+    { new: true }
+  )
+    .select("-groupSecret")
+    .populate("members", "name")
+    .lean();
+
+  const existingBalance = await Balance.findOne({
+    person: person._id,
+    group: groupId,
+  }).lean();
+
+  if (existingBalance) {
+    const keys = Array.isArray(existingBalance.publicKeys)
+      ? [...existingBalance.publicKeys]
+      : [];
+    const idx = keys.findIndex((k: any) => k?.kid === kid);
+    if (idx >= 0) {
+      keys[idx] = {
+        ...keys[idx],
+        ...deviceEntry,
+        trustedForAccount: trustedForAccount || keys[idx].trustedForAccount === true,
+      };
+    } else {
+      keys.push(deviceEntry);
+      while (keys.length > MAX_DEVICES) keys.shift();
+    }
+    await Balance.updateOne(
+      { _id: existingBalance._id },
+      { $set: { publicKeys: keys, claimToken: null } }
+    );
+  } else {
+    await Balance.create({
+      person: person._id,
+      group: groupId,
+      amount: 0,
+      publicKeys: [deviceEntry],
+      claimToken: null,
+    });
+  }
+
+  if (trustedForAccount && !sameKidInPerson) {
+    await upsertPersonPublicKey(personIdStr, {
+      kid,
+      jwk: safeJwk,
+      label,
+      addedAt,
+    });
+  }
+
+  const memberIds = new Set<string>(
+    ((updatedGroup?.members as any[]) || []).map((m: any) => (m?._id ?? m).toString())
+  );
+  memberIds.add(personIdStr);
+  const actor: QueryInvalidationActor = { personId: personIdStr, kid };
+  for (const mId of memberIds) {
+    notifyQueryInvalidation(
+      [mId],
+      [
+        ["group", groupId, "detail"],
+        ["user", mId, "groups"],
+      ],
+      actor
+    );
+  }
+
+  return {
+    personId: personIdStr,
+    person: {
+      _id: personIdStr,
+      name: person.name,
+      email: person.email,
+    },
+    trustedForAccount,
+    group: updatedGroup ? formatSafeGroup(updatedGroup) : null,
   };
 };
 
@@ -217,41 +443,57 @@ export const claimMemberToken = async (
   claimToken: string,
   publicKeyJwk: Record<string, any>,
   deviceLabel?: string
-): Promise<{ personId: string }> => {
-  const { safeJwk, kid } = validatePublicKeyJwk(publicKeyJwk);
+): Promise<{
+  personId: string;
+  person: { _id: string; name: string; email: string };
+  trustedForAccount: boolean;
+}> => {
+  const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
 
   const existingDoc = await Balance.findOne({ group: groupId, claimToken }).select("person").lean();
   if (!existingDoc) {
-    throw new Error("Invalid or already-claimed invite token.");
+    throw new ForbiddenError("Invalid or already-claimed invite token.");
   }
+
+  const personIdStr = existingDoc.person.toString();
+  const person = await Person.findById(personIdStr).select("name email publicKeys").lean();
+  const personKeys = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
+  const sameKidInPerson = personKeys.some((k: any) => k?.kid === kid);
+  const hasDifferentPersonKey = personKeys.some((k: any) => k?.kid !== kid);
 
   // Only treat this claimed key as account-trusted if the user has no other verified devices yet.
   // If they already have a verified device elsewhere, this claimToken only unlocks THIS group.
-  const hasOtherVerifiedDevice = await Balance.exists({
-    person: existingDoc.person,
-    group: { $ne: groupId },
-    $or: [
-      { "publicKeys.0": { $exists: true } },
-      { publicKeyJwk: { $ne: null } },
-    ],
-  });
+  const hasOtherVerifiedDevice =
+    !sameKidInPerson &&
+    (hasDifferentPersonKey ||
+      Boolean(
+        await Balance.exists({
+          person: existingDoc.person,
+          group: { $ne: groupId },
+          "publicKeys.0": { $exists: true },
+        })
+      ));
+
+  const trustedForAccount = sameKidInPerson || !hasOtherVerifiedDevice;
+  const addedAt = new Date().toISOString();
+  const label = (deviceLabel || "Primary device").slice(0, 60);
 
   const deviceEntry = {
     kid,
-    label: (deviceLabel || "Primary device").slice(0, 60),
-    addedAt: new Date().toISOString(),
-    trustedForAccount: !hasOtherVerifiedDevice,
+    label,
+    addedAt,
+    trustedForAccount,
     jwk: safeJwk,
   };
 
   const claimed = await Balance.findOneAndUpdate(
     { group: groupId, claimToken },
     {
-      $set: { claimToken: null, publicKeyJwk: null },
+      $set: { claimToken: null },
       $push: {
         publicKeys: {
           $each: [deviceEntry],
-          $slice: -5,
+          $slice: -MAX_DEVICES,
         },
       },
     },
@@ -259,32 +501,57 @@ export const claimMemberToken = async (
   );
 
   if (!claimed) {
-    throw new Error("Invalid or already-claimed invite token.");
+    throw new ForbiddenError("Invalid or already-claimed invite token.");
   }
+
+  if (trustedForAccount) {
+    await upsertPersonPublicKey(personIdStr, {
+      kid,
+      jwk: safeJwk,
+      label,
+      addedAt,
+    });
+  }
+
+  notifyQueryInvalidation(
+    [personIdStr],
+    [
+      ["group", groupId, "devices"],
+      ["account", "devices"],
+    ],
+    { personId: personIdStr, kid }
+  );
 
   return {
     personId: claimed.person.toString(),
+    person: {
+      _id: personIdStr,
+      name: person?.name || "",
+      email: person?.email || "",
+    },
+    trustedForAccount,
   };
 };
 
 /** Returns the group's invite secret for an already-verified member. */
 export const getGroupInviteSecret = async (groupId: string): Promise<string> => {
   const group = await Group.findById(groupId).select("+groupSecret").lean();
-  if (!group) throw new Error("Group not found.");
+  if (!group) throw new NotFoundError("Group not found.");
   return group.groupSecret;
 };
 
 /** Rotates the group's invite secret (owner-only; invalidates old shared links, Google Drive style). */
 export const rotateGroupInviteSecret = async (
   groupId: string,
-  ownerPersonId: string
+  ownerPersonId: string,
+  actor?: QueryInvalidationActor
 ): Promise<string> => {
   const group = await Group.findById(groupId).lean();
-  if (!group) throw new Error("Group not found.");
+  if (!group) throw new NotFoundError("Group not found.");
 
   const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
   if (effectiveOwner !== ownerPersonId) {
-    throw new Error("Only the group owner can rotate the invite link.");
+    throw new ForbiddenError("Only the group owner can rotate the invite link.");
   }
 
   const newSecret = randomUUID();
@@ -292,8 +559,14 @@ export const rotateGroupInviteSecret = async (
     groupId,
     { groupSecret: newSecret },
     { new: true }
-  ).select("+groupSecret").lean();
-  if (!updated) throw new Error("Group not found.");
+  )
+    .select("+groupSecret members")
+    .lean();
+  if (!updated) throw new NotFoundError("Group not found.");
+
+  const memberIds = (updated.members || group.members || []).map((m: any) => m.toString());
+  notifyQueryInvalidation(memberIds, [["group", groupId, "invite"]], actor);
+
   return updated.groupSecret;
 };
 
@@ -316,7 +589,7 @@ export const createDeviceLinkToken = async (
     },
     { new: true }
   );
-  if (!updated) throw new Error("Member balance record not found.");
+  if (!updated) throw new NotFoundError("Member balance record not found.");
   return { linkToken, expiresAt };
 };
 
@@ -326,8 +599,12 @@ export const completeDeviceLink = async (
   linkToken: string,
   publicKeyJwk: Record<string, any>,
   deviceLabel?: string
-): Promise<{ personId: string; person: { _id: string; name: string; email: string } }> => {
-  const { safeJwk, kid } = validatePublicKeyJwk(publicKeyJwk);
+): Promise<{
+  personId: string;
+  person: { _id: string; name: string; email: string };
+  trustedForAccount: boolean;
+}> => {
+  const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
 
   const balance = await Balance.findOneAndUpdate(
     {
@@ -347,10 +624,11 @@ export const completeDeviceLink = async (
   ).populate("person", "name email");
 
   if (!balance) {
-    throw new Error("Invalid or expired device link token.");
+    throw new ForbiddenError("Invalid or expired device link token.");
   }
 
   const label = (deviceLabel || "Linked device").slice(0, 60);
+  const addedAt = new Date().toISOString();
   const trustedForAccount = Boolean(balance.deviceLinkTrusted);
   const existingKeys = Array.isArray(balance.publicKeys) ? [...balance.publicKeys] : [];
   const existingIdx = existingKeys.findIndex((k: any) => k.kid === kid);
@@ -369,11 +647,11 @@ export const completeDeviceLink = async (
     existingKeys.push({
       kid,
       label,
-      addedAt: new Date().toISOString(),
+      addedAt,
       trustedForAccount,
       jwk: safeJwk,
     });
-    while (existingKeys.length > 5) {
+    while (existingKeys.length > MAX_DEVICES) {
       const evicted = existingKeys.shift();
       const evictedJwk = evicted?.jwk || evicted;
       if (evictedJwk?.x && evictedJwk?.y) {
@@ -393,21 +671,28 @@ export const completeDeviceLink = async (
   const personDoc = balance.person as any;
   const personIdStr = personDoc._id.toString();
 
+  if (trustedForAccount) {
+    await upsertPersonPublicKey(personIdStr, {
+      kid,
+      jwk: safeJwk,
+      label,
+      addedAt,
+    });
+  }
+
   for (const ev of evictedDevices) {
     const otherBalances = await Balance.find({ person: personIdStr, group: { $ne: groupId } })
-      .select("publicKeys publicKeyJwk")
+      .select("publicKeys")
       .lean();
     const activeElsewhere = otherBalances.some((b) => {
-      const entries: any[] = [
-        ...(Array.isArray(b.publicKeys) ? b.publicKeys : []),
-        ...(b.publicKeyJwk ? [b.publicKeyJwk] : []),
-      ];
+      const entries: any[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
       return entries.some((e: any) => {
         const j = e.jwk || e;
         return e.kid === ev.kid || (j?.x && j?.y && computeKid(j) === ev.kid);
       });
     });
     if (!activeElsewhere) {
+      await removePersonPublicKey(personIdStr, ev.kid);
       const revDoc = await DeviceAuthRequest.create({
         person: personIdStr,
         kind: "revocation",
@@ -420,6 +705,15 @@ export const completeDeviceLink = async (
     }
   }
 
+  notifyQueryInvalidation(
+    [personIdStr],
+    [
+      ["group", groupId, "devices"],
+      ["account", "devices"],
+    ],
+    { personId: personIdStr, kid }
+  );
+
   return {
     personId: personIdStr,
     person: {
@@ -427,18 +721,16 @@ export const completeDeviceLink = async (
       name: personDoc.name,
       email: personDoc.email,
     },
+    trustedForAccount,
   };
 };
 
 /** Lists all linked devices (kid, label, addedAt) for the authenticated member. */
 export const listMyDevices = async (groupId: string, personId: string) => {
   const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
-  if (!balance) throw new Error("Member balance record not found.");
+  if (!balance) throw new NotFoundError("Member balance record not found.");
 
-  const entries: any[] = [
-    ...(Array.isArray(balance.publicKeys) ? balance.publicKeys : []),
-    ...(balance.publicKeyJwk ? [{ jwk: balance.publicKeyJwk, label: "Legacy device" }] : []),
-  ];
+  const entries: any[] = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
 
   return entries.map((e) => {
     const jwk = e.jwk || e;
@@ -451,53 +743,50 @@ export const listMyDevices = async (groupId: string, personId: string) => {
 };
 
 /** Revokes a specific linked device key by its `kid`. */
-export const revokeMyDevice = async (groupId: string, personId: string, kid: string) => {
+export const revokeMyDevice = async (
+  groupId: string,
+  personId: string,
+  kid: string,
+  actor?: QueryInvalidationActor
+) => {
   const balance = await Balance.findOne({ group: groupId, person: personId });
-  if (!balance) throw new Error("Member balance record not found.");
+  if (!balance) throw new NotFoundError("Member balance record not found.");
 
   const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
-  const matchesKid = (jwk: Record<string, any>, storedKid?: string) => {
-    if (storedKid === kid) return true;
-    if (!jwk?.x || !jwk?.y) return false;
-    return (
-      computeKid(jwk) === kid ||
-      sha256Hex(`${jwk.x}.${jwk.y}`).slice(0, 16) === kid
-    );
-  };
   const filtered = existing.filter((e: any) => {
     const jwk = e.jwk || e;
-    return !matchesKid(jwk, e.kid);
+    return !matchesKid(kid, jwk, e.kid);
   });
 
-  // Also clear legacy publicKeyJwk if its kid matches
-  let clearLegacy = false;
-  if (balance.publicKeyJwk && matchesKid(balance.publicKeyJwk)) {
-    clearLegacy = true;
-  }
-
-  if (filtered.length === existing.length && !clearLegacy) {
-    throw new Error("Device not found.");
+  if (filtered.length === existing.length) {
+    throw new NotFoundError("Device not found.");
   }
 
   balance.publicKeys = filtered;
-  if (clearLegacy) balance.publicKeyJwk = null;
   balance.markModified("publicKeys");
   await balance.save();
 
-  // Only kill the user's account-wide WS session if this kid is not still active in other groups
+  // Only kill the user's account-wide WS session & remove from Person.publicKeys if inactive in all other groups
   const remainingBalances = await Balance.find({ person: personId, group: { $ne: groupId } })
-    .select("publicKeys publicKeyJwk")
+    .select("publicKeys")
     .lean();
   const stillActiveElsewhere = remainingBalances.some((b) => {
-    const entries: any[] = [
-      ...(Array.isArray(b.publicKeys) ? b.publicKeys : []),
-      ...(b.publicKeyJwk ? [b.publicKeyJwk] : []),
-    ];
-    return entries.some((e: any) => matchesKid(e.jwk || e, e.kid));
+    const entries: any[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
+    return entries.some((e: any) => matchesKid(kid, e.jwk || e, e.kid));
   });
   if (!stillActiveElsewhere) {
+    await removePersonPublicKey(personId, kid);
     notifyDeviceRevoked(personId, kid);
   }
+
+  notifyQueryInvalidation(
+    [personId],
+    [
+      ["group", groupId, "devices"],
+      ["account", "devices"],
+    ],
+    actor
+  );
 };
 
 /**
@@ -507,29 +796,30 @@ export const revokeMyDevice = async (groupId: string, personId: string, kid: str
 export const kickMember = async (
   groupId: string,
   ownerPersonId: string,
-  targetPersonId: string
+  targetPersonId: string,
+  actor?: QueryInvalidationActor
 ): Promise<void> => {
-  await runInTransaction(async (session) => {
+  const remainingMemberIds = await runInTransaction(async (session) => {
     const group = await Group.findById(groupId).session(session);
-    if (!group) throw new Error("Group not found.");
+    if (!group) throw new NotFoundError("Group not found.");
 
     const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
     if (effectiveOwner !== ownerPersonId) {
-      throw new Error("Only the group owner can remove members.");
+      throw new ForbiddenError("Only the group owner can remove members.");
     }
 
     if (targetPersonId === ownerPersonId) {
-      throw new Error("The group owner cannot remove themselves.");
+      throw new BadRequestError("The group owner cannot remove themselves.");
     }
 
     const isMember = group.members.some((m) => m.toString() === targetPersonId);
     if (!isMember) {
-      throw new Error("Target person is not a member of this group.");
+      throw new NotFoundError("Target person is not a member of this group.");
     }
 
     const balance = await Balance.findOne({ group: groupId, person: targetPersonId }).session(session);
     if (balance && Math.abs(Math.round((balance.amount || 0) * 100)) >= 1) {
-      throw new Error("Cannot remove a member with an unsettled balance. Please settle up first.");
+      throw new BadRequestError("Cannot remove a member with an unsettled balance. Please settle up first.");
     }
 
     group.members = group.members.filter((m) => m.toString() !== targetPersonId);
@@ -539,15 +829,29 @@ export const kickMember = async (
 
     if (balance) {
       balance.publicKeys = [];
-      balance.publicKeyJwk = null;
       balance.claimToken = null;
       balance.deviceLinkToken = null;
       balance.deviceLinkExpiresAt = null;
       balance.markModified("publicKeys");
       await balance.save({ session });
     }
+
+    return group.members.map((m) => m.toString());
   });
+
   notifyGroupKicked(targetPersonId, groupId);
+  for (const mId of remainingMemberIds) {
+    notifyQueryInvalidation(
+      [mId],
+      [
+        ["group", groupId, "detail"],
+        ["group", groupId, "balances"],
+        ["user", mId, "groups"],
+      ],
+      actor
+    );
+  }
+  notifyQueryInvalidation([targetPersonId], [["user", targetPersonId, "groups"]], actor);
 };
 
 /**
@@ -560,16 +864,16 @@ export const createMemberRecoveryToken = async (
   targetPersonId: string
 ): Promise<{ linkToken: string; expiresAt: Date }> => {
   const group = await Group.findById(groupId).lean();
-  if (!group) throw new Error("Group not found.");
+  if (!group) throw new NotFoundError("Group not found.");
 
   const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
   if (effectiveOwner !== ownerPersonId) {
-    throw new Error("Only the group owner can issue a recovery link for another member.");
+    throw new ForbiddenError("Only the group owner can issue a recovery link for another member.");
   }
 
   const isMember = group.members.some((m) => m.toString() === targetPersonId);
   if (!isMember) {
-    throw new Error("Target person is not a member of this group.");
+    throw new NotFoundError("Target person is not a member of this group.");
   }
 
   return createDeviceLinkToken(groupId, targetPersonId, false);

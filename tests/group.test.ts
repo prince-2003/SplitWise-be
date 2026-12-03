@@ -11,6 +11,7 @@ import {
   createGroup,
   createMemberRecoveryToken,
   getGroupById,
+  joinGroup,
   kickMember,
   listMyDevices,
   revokeMyDevice,
@@ -21,10 +22,12 @@ import {
   claimMemberTokenHandler,
   completeDeviceLinkHandler,
   createGroupHandler,
+  joinGroupHandler,
   kickMemberHandler,
   recoverMemberDeviceHandler,
   rotateInviteSecretHandler,
 } from '@/controllers/group';
+import * as wsMod from '@/ws/deviceAuthWs';
 import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
@@ -63,7 +66,7 @@ async function connectAuthedWs(
     ws.once('error', reject);
   });
 
-  t.mock.method(Group, 'findById', () => createQueryMock({ _id: groupId, groupSecret }));
+  t.mock.method(Group, 'findById', () => createQueryMock({ _id: groupId, groupSecret, members: [personId] }));
   t.mock.method(Balance, 'findOne', () =>
     createQueryMock({ group: groupId, person: personId, publicKeys })
   );
@@ -193,6 +196,7 @@ describe('services/group & controllers/group', () => {
       createQueryMock({ _id: groupId, name: 'House', groupSecret: 'top-secret', members: [] })
     );
     const safe = await getGroupById(groupId);
+    assert.ok(safe);
     assert.equal(safe.name, 'House');
     assert.equal('groupSecret' in safe, false);
   });
@@ -257,14 +261,27 @@ describe('services/group & controllers/group', () => {
     assert.equal(alreadyKeyed.claimToken, null);
   });
 
-  it('claimMemberToken sets trustedForAccount=true for first device and false if user has device elsewhere', async (t) => {
+  it('claimMemberToken sets trustedForAccount=true & syncs Person.publicKeys for first device, and false if user has device elsewhere', async (t) => {
     const groupId = newObjectId();
     const personId = newObjectId();
     const kp = generateTestKeyPair();
     const claimToken = 'c'.repeat(64);
+    const invEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][], actor?: any) => {
+      invEvents.push({ ids, keys, actor });
+      return true;
+    });
 
-    // 1. First device anywhere -> trustedForAccount: true
+    // 1. First device anywhere -> trustedForAccount: true & synced to Person.publicKeys
     t.mock.method(Balance, 'findOne', () => createQueryMock({ person: personId }));
+    t.mock.method(Person, 'findById', () =>
+      createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', publicKeys: [] })
+    );
+    let personKeysSaved: any[] | null = null;
+    t.mock.method(Person, 'updateOne', async (_f: any, u: any) => {
+      personKeysSaved = u.$set.publicKeys;
+      return {};
+    });
     t.mock.method(Balance, 'exists', async () => null);
     let pushedEntry1: any;
     t.mock.method(Balance, 'findOneAndUpdate', async (_filter: any, update: any) => {
@@ -274,10 +291,19 @@ describe('services/group & controllers/group', () => {
 
     const res1 = await claimMemberToken(groupId, claimToken, kp.publicKeyJwk, 'Laptop');
     assert.equal(res1.personId, personId);
+    assert.equal(res1.trustedForAccount, true);
+    assert.equal(res1.person.email, 'alice@example.com');
     assert.equal(pushedEntry1.trustedForAccount, true);
     assert.equal(pushedEntry1.kid, kp.kid);
+    assert.equal(personKeysSaved!.length, 1);
+    assert.equal(personKeysSaved![0].kid, kp.kid);
+    assert.deepEqual(invEvents[0].keys, [
+      ['group', groupId, 'devices'],
+      ['account', 'devices'],
+    ]);
 
-    // 2. Existing verified device in another group -> trustedForAccount: false
+    // 2. Existing verified device in another group -> trustedForAccount: false, Person.publicKeys untouched
+    personKeysSaved = null;
     t.mock.method(Balance, 'exists', async () => ({ _id: newObjectId() }));
     let pushedEntry2: any;
     t.mock.method(Balance, 'findOneAndUpdate', async (_filter: any, update: any) => {
@@ -287,6 +313,7 @@ describe('services/group & controllers/group', () => {
 
     await claimMemberToken(groupId, claimToken, kp.publicKeyJwk, 'Phone');
     assert.equal(pushedEntry2.trustedForAccount, false);
+    assert.equal(personKeysSaved, null);
 
     // 3. Already claimed / invalid token -> 403 in handler
     t.mock.method(Balance, 'findOne', () => createQueryMock(null));
@@ -297,6 +324,117 @@ describe('services/group & controllers/group', () => {
     const resBad = createMockRes();
     await claimMemberTokenHandler(reqBad, resBad as any);
     assert.equal(resBad.statusCode, 403);
+  });
+
+  it('joinGroup validates duplicates/names, registers device key, syncs Person.publicKeys when first device, and emits query:invalidate', async (t) => {
+    const groupId = newObjectId();
+    const existingId = newObjectId();
+    const joinerId = newObjectId();
+    const kp = generateTestKeyPair();
+    const invEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][], actor?: any) => {
+      invEvents.push({ ids, keys, actor });
+      return true;
+    });
+
+    t.mock.method(Group, 'findById', () =>
+      createQueryMock({
+        _id: groupId,
+        name: 'Trip',
+        members: [{ _id: existingId, name: 'Alice', email: 'alice@example.com' }],
+      })
+    );
+
+    // Duplicate email -> 409
+    const resDupEmail = createMockRes();
+    await joinGroupHandler(
+      createMockReq({
+        params: { groupId },
+        body: { name: 'Other', email: 'ALICE@example.com', publicKeyJwk: kp.publicKeyJwk },
+      }),
+      resDupEmail as any
+    );
+    assert.equal(resDupEmail.statusCode, 409);
+
+    // Duplicate name -> 409
+    const resDupName = createMockRes();
+    await joinGroupHandler(
+      createMockReq({
+        params: { groupId },
+        body: { name: ' alice ', email: 'bob@example.com', publicKeyJwk: kp.publicKeyJwk },
+      }),
+      resDupName as any
+    );
+    assert.equal(resDupName.statusCode, 409);
+
+    // Valid join as first device anywhere
+    t.mock.method(Person, 'findOneAndUpdate', async () => ({
+      _id: joinerId,
+      name: 'Bob',
+      email: 'bob@example.com',
+      publicKeys: [],
+    }));
+    t.mock.method(Balance, 'exists', async () => null);
+    t.mock.method(Group, 'findByIdAndUpdate', () =>
+      createQueryMock({
+        _id: groupId,
+        name: 'Trip',
+        category: 'trip',
+        owner: existingId,
+        members: [
+          { _id: existingId, name: 'Alice' },
+          { _id: joinerId, name: 'Bob' },
+        ],
+        createdAt: new Date(),
+      })
+    );
+    t.mock.method(Balance, 'findOne', () => createQueryMock(null));
+    let createdBal: any;
+    t.mock.method(Balance, 'create', async (doc: any) => {
+      createdBal = doc;
+      return doc;
+    });
+    t.mock.method(Person, 'findById', () => createQueryMock({ _id: joinerId, publicKeys: [] }));
+    let personKeysUpdated: any[] | null = null;
+    t.mock.method(Person, 'updateOne', async (_f: any, u: any) => {
+      personKeysUpdated = u.$set.publicKeys;
+      return {};
+    });
+
+    const resOk = createMockRes();
+    await joinGroupHandler(
+      createMockReq({
+        params: { groupId },
+        body: { name: 'Bob', email: 'bob@example.com', publicKeyJwk: kp.publicKeyJwk, deviceLabel: 'Phone' },
+      }),
+      resOk as any
+    );
+    assert.equal(resOk.statusCode, 200);
+    assert.equal(resOk.body.personId, joinerId);
+    assert.equal(resOk.body.group.members.length, 2);
+    assert.equal(createdBal.publicKeys[0].trustedForAccount, true);
+    assert.equal(personKeysUpdated![0].kid, kp.kid);
+    assert.equal(invEvents.length, 2);
+    assert.deepEqual(invEvents[0].keys, [
+      ['group', groupId, 'detail'],
+      ['user', existingId, 'groups'],
+    ]);
+    assert.deepEqual(invEvents[1].keys, [
+      ['group', groupId, 'detail'],
+      ['user', joinerId, 'groups'],
+    ]);
+
+    // Joining second group from another device sets trustedForAccount=false
+    const kpOther = generateTestKeyPair();
+    personKeysUpdated = null;
+    t.mock.method(Balance, 'exists', async () => ({ _id: newObjectId() }));
+    await joinGroup(groupId, {
+      name: 'Bob',
+      email: 'bob@example.com',
+      publicKeyJwk: kpOther.publicKeyJwk,
+    });
+    assert.equal(createdBal.publicKeys[0].trustedForAccount, false);
+    assert.equal(personKeysUpdated, null);
   });
 
   it('createDeviceLinkToken + completeDeviceLink enforce trust propagation, recovery untrusted, kid dedup, and max 5 cap', async (t) => {
@@ -357,8 +495,16 @@ describe('services/group & controllers/group', () => {
     assert.equal(savedKeys[4].trustedForAccount, false);
     assert.equal(savedKeys[4].kid, kpNew.kid);
 
-    // 6th distinct device with trusted=true shifts oldest out (max 5 cap), propagates trust, and creates revocation
+    // 6th distinct device with trusted=true shifts oldest out (max 5 cap), propagates trust to Person.publicKeys, and creates revocation
     const kp6 = generateTestKeyPair();
+    t.mock.method(Person, 'findById', () =>
+      createQueryMock({ _id: memberId, publicKeys: [...existing4] })
+    );
+    let personKeysAfterEvict: any[] = [];
+    t.mock.method(Person, 'updateOne', async (_f: any, u: any) => {
+      personKeysAfterEvict = u.$set.publicKeys;
+      return {};
+    });
     t.mock.method(Balance, 'findOneAndUpdate', () =>
       createQueryMock({
         _id: newObjectId(),
@@ -378,6 +524,7 @@ describe('services/group & controllers/group', () => {
     assert.equal(savedKeys.some((k) => k.kid === existing4[0].kid), false);
     assert.equal(savedKeys[4].kid, kp6.kid);
     assert.equal(savedKeys[4].trustedForAccount, true);
+    assert.equal(personKeysAfterEvict.some((k) => k.kid === existing4[0].kid), false);
     assert.equal(revCreated.length, 1);
     assert.equal(revCreated[0].kind, 'revocation');
     assert.equal(revCreated[0].kid, existing4[0].kid);
@@ -408,7 +555,7 @@ describe('services/group & controllers/group', () => {
     assert.equal(resBad.statusCode, 403);
   });
 
-  it('revokeMyDevice enforces group-scoped WS check (only revokes WS when key inactive elsewhere)', async (t) => {
+  it('revokeMyDevice removes from Person.publicKeys & emits device:revoked only on last group', async (t) => {
     const group1 = newObjectId();
     const group2 = newObjectId();
     const personId = newObjectId();
@@ -417,41 +564,55 @@ describe('services/group & controllers/group', () => {
 
     const { messages, cleanup } = await connectAuthedWs(t, personId, group1, 'sec-1', kp, [entry]);
     try {
-      // Case A: Key is still active in group2 -> WS session should NOT receive device:revoked
+      // Case A: Key is still active in group2 -> WS session should NOT receive device:revoked, Person.publicKeys untouched
       const balDoc1: any = {
         person: personId,
         group: group1,
         publicKeys: [entry],
-        publicKeyJwk: null,
         markModified() {},
         async save() {},
       };
       t.mock.method(Balance, 'findOne', async () => balDoc1);
       t.mock.method(Balance, 'find', () =>
-        createQueryMock([{ group: group2, publicKeys: [entry], publicKeyJwk: null }])
+        createQueryMock([{ group: group2, publicKeys: [entry] }])
       );
+      let personUpdated = false;
+      t.mock.method(Person, 'updateOne', async () => {
+        personUpdated = true;
+        return {};
+      });
 
       await revokeMyDevice(group1, personId, kp.kid);
       await waitFor(40);
       assert.equal(balDoc1.publicKeys.length, 0);
+      assert.equal(personUpdated, false);
       assert.equal(messages.some((m) => m.type === 'device:revoked'), false);
 
-      // Case B: Key is NOT active in any other group -> WS receives device:revoked
+      // Case B: Key is NOT active in any other group -> removed from Person.publicKeys & WS receives device:revoked
       const balDoc2: any = {
         person: personId,
         group: group1,
         publicKeys: [entry],
-        publicKeyJwk: null,
         markModified() {},
         async save() {},
       };
       t.mock.method(Balance, 'findOne', async () => balDoc2);
       t.mock.method(Balance, 'find', () => createQueryMock([]));
+      t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [entry] }));
 
       await revokeMyDevice(group1, personId, kp.kid);
       await waitFor(40);
+      assert.equal(personUpdated, true);
       assert.equal(
         messages.some((m) => m.type === 'device:revoked' && m.kid === kp.kid),
+        true
+      );
+      assert.equal(
+        messages.some(
+          (m) =>
+            m.type === 'query:invalidate' &&
+            m.keys.some((k: string[]) => k[0] === 'group' && k[2] === 'devices')
+        ),
         true
       );
     } finally {
@@ -503,7 +664,6 @@ describe('services/group & controllers/group', () => {
         group: groupId,
         amount: 0,
         publicKeys: [entry],
-        publicKeyJwk: kp.publicKeyJwk,
         claimToken: 'ct',
         deviceLinkToken: 'dlt',
         deviceLinkExpiresAt: new Date(),
@@ -524,7 +684,6 @@ describe('services/group & controllers/group', () => {
       assert.deepEqual(groupDoc.members, [ownerId]);
       assert.notEqual(groupDoc.groupSecret, 'old-secret');
       assert.deepEqual(balDoc.publicKeys, []);
-      assert.equal(balDoc.publicKeyJwk, null);
       assert.equal(balDoc.claimToken, null);
       assert.equal(balDoc.deviceLinkToken, null);
       assert.equal(balDoc.deviceLinkExpiresAt, null);
@@ -534,12 +693,20 @@ describe('services/group & controllers/group', () => {
         messages.some((m) => m.type === 'group:kicked' && m.groupId === groupId),
         true
       );
+      assert.equal(
+        messages.some(
+          (m) =>
+            m.type === 'query:invalidate' &&
+            m.keys.some((k: string[]) => k[0] === 'user' && k[1] === targetId && k[2] === 'groups')
+        ),
+        true
+      );
     } finally {
       await cleanup();
     }
   });
 
-  it('rotateGroupInviteSecret and listMyDevices behave as intended', async (t) => {
+  it('rotateGroupInviteSecret emits query:invalidate and listMyDevices returns Balance.publicKeys[]', async (t) => {
     const groupId = newObjectId();
     const ownerId = newObjectId();
     const memberId = newObjectId();
@@ -554,21 +721,29 @@ describe('services/group & controllers/group', () => {
     await rotateInviteSecretHandler(reqDeny, resDeny as any);
     assert.equal(resDeny.statusCode, 403);
 
+    const invEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][]) => {
+      invEvents.push({ ids, keys });
+      return true;
+    });
     t.mock.method(Group, 'findByIdAndUpdate', () =>
-      createQueryMock({ _id: groupId, groupSecret: 'rotated-uuid' })
+      createQueryMock({ _id: groupId, groupSecret: 'rotated-uuid', members: [ownerId, memberId] })
     );
     const newSecret = await rotateGroupInviteSecret(groupId, ownerId);
     assert.equal(newSecret, 'rotated-uuid');
+    assert.deepEqual(invEvents[0], {
+      ids: [ownerId, memberId],
+      keys: [['group', groupId, 'invite']],
+    });
 
     t.mock.method(Balance, 'findOne', () =>
       createQueryMock({
         publicKeys: [{ kid: kp.kid, label: 'My Laptop', addedAt: '2026-01-01T00:00:00Z', jwk: kp.publicKeyJwk }],
-        publicKeyJwk: kp.publicKeyJwk,
       })
     );
     const devices = await listMyDevices(groupId, ownerId);
-    assert.equal(devices.length, 2);
+    assert.equal(devices.length, 1);
     assert.equal(devices[0].kid, kp.kid);
-    assert.equal(devices[1].label, 'Legacy device');
+    assert.equal(devices[0].label, 'My Laptop');
   });
 });

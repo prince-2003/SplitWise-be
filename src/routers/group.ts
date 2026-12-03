@@ -6,53 +6,67 @@ import {
   createGroupHandler,
   getGroupHandler,
   getInviteSecretHandler,
+  joinGroupHandler,
   kickMemberHandler,
   listMyDevicesHandler,
   recoverMemberDeviceHandler,
   revokeMyDeviceHandler,
   rotateInviteSecretHandler,
-} from "@/controllers/group";
+} from '@/controllers/group';
+import { updateMyNameHandler } from '@/controllers/user';
 import {
-  createAccountLinkHandler,
-  listAccountDevicesHandler,
-  listPendingDeviceApprovalsHandler,
-  respondToDeviceApprovalHandler,
-  revokeAccountDeviceHandler,
-  unlockInvitedGroupsHandler,
-} from "@/controllers/deviceAuth";
-import { updateMyNameHandler } from "@/controllers/user";
-import { requireTrustedDevice, verifyDeviceSignature, verifyGroupSecret } from "@/middleware/auth";
+  allowMemberOrInviteSecret,
+  authenticateGroupDevice,
+  enforceIdempotency,
+  requireGroupMember,
+  requireGroupOwner,
+  verifyInviteSecret,
+} from '@/middleware/auth';
 import {
   addMemberSchema,
   claimTokenSchema,
   completeDeviceLinkSchema,
   createGroupSchema,
+  joinGroupSchema,
   renameMeSchema,
-  respondDeviceApprovalSchema,
-  unlockInvitedSchema,
   validateBody,
   validateObjectIdParams,
-} from "@/middleware/validate";
-import { Router } from "express";
+} from '@/middleware/validate';
+import { Router } from 'express';
 
 const groupRouter = Router();
 
 groupRouter.post('/', validateBody(createGroupSchema), createGroupHandler);
 
-groupRouter.get('/:groupId', validateObjectIdParams('groupId'), verifyGroupSecret, getGroupHandler);
+groupRouter.get(
+  '/:groupId',
+  validateObjectIdParams('groupId'),
+  allowMemberOrInviteSecret,
+  getGroupHandler
+);
+
+groupRouter.post(
+  '/:groupId/join',
+  validateObjectIdParams('groupId'),
+  verifyInviteSecret,
+  validateBody(joinGroupSchema),
+  joinGroupHandler
+);
 
 groupRouter.post(
   '/:groupId/members',
   validateObjectIdParams('groupId'),
-  verifyGroupSecret,
+  authenticateGroupDevice,
+  requireGroupMember,
   validateBody(addMemberSchema),
+  enforceIdempotency,
   addMemberToGroupHandler
 );
 
 groupRouter.post(
   '/:groupId/claim',
   validateObjectIdParams('groupId'),
-  verifyGroupSecret,
+  verifyInviteSecret,
   validateBody(claimTokenSchema),
   claimMemberTokenHandler
 );
@@ -61,8 +75,9 @@ groupRouter.post(
 groupRouter.patch(
   '/:groupId/me',
   validateObjectIdParams('groupId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
   validateBody(renameMeSchema),
   updateMyNameHandler
 );
@@ -71,14 +86,19 @@ groupRouter.patch(
 groupRouter.get(
   '/:groupId/invite',
   validateObjectIdParams('groupId'),
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
   getInviteSecretHandler
 );
 
 groupRouter.post(
   '/:groupId/invite/rotate',
   validateObjectIdParams('groupId'),
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
+  requireGroupOwner,
+  enforceIdempotency,
   rotateInviteSecretHandler
 );
 
@@ -86,15 +106,16 @@ groupRouter.post(
 groupRouter.post(
   '/:groupId/devices/link',
   validateObjectIdParams('groupId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
   createDeviceLinkHandler
 );
 
 groupRouter.post(
   '/:groupId/devices/complete',
   validateObjectIdParams('groupId'),
-  verifyGroupSecret,
+  verifyInviteSecret,
   validateBody(completeDeviceLinkSchema),
   completeDeviceLinkHandler
 );
@@ -103,15 +124,18 @@ groupRouter.post(
 groupRouter.get(
   '/:groupId/devices',
   validateObjectIdParams('groupId'),
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
   listMyDevicesHandler
 );
 
 groupRouter.delete(
   '/:groupId/devices/:kid',
   validateObjectIdParams('groupId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
   revokeMyDeviceHandler
 );
 
@@ -119,8 +143,10 @@ groupRouter.delete(
 groupRouter.post(
   '/:groupId/members/:personId/recover',
   validateObjectIdParams('groupId', 'personId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
+  requireGroupOwner,
+  enforceIdempotency,
   recoverMemberDeviceHandler
 );
 
@@ -128,64 +154,11 @@ groupRouter.post(
 groupRouter.delete(
   '/:groupId/members/:personId',
   validateObjectIdParams('groupId', 'personId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
+  authenticateGroupDevice,
+  requireGroupMember,
+  requireGroupOwner,
+  enforceIdempotency,
   kickMemberHandler
-);
-
-// Account-wide device approval, device list/revoke & account-link (authenticated via any verified group ECDSA key)
-groupRouter.get(
-  '/:groupId/device-auth/devices',
-  validateObjectIdParams('groupId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
-  listAccountDevicesHandler
-);
-
-groupRouter.delete(
-  '/:groupId/device-auth/devices/:kid',
-  validateObjectIdParams('groupId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
-  requireTrustedDevice,
-  revokeAccountDeviceHandler
-);
-groupRouter.get(
-  '/:groupId/device-auth/pending',
-  validateObjectIdParams('groupId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
-  requireTrustedDevice,
-  listPendingDeviceApprovalsHandler
-);
-
-groupRouter.post(
-  '/:groupId/device-auth/:requestId/respond',
-  validateObjectIdParams('groupId', 'requestId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
-  requireTrustedDevice,
-  validateBody(respondDeviceApprovalSchema),
-  respondToDeviceApprovalHandler
-);
-
-groupRouter.post(
-  '/:groupId/device-auth/account-link',
-  validateObjectIdParams('groupId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
-  requireTrustedDevice,
-  createAccountLinkHandler
-);
-
-groupRouter.post(
-  '/:groupId/device-auth/unlock-invited',
-  validateObjectIdParams('groupId'),
-  verifyGroupSecret,
-  verifyDeviceSignature,
-  requireTrustedDevice,
-  validateBody(unlockInvitedSchema),
-  unlockInvitedGroupsHandler
 );
 
 export default groupRouter;
