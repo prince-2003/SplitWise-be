@@ -599,10 +599,16 @@ describe('services/group & controllers/group', () => {
       t.mock.method(Balance, 'findOne', async () => balDoc2);
       t.mock.method(Balance, 'find', () => createQueryMock([]));
       t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [entry] }));
+      let revocationRequestCreated = false;
+      t.mock.method(DeviceAuthRequest, 'create', async (doc: any) => {
+        if (doc?.kind === 'revocation') revocationRequestCreated = true;
+        return { _id: newObjectId(), ...doc };
+      });
 
       await revokeMyDevice(group1, personId, kp.kid);
       await waitFor(40);
       assert.equal(personUpdated, true);
+      assert.equal(revocationRequestCreated, true);
       assert.equal(
         messages.some((m) => m.type === 'device:revoked' && m.kid === kp.kid),
         true

@@ -753,9 +753,14 @@ export const revokeMyDevice = async (
   if (!balance) throw new NotFoundError("Member balance record not found.");
 
   const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
+  let removedBalanceJwk: Record<string, any> | null = null;
   const filtered = existing.filter((e: any) => {
     const jwk = e.jwk || e;
-    return !matchesKid(kid, jwk, e.kid);
+    const match = matchesKid(kid, jwk, e.kid);
+    if (match && !removedBalanceJwk && jwk?.x && jwk?.y) {
+      removedBalanceJwk = jwk;
+    }
+    return !match;
   });
 
   if (filtered.length === existing.length) {
@@ -775,8 +780,21 @@ export const revokeMyDevice = async (
     return entries.some((e: any) => matchesKid(kid, e.jwk || e, e.kid));
   });
   if (!stillActiveElsewhere) {
-    await removePersonPublicKey(personId, kid);
-    notifyDeviceRevoked(personId, kid);
+    const removedPersonJwk = await removePersonPublicKey(personId, kid);
+    const revJwk = removedPersonJwk || removedBalanceJwk;
+    let requestId: string | undefined;
+    if (revJwk) {
+      const revDoc = await DeviceAuthRequest.create({
+        person: personId,
+        kind: "revocation",
+        kid,
+        publicKeyJwk: revJwk,
+        status: "pending",
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      });
+      requestId = (revDoc._id as any).toString();
+    }
+    notifyDeviceRevoked(personId, kid, requestId);
   }
 
   notifyQueryInvalidation(
