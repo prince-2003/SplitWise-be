@@ -9,6 +9,7 @@ import expenseRouter from "@routers/expense";
 import groupRouter from "@routers/group";
 import userRouter from "@routers/user";
 import { initDeviceAuthWs } from "@/ws/deviceAuthWs";
+import { isOriginAllowed } from "@/utils/env";
 import dotenv from "dotenv";
 
 dotenv.config();
@@ -54,13 +55,11 @@ app.use(
   })
 );
 
-const allowedOrigins = process.env.CORS_ORIGINS
-  ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean)
-  : ["http://localhost:5173", "https://dev-dynamics-fe.vercel.app"];
-
 app.use(
   cors({
-    origin: allowedOrigins,
+    origin: (origin, callback) => {
+      callback(null, isOriginAllowed(origin));
+    },
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: [
       "Content-Type",
@@ -68,6 +67,7 @@ app.use(
       "x-group-secret",
       "x-person-id",
       "x-nonce",
+      "x-timestamp",
       "x-signature",
       "x-poll-token",
       "Idempotency-Key",
@@ -105,7 +105,10 @@ mongoose
   .then(() => {
     console.log("Connected to MongoDB");
     server.listen(PORT, () => {
-      console.log(`Server is running on http://localhost:${PORT}`);
+      const publicUrl = process.env.PUBLIC_URL?.trim();
+      console.log(
+        publicUrl ? `Server is running on ${publicUrl}` : `Server is listening on port ${PORT}`
+      );
     });
   })
   .catch((error) => {

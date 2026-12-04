@@ -38,7 +38,6 @@ userRouter.post('/', validateBody(createUserSchema), createPersonHandler);
 userRouter.get(
   '/me/groups',
   authenticateAccountDevice,
-  enforceIdempotency,
   getMyGroupsHandler
 );
 
@@ -64,7 +63,6 @@ userRouter.post(
 userRouter.get(
   '/device-auth/devices',
   authenticateAccountDevice,
-  enforceIdempotency,
   listAccountDevicesHandler
 );
 userRouter.delete(
@@ -78,7 +76,6 @@ userRouter.get(
   '/device-auth/pending',
   authenticateAccountDevice,
   requireTrustedDevice,
-  enforceIdempotency,
   listPendingDeviceApprovalsHandler
 );
 userRouter.post(

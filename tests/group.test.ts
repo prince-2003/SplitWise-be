@@ -16,6 +16,7 @@ import {
   listMyDevices,
   revokeMyDevice,
   rotateGroupInviteSecret,
+  transferOwnership,
 } from '@/services/group';
 import {
   addMemberToGroupHandler,
@@ -26,6 +27,7 @@ import {
   kickMemberHandler,
   recoverMemberDeviceHandler,
   rotateInviteSecretHandler,
+  transferOwnershipHandler,
 } from '@/controllers/group';
 import * as wsMod from '@/ws/deviceAuthWs';
 import { Group } from '@/models/group';
@@ -72,6 +74,7 @@ async function connectAuthedWs(
   );
 
   const nonce = `ws-${newObjectId()}`;
+  const ts = String(Date.now());
   ws.send(
     JSON.stringify({
       type: 'auth_device',
@@ -79,7 +82,8 @@ async function connectAuthedWs(
       groupId,
       groupSecret,
       nonce,
-      signature: kp.signWs(nonce),
+      timestamp: ts,
+      signature: kp.signWs(nonce, ts),
     })
   );
 
@@ -751,5 +755,73 @@ describe('services/group & controllers/group', () => {
     assert.equal(devices.length, 1);
     assert.equal(devices[0].kid, kp.kid);
     assert.equal(devices[0].label, 'My Laptop');
+  });
+
+  it('transferOwnership enforces owner-only, member & device checks, updates Group.owner, and invalidates queries', async (t) => {
+    const groupId = newObjectId();
+    const ownerId = newObjectId();
+    const memberId = newObjectId();
+    const outsiderId = newObjectId();
+
+    t.mock.method(mongoose, 'startSession', async () => createMockSession());
+
+    // Non-owner handler call -> 403
+    let saved = false;
+    const groupDoc: any = {
+      _id: groupId,
+      name: 'Trip',
+      owner: ownerId,
+      members: [ownerId, memberId],
+      async save() {
+        saved = true;
+        return groupDoc;
+      },
+    };
+    t.mock.method(Group, 'findById', () => {
+      if (!saved) {
+        return createQueryMock(groupDoc);
+      }
+      return createQueryMock({
+        _id: groupId,
+        name: 'Trip',
+        owner: groupDoc.owner,
+        members: [
+          { _id: ownerId, name: 'Owner' },
+          { _id: memberId, name: 'Member' },
+        ],
+      });
+    });
+
+    const reqDeny = createMockReq({ params: { groupId }, body: { newOwnerId: memberId } });
+    const resDeny = createMockRes();
+    resDeny.locals.verifiedPersonId = memberId;
+    await transferOwnershipHandler(reqDeny, resDeny as any);
+    assert.equal(resDeny.statusCode, 403);
+
+    // Non-member -> 404
+    await assert.rejects(() => transferOwnership(groupId, ownerId, outsiderId), /not in this group/);
+
+    // Member without claimed device -> 400
+    t.mock.method(Balance, 'findOne', () => createQueryMock({ publicKeys: [] }));
+    t.mock.method(Person, 'findById', () => createQueryMock({ publicKeys: [] }));
+    await assert.rejects(() => transferOwnership(groupId, ownerId, memberId), /claim their device access/);
+
+    // Valid transfer -> 200 and emits query:invalidate to members
+    const kp = generateTestKeyPair();
+    t.mock.method(Balance, 'findOne', () =>
+      createQueryMock({ publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk }] })
+    );
+    const invEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][]) => {
+      invEvents.push({ ids, keys });
+      return true;
+    });
+    const resOk = createMockRes();
+    resOk.locals.verifiedPersonId = ownerId;
+    const reqOk = createMockReq({ params: { groupId }, body: { newOwnerId: memberId } });
+    await transferOwnershipHandler(reqOk, resOk as any);
+    assert.equal(resOk.statusCode, 200);
+    assert.equal(groupDoc.owner.toString(), memberId);
+    assert.equal(invEvents.length, 2);
   });
 });

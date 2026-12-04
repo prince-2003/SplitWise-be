@@ -163,23 +163,49 @@ export const addExpenseToGroup = async (
   return newExpense;
 };
 
-export const getExpensesForGroup = async (groupId: string): Promise<any[]> => {
-  const expenses = await Expense.find({ group: groupId, deletedAt: null })
-    .sort({ createdAt: -1 })
-    .populate("paid_by", "name")
-    .populate("split_details.id", "name")
-    .lean();
+export interface PaginationQuery {
+  paginated?: boolean;
+  limit?: number;
+  before?: string;
+}
 
-  const transformedExpenses = expenses.map((expense) => ({
+export const getExpensesForGroup = async (
+  groupId: string,
+  opts?: PaginationQuery
+): Promise<any> => {
+  const filter: Record<string, any> = { group: groupId, deletedAt: null };
+  if (opts?.before) {
+    filter._id = { $lt: opts.before };
+  }
+  const pageSize = Math.min(Math.max(opts?.limit || 50, 1), 100);
+  const query = Expense.find(filter)
+    .sort({ createdAt: -1, _id: -1 })
+    .populate("paid_by", "name")
+    .populate("split_details.id", "name");
+
+  if (opts?.paginated || opts?.limit !== undefined || opts?.before !== undefined) {
+    query.limit(pageSize + 1);
+  }
+
+  const rawExpenses = await query.lean();
+  const mapRow = (expense: any) => ({
     ...expense,
     split_details: expense.split_details.map((split: any) => ({
       id: split.id?._id ?? split.id,
       name: split.id?.name ?? "Former member",
       share: split.share,
     })),
-  }));
+  });
 
-  return transformedExpenses;
+  if (!opts?.paginated && opts?.limit === undefined && opts?.before === undefined) {
+    return rawExpenses.map(mapRow);
+  }
+
+  const hasMore = rawExpenses.length > pageSize;
+  const sliced = hasMore ? rawExpenses.slice(0, pageSize) : rawExpenses;
+  const items = sliced.map(mapRow);
+  const nextCursor = hasMore && items.length > 0 ? String(items[items.length - 1]._id) : null;
+  return { items, nextCursor, hasMore };
 };
 
 export const deleteExpenseFromGroup = async (
@@ -501,11 +527,80 @@ export const recordSettlement = async (
   return settlement;
 };
 
+/** Voids/deletes a recorded settlement and reverses both balances atomically. */
+export const voidSettlement = async (
+  groupId: string,
+  settlementId: string,
+  verifiedPersonId: string,
+  actor?: QueryInvalidationActor
+): Promise<void> => {
+  const memberIds = await runInTransaction(async (session) => {
+    const [settlement, group] = await Promise.all([
+      Settlement.findOne({ _id: settlementId, group: groupId }).session(session),
+      Group.findById(groupId).session(session),
+    ]);
+    if (!settlement) throw new NotFoundError("Settlement not found.");
+    if (!group) throw new NotFoundError("Group not found.");
+
+    const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
+    const isAllowed =
+      settlement.from.toString() === verifiedPersonId ||
+      settlement.to.toString() === verifiedPersonId ||
+      effectiveOwner === verifiedPersonId;
+    if (!isAllowed) {
+      throw new ForbiddenError("Only settlement participants or the group owner can void a settlement.");
+    }
+
+    const amountCents = toCents(settlement.amount || 0);
+    const deltasCents = new Map<string, number>();
+    addDeltaCents(deltasCents, settlement.from, -amountCents);
+    addDeltaCents(deltasCents, settlement.to, amountCents);
+    await applyBalanceDeltas(groupId, deltasCents, session);
+
+    await Settlement.deleteOne({ _id: settlementId, group: groupId }, { session });
+
+    return group.members.map((m) => m.toString());
+  });
+
+  if (memberIds.length > 0) {
+    notifyQueryInvalidation(
+      memberIds,
+      [
+        ["group", groupId, "settlements"],
+        ["group", groupId, "settlementsHistory"],
+        ["group", groupId, "balances"],
+      ],
+      actor
+    );
+  }
+};
+
 /** Get all recorded settlement payments for a group */
-export const getSettlementHistory = async (groupId: string) => {
-  return Settlement.find({ group: groupId })
+export const getSettlementHistory = async (
+  groupId: string,
+  opts?: PaginationQuery
+): Promise<any> => {
+  const filter: Record<string, any> = { group: groupId };
+  if (opts?.before) {
+    filter._id = { $lt: opts.before };
+  }
+  const pageSize = Math.min(Math.max(opts?.limit || 50, 1), 100);
+  const query = Settlement.find(filter)
     .populate('from', 'name')
     .populate('to', 'name')
-    .sort({ settledAt: -1 })
-    .lean();
+    .sort({ settledAt: -1, _id: -1 });
+
+  if (opts?.paginated || opts?.limit !== undefined || opts?.before !== undefined) {
+    query.limit(pageSize + 1);
+  }
+
+  const rows = await query.lean();
+  if (!opts?.paginated && opts?.limit === undefined && opts?.before === undefined) {
+    return rows;
+  }
+
+  const hasMore = rows.length > pageSize;
+  const items = hasMore ? rows.slice(0, pageSize) : rows;
+  const nextCursor = hasMore && items.length > 0 ? String((items[items.length - 1] as any)._id) : null;
+  return { items, nextCursor, hasMore };
 };

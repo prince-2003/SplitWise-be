@@ -12,6 +12,7 @@ import {
   recoverMemberDeviceHandler,
   revokeMyDeviceHandler,
   rotateInviteSecretHandler,
+  transferOwnershipHandler,
 } from '@/controllers/group';
 import { updateMyNameHandler } from '@/controllers/user';
 import {
@@ -29,6 +30,7 @@ import {
   createGroupSchema,
   joinGroupSchema,
   renameMeSchema,
+  transferOwnerSchema,
   validateBody,
   validateObjectIdParams,
 } from '@/middleware/validate';
@@ -88,7 +90,6 @@ groupRouter.get(
   validateObjectIdParams('groupId'),
   authenticateGroupDevice,
   requireGroupMember,
-  enforceIdempotency,
   getInviteSecretHandler
 );
 
@@ -126,7 +127,6 @@ groupRouter.get(
   validateObjectIdParams('groupId'),
   authenticateGroupDevice,
   requireGroupMember,
-  enforceIdempotency,
   listMyDevicesHandler
 );
 
@@ -159,6 +159,18 @@ groupRouter.delete(
   requireGroupOwner,
   enforceIdempotency,
   kickMemberHandler
+);
+
+// Group Ownership Transfer: owner promotes another current member
+groupRouter.patch(
+  '/:groupId/owner',
+  validateObjectIdParams('groupId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  requireGroupOwner,
+  validateBody(transferOwnerSchema),
+  enforceIdempotency,
+  transferOwnershipHandler
 );
 
 export default groupRouter;

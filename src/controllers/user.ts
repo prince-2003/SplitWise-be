@@ -31,18 +31,15 @@ export const createPersonHandler = async (req: Request, res: Response) => {
 export const getMyGroupsHandler = async (req: Request, res: Response) => {
   try {
     const verifiedPersonId: string = res.locals.verifiedPersonId;
-    const groups = await getMyGroups(verifiedPersonId);
-    if (!res.locals.idempotencyManaged) {
-      await saveIdempotencyResult(
-        null,
-        verifiedPersonId,
-        res.locals.idempotencyKey,
-        200,
-        groups,
-        res.locals.idempotencyMeta
-      );
-    }
-    return res.status(200).json(groups);
+    const rawLimit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
+    const before = typeof req.query?.before === 'string' ? req.query.before : undefined;
+    const paginated = req.query?.paginated === '1' || req.query?.paginated === 'true';
+    const result = await getMyGroups(verifiedPersonId, {
+      paginated,
+      limit: rawLimit !== undefined && Number.isFinite(rawLimit) ? rawLimit : undefined,
+      before,
+    });
+    return res.status(200).json(result);
   } catch (error) {
     return sendErrorResponse(res, error);
   }

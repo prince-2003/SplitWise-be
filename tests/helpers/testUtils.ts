@@ -9,8 +9,14 @@ export interface TestKeyPair {
   publicKeyJwk: Record<string, any>;
   kid: string;
   signCanonical: (canonical: string) => string;
-  signHttp: (method: string, apiPath: string, nonce: string, rawBody?: Buffer | string) => string;
-  signWs: (nonce: string) => string;
+  signHttp: (
+    method: string,
+    apiPath: string,
+    nonce: string,
+    rawBody?: Buffer | string,
+    timestamp?: string | number
+  ) => string;
+  signWs: (nonce: string, timestamp?: string | number) => string;
 }
 
 export function generateTestKeyPair(): TestKeyPair {
@@ -28,16 +34,20 @@ export function generateTestKeyPair(): TestKeyPair {
     method: string,
     apiPath: string,
     nonce: string,
-    rawBody: Buffer | string = ''
+    rawBody: Buffer | string = '',
+    timestamp: string | number = Date.now()
   ): string => {
     const buf = typeof rawBody === 'string' ? Buffer.from(rawBody, 'utf8') : rawBody;
-    const normalizedPath = apiPath.replace(/\/+$/, '') || '/';
-    const canonical = `${method.toUpperCase()}:${normalizedPath}:${nonce}:${sha256Hex(buf)}`;
+    const qIdx = apiPath.indexOf('?');
+    const pathPart = qIdx >= 0 ? apiPath.slice(0, qIdx) : apiPath;
+    const queryPart = qIdx >= 0 ? apiPath.slice(qIdx) : '';
+    const normalizedPath = `${pathPart.replace(/\/+$/, '') || '/'}${queryPart}`;
+    const canonical = `${method.toUpperCase()}:${normalizedPath}:${timestamp}:${nonce}:${sha256Hex(buf)}`;
     return signCanonical(canonical);
   };
 
-  const signWs = (nonce: string): string => {
-    const canonical = `WS:/ws:${nonce}:${sha256Hex(Buffer.from(''))}`;
+  const signWs = (nonce: string, timestamp: string | number = Date.now()): string => {
+    const canonical = `WS:/ws:${timestamp}:${nonce}:${sha256Hex(Buffer.from(''))}`;
     return signCanonical(canonical);
   };
 
@@ -139,6 +149,9 @@ export function createQueryMock<T>(value: T): any {
     sort() {
       return chain;
     },
+    limit() {
+      return chain;
+    },
     session() {
       return chain;
     },
@@ -164,6 +177,9 @@ export function createQueryRejectMock(err: unknown): any {
       return chain;
     },
     sort() {
+      return chain;
+    },
+    limit() {
       return chain;
     },
     session() {

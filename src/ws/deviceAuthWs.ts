@@ -6,6 +6,8 @@ import { Group } from "@/models/group";
 import { Person } from "@/models/user";
 import { safeStringEqual, sha256Hex, verifyEcdsaSignature } from "@/utils/crypto";
 import { extractKidInfo, findMatchingKeyEntry } from "@/utils/deviceKeys";
+import { getCoordinationAdapter } from "@/utils/coordination";
+import { isOriginAllowed } from "@/utils/env";
 
 type AuthedSocket = WebSocket & {
   personId?: string;
@@ -14,26 +16,27 @@ type AuthedSocket = WebSocket & {
   trustedForAccount?: boolean;
   watchRequestId?: string;
   isAlive?: boolean;
+  clientIp?: string;
+  authTimer?: ReturnType<typeof setTimeout>;
 };
+
+export interface InitDeviceAuthWsOptions {
+  authTimeoutMs?: number;
+  maxConnectionsPerIp?: number;
+}
 
 const userSockets = new Map<string, Set<AuthedSocket>>();
 const requestSockets = new Map<string, Set<AuthedSocket>>();
-const usedWsNonces = new Map<string, number>();
 const WS_NONCE_TTL_MS = 10 * 60 * 1000;
+const WS_TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;
+const DEFAULT_WS_AUTH_TIMEOUT_MS = Number(process.env.WS_AUTH_TIMEOUT_MS) || 10_000;
+const DEFAULT_WS_MAX_CONNS_PER_IP = Number(process.env.WS_MAX_CONNS_PER_IP) || 50;
+const WS_BROADCAST_CHANNEL = "splitr:ws:broadcast";
 const isHexObjectId = (val: unknown): val is string =>
   typeof val === "string" && /^[a-fA-F0-9]{24}$/.test(val);
 
-function consumeWsNonce(key: string): boolean {
-  const now = Date.now();
-  if (usedWsNonces.size > 5000) {
-    for (const [k, exp] of usedWsNonces) {
-      if (exp <= now) usedWsNonces.delete(k);
-    }
-  }
-  const existingExp = usedWsNonces.get(key);
-  if (existingExp && existingExp > now) return false;
-  usedWsNonces.set(key, now + WS_NONCE_TTL_MS);
-  return true;
+async function consumeWsNonce(key: string): Promise<boolean> {
+  return getCoordinationAdapter().consumeNonce(`ws:${key}`, WS_NONCE_TTL_MS);
 }
 
 function addToRoom(
@@ -72,11 +75,32 @@ function sendJson(ws: WebSocket, payload: unknown) {
   }
 }
 
+function clearAuthTimer(ws: AuthedSocket) {
+  if (ws.authTimer) {
+    clearTimeout(ws.authTimer);
+    ws.authTimer = undefined;
+  }
+}
+
+function extractWsClientIp(req: http.IncomingMessage): string {
+  const rawXff = req.headers["x-forwarded-for"];
+  const xffStr = Array.isArray(rawXff) ? rawXff[rawXff.length - 1] : rawXff;
+  if (typeof xffStr === "string" && xffStr.trim()) {
+    const parts = xffStr.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      // Rightmost XFF entry corresponds to the TCP peer observed by the trusted proxy
+      return parts[parts.length - 1];
+    }
+  }
+  return req.socket?.remoteAddress || "unknown";
+}
+
 async function verifyWsDeviceAuth(msg: {
   personId?: unknown;
   groupId?: unknown;
   groupSecret?: unknown;
   nonce?: unknown;
+  timestamp?: unknown;
   signature?: unknown;
 }): Promise<{
   personId: string;
@@ -85,7 +109,7 @@ async function verifyWsDeviceAuth(msg: {
   trustedForAccount: boolean;
   revokedRequestId?: string;
 } | null> {
-  const { personId, groupId, groupSecret, nonce, signature } = msg;
+  const { personId, groupId, nonce, timestamp, signature } = msg;
   if (
     !isHexObjectId(personId) ||
     typeof nonce !== "string" ||
@@ -96,21 +120,29 @@ async function verifyWsDeviceAuth(msg: {
     return null;
   }
 
-  const hasGroupScope = groupId !== undefined || groupSecret !== undefined;
-  const canonical = `WS:/ws:${nonce}:${sha256Hex(Buffer.from(""))}`;
+  const tsStr = timestamp !== undefined && timestamp !== null ? String(timestamp) : "";
+  if (!/^\d{10,16}$/.test(tsStr)) {
+    return null;
+  }
+  const tsNum = Number(tsStr);
+  if (!Number.isFinite(tsNum) || Math.abs(Date.now() - tsNum) > WS_TIMESTAMP_WINDOW_MS) {
+    return null;
+  }
+
+  const hasGroupScope = groupId !== undefined;
+  const canonical = `WS:/ws:${tsStr}:${nonce}:${sha256Hex(Buffer.from(""))}`;
   let balances: any[] = [];
   let nonceKey: string;
   let matchedPersonKeyEntry: any = undefined;
 
   if (hasGroupScope) {
-    if (!isHexObjectId(groupId) || typeof groupSecret !== "string" || !groupSecret) {
+    if (!isHexObjectId(groupId)) {
       return null;
     }
-    const group = await Group.findById(groupId).select("+groupSecret").lean();
+    // Registered device ECDSA key + Group.members membership is authoritative; do NOT reject remaining members over a rotated invite groupSecret
+    const group = await Group.findById(groupId).lean();
     if (
       !group ||
-      !group.groupSecret ||
-      !safeStringEqual(group.groupSecret, groupSecret) ||
       !Array.isArray(group.members) ||
       !group.members.some((m: any) => m.toString() === personId)
     ) {
@@ -162,7 +194,7 @@ async function verifyWsDeviceAuth(msg: {
     );
     if (!matchedRev) return null;
 
-    if (!consumeWsNonce(nonceKey)) return null;
+    if (!(await consumeWsNonce(nonceKey))) return null;
     return {
       personId: personId.toString(),
       kid: matchedRev.kid || "",
@@ -171,7 +203,7 @@ async function verifyWsDeviceAuth(msg: {
     };
   }
 
-  if (!consumeWsNonce(nonceKey)) return null;
+  if (!(await consumeWsNonce(nonceKey))) return null;
 
   const { canonicalKid, legacyKid } = extractKidInfo(matchedEntry);
 
@@ -204,7 +236,7 @@ export async function replayPendingApprovalsToSocket(
   });
 }
 
-export function notifyNewApprovalRequest(
+function deliverNewApprovalRequestLocal(
   personId: string,
   reqItem: { _id: string; code: string; deviceLabel: string; createdAt: string }
 ) {
@@ -223,7 +255,7 @@ export function notifyNewApprovalRequest(
   return notified;
 }
 
-export function notifyApprovalResolved(
+function deliverApprovalResolvedLocal(
   requestId: string,
   payload: {
     status: "approved" | "denied" | "expired";
@@ -242,7 +274,7 @@ export function notifyApprovalResolved(
   return true;
 }
 
-export function notifyDeviceRevoked(personId: string, kid: string, requestId?: string) {
+function deliverDeviceRevokedLocal(personId: string, kid: string, requestId?: string) {
   const sockets = userSockets.get(personId);
   if (!sockets || sockets.size === 0) return false;
   let notified = false;
@@ -267,7 +299,7 @@ export function notifyDeviceRevoked(personId: string, kid: string, requestId?: s
   return notified;
 }
 
-export function notifyGroupKicked(personId: string, groupId: string) {
+function deliverGroupKickedLocal(personId: string, groupId: string) {
   const sockets = userSockets.get(personId);
   if (!sockets || sockets.size === 0) return false;
   for (const ws of sockets) {
@@ -284,7 +316,7 @@ export interface QueryInvalidationActor {
   kid?: string;
 }
 
-function emitQueryInvalidation(
+function deliverQueryInvalidationLocal(
   personIds: string[],
   keys: string[][],
   actor: QueryInvalidationActor | undefined,
@@ -311,6 +343,84 @@ function emitQueryInvalidation(
   return sent;
 }
 
+function dispatchBroadcastEvent(event: any) {
+  if (!event || typeof event !== "object") return;
+  if (event.kind === "approval_pending") {
+    deliverNewApprovalRequestLocal(event.personId, event.reqItem);
+  } else if (event.kind === "approval_resolved") {
+    deliverApprovalResolvedLocal(event.requestId, event.payload);
+  } else if (event.kind === "device_revoked") {
+    deliverDeviceRevokedLocal(event.personId, event.kid, event.requestId);
+  } else if (event.kind === "group_kicked") {
+    deliverGroupKickedLocal(event.personId, event.groupId);
+  } else if (event.kind === "query_invalidate") {
+    deliverQueryInvalidationLocal(event.personIds, event.keys, event.actor, Boolean(event.trustedOnly));
+  }
+}
+
+export function notifyNewApprovalRequest(
+  personId: string,
+  reqItem: { _id: string; code: string; deviceLabel: string; createdAt: string }
+) {
+  void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
+    kind: "approval_pending",
+    personId,
+    reqItem,
+  });
+  return true;
+}
+
+export function notifyApprovalResolved(
+  requestId: string,
+  payload: {
+    status: "approved" | "denied" | "expired";
+    groups?: { groupId: string; groupSecret: string }[];
+  }
+) {
+  void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
+    kind: "approval_resolved",
+    requestId,
+    payload,
+  });
+  return true;
+}
+
+export function notifyDeviceRevoked(personId: string, kid: string, requestId?: string) {
+  void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
+    kind: "device_revoked",
+    personId,
+    kid,
+    requestId,
+  });
+  return true;
+}
+
+export function notifyGroupKicked(personId: string, groupId: string) {
+  void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
+    kind: "group_kicked",
+    personId,
+    groupId,
+  });
+  return true;
+}
+
+function emitQueryInvalidation(
+  personIds: string[],
+  keys: string[][],
+  actor: QueryInvalidationActor | undefined,
+  trustedOnly: boolean
+): boolean {
+  if (!keys || keys.length === 0) return false;
+  void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
+    kind: "query_invalidate",
+    personIds: personIds.map((id) => id.toString()),
+    keys,
+    actor,
+    trustedOnly,
+  });
+  return true;
+}
+
 export function notifyQueryInvalidation(
   personIds: string[],
   keys: string[][],
@@ -327,28 +437,71 @@ export function notifyTrustedQueryInvalidation(
   return emitQueryInvalidation(personIds, keys, actor, true);
 }
 
-export function initDeviceAuthWs(server: http.Server) {
-  const allowedOrigins = process.env.CORS_ORIGINS
-    ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim())
-    : ["http://localhost:5173", "https://dev-dynamics-fe.vercel.app"];
+export function initDeviceAuthWs(
+  server: http.Server,
+  options?: InitDeviceAuthWsOptions
+) {
+  const authTimeoutMs = options?.authTimeoutMs ?? DEFAULT_WS_AUTH_TIMEOUT_MS;
+  const maxConnectionsPerIp = options?.maxConnectionsPerIp ?? DEFAULT_WS_MAX_CONNS_PER_IP;
+  const ipSockets = new Map<string, Set<AuthedSocket>>();
+
+  const releaseIpSocket = (ws: AuthedSocket) => {
+    if (!ws.clientIp) return;
+    const set = ipSockets.get(ws.clientIp);
+    if (set) {
+      set.delete(ws);
+      if (set.size === 0) ipSockets.delete(ws.clientIp);
+    }
+  };
+
+  const unsubscribeBroadcast = getCoordinationAdapter().subscribe(
+    WS_BROADCAST_CHANNEL,
+    dispatchBroadcastEvent
+  );
 
   const wss = new WebSocketServer({
     server,
     path: "/ws",
     maxPayload: 64 * 1024,
     verifyClient: (info, cb) => {
-      const origin = info.origin;
-      if (!origin || allowedOrigins.includes(origin)) {
-        cb(true);
-      } else {
+      if (!isOriginAllowed(info.origin)) {
         cb(false, 403, "Origin not allowed");
+        return;
       }
+      if (maxConnectionsPerIp > 0) {
+        const ip = extractWsClientIp(info.req);
+        const activeCount = ipSockets.get(ip)?.size ?? 0;
+        if (activeCount >= maxConnectionsPerIp) {
+          cb(false, 429, "Too many WebSocket connections");
+          return;
+        }
+      }
+      cb(true);
     },
   });
 
-  wss.on("connection", (rawWs: WebSocket) => {
+  wss.on("connection", (rawWs: WebSocket, req: http.IncomingMessage) => {
     const ws = rawWs as AuthedSocket;
+    const clientIp = extractWsClientIp(req);
+    if (maxConnectionsPerIp > 0 && (ipSockets.get(clientIp)?.size ?? 0) >= maxConnectionsPerIp) {
+      ws.close(4029, "Too many WebSocket connections");
+      return;
+    }
+    ws.clientIp = clientIp;
+    addToRoom(ipSockets, clientIp, ws);
     ws.isAlive = true;
+
+    if (authTimeoutMs > 0) {
+      ws.authTimer = setTimeout(() => {
+        if (!ws.personId && !ws.watchRequestId) {
+          clearAuthTimer(ws);
+          removeFromRooms(ws);
+          releaseIpSocket(ws);
+          ws.terminate();
+        }
+      }, authTimeoutMs);
+      ws.authTimer.unref?.();
+    }
 
     ws.on("pong", () => {
       ws.isAlive = true;
@@ -367,6 +520,7 @@ export function initDeviceAuthWs(server: http.Server) {
             });
             return;
           }
+          clearAuthTimer(ws);
           if (ws.personId) {
             const oldSet = userSockets.get(ws.personId);
             if (oldSet) {
@@ -429,6 +583,7 @@ export function initDeviceAuthWs(server: http.Server) {
             }
           }
           ws.watchRequestId = msg.requestId;
+          clearAuthTimer(ws);
           addToRoom(requestSockets, msg.requestId, ws);
           if (!doc || doc.kind !== "approval" || doc.expiresAt < new Date()) {
             sendJson(ws, {
@@ -482,7 +637,9 @@ export function initDeviceAuthWs(server: http.Server) {
     });
 
     ws.on("close", () => {
+      clearAuthTimer(ws);
       removeFromRooms(ws);
+      releaseIpSocket(ws);
     });
   });
 
@@ -490,7 +647,9 @@ export function initDeviceAuthWs(server: http.Server) {
     for (const rawWs of wss.clients) {
       const ws = rawWs as AuthedSocket;
       if (ws.isAlive === false) {
+        clearAuthTimer(ws);
         removeFromRooms(ws);
+        releaseIpSocket(ws);
         ws.terminate();
         continue;
       }
@@ -499,6 +658,13 @@ export function initDeviceAuthWs(server: http.Server) {
     }
   }, 25000);
 
-  wss.on("close", () => clearInterval(heartbeat));
+  wss.on("close", () => {
+    clearInterval(heartbeat);
+    for (const rawWs of wss.clients) {
+      clearAuthTimer(rawWs as AuthedSocket);
+    }
+    ipSockets.clear();
+    unsubscribeBroadcast();
+  });
   return wss;
 }

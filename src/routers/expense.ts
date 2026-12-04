@@ -7,6 +7,7 @@ import {
   updateExpenseHandler,
   recordSettlementHandler,
   getSettlementHistoryHandler,
+  voidSettlementHandler,
 } from '@/controllers/expenses';
 import {
   authenticateGroupDevice,
@@ -71,6 +72,15 @@ expenseRouter.post(
   validateBody(settlementSchema),
   enforceIdempotency,
   recordSettlementHandler
+);
+
+expenseRouter.delete(
+  '/settlements/:settlementId',
+  validateObjectIdParams('settlementId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
+  voidSettlementHandler
 );
 
 export default expenseRouter;

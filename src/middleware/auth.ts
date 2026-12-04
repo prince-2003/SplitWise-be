@@ -4,12 +4,16 @@ import { Balance } from '@/models/balance';
 import { Person } from '@/models/user';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
+import { getCoordinationAdapter } from '@/utils/coordination';
 import { safeStringEqual, sha256Hex } from '@/utils/crypto';
 import { extractKidInfo, findMatchingKeyEntry } from '@/utils/deviceKeys';
+
+export const TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;
 
 interface ParsedDeviceHeaders {
   personId: string;
   nonce: string;
+  timestamp: string;
   signature: string;
   method: string;
   apiPath: string;
@@ -17,14 +21,30 @@ interface ParsedDeviceHeaders {
   canonical: string;
 }
 
+function buildSignedApiPath(req: Request): string {
+  if (typeof req.originalUrl === 'string' && req.originalUrl) {
+    const qIdx = req.originalUrl.indexOf('?');
+    const rawPath = qIdx >= 0 ? req.originalUrl.slice(0, qIdx) : req.originalUrl;
+    const rawQuery = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+    const normalizedPath = rawPath.replace(/\/+$/, '') || '/';
+    return `${normalizedPath}${rawQuery}`;
+  }
+  const normalizedPath = `${req.baseUrl}${req.path}`.replace(/\/+$/, '') || '/';
+  const entries = Object.entries(req.query || {}).filter(([, v]) => v !== undefined);
+  if (entries.length === 0) return normalizedPath;
+  const qs = new URLSearchParams(entries.map(([k, v]) => [k, String(v)])).toString();
+  return qs ? `${normalizedPath}?${qs}` : normalizedPath;
+}
+
 function parseDeviceHeaders(req: Request, res: Response): ParsedDeviceHeaders | null {
   const personId = req.headers['x-person-id'] as string | undefined;
   const nonce = req.headers['x-nonce'] as string | undefined;
+  const timestamp = req.headers['x-timestamp'] as string | undefined;
   const signature = req.headers['x-signature'] as string | undefined;
 
-  if (!personId || !nonce || !signature) {
+  if (!personId || !nonce || !timestamp || !signature) {
     res.status(401).json({
-      message: 'Missing device auth headers (x-person-id, x-nonce, x-signature).',
+      message: 'Missing device auth headers (x-person-id, x-nonce, x-timestamp, x-signature).',
     });
     return null;
   }
@@ -34,13 +54,38 @@ function parseDeviceHeaders(req: Request, res: Response): ParsedDeviceHeaders | 
     return null;
   }
 
+  if (!/^\d{10,16}$/.test(timestamp)) {
+    res.status(401).json({ message: 'Invalid x-timestamp format.' });
+    return null;
+  }
+  const tsMs = Number(timestamp);
+  if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > TIMESTAMP_WINDOW_MS) {
+    res.status(401).json({ message: 'Request timestamp expired or outside replay window.' });
+    return null;
+  }
+
   const method = req.method.toUpperCase();
-  const apiPath = `${req.baseUrl}${req.path}`.replace(/\/+$/, '') || '/';
+  const apiPath = buildSignedApiPath(req);
   const rawBody: Buffer = (req as any).rawBody ?? Buffer.from('');
   const bodyHash = sha256Hex(rawBody);
-  const canonical = `${method}:${apiPath}:${nonce}:${bodyHash}`;
+  const canonical = `${method}:${apiPath}:${timestamp}:${nonce}:${bodyHash}`;
 
-  return { personId, nonce, signature, method, apiPath, bodyHash, canonical };
+  return { personId, nonce, timestamp, signature, method, apiPath, bodyHash, canonical };
+}
+
+async function consumeReadNonceIfNeeded(parsed: ParsedDeviceHeaders, res: Response): Promise<boolean> {
+  if (parsed.method !== 'GET' && parsed.method !== 'HEAD') {
+    return true;
+  }
+  const accepted = await getCoordinationAdapter().consumeNonce(
+    `http-read:${parsed.personId}:${parsed.nonce}`,
+    TIMESTAMP_WINDOW_MS
+  );
+  if (!accepted) {
+    res.status(401).json({ message: 'Duplicate request nonce within replay window.' });
+    return false;
+  }
+  return true;
 }
 
 function applyVerifiedDeviceLocals(
@@ -158,6 +203,8 @@ export const authenticateGroupDevice = async (
       return;
     }
 
+    if (!(await consumeReadNonceIfNeeded(parsed, res))) return;
+
     const trustedForAccount = matchedEntry?.trustedForAccount !== false;
     applyVerifiedDeviceLocals(res, parsed, matchedEntry, 'group', trustedForAccount);
     next();
@@ -227,6 +274,8 @@ export const authenticateAccountDevice = async (
       res.status(403).json({ message: 'Invalid ECDSA device signature.' });
       return;
     }
+
+    if (!(await consumeReadNonceIfNeeded(parsed, res))) return;
 
     applyVerifiedDeviceLocals(res, parsed, matchedEntry, 'account', true);
     next();
@@ -389,10 +438,7 @@ export const verifyPollToken = async (
         typeof req.headers['x-poll-token'] === 'string'
           ? req.headers['x-poll-token']
           : undefined;
-      const queryToken =
-        typeof req.query?.pollToken === 'string' ? req.query.pollToken : undefined;
-      const pollToken = headerToken || queryToken;
-      const trimmed = pollToken?.trim();
+      const trimmed = headerToken?.trim();
       const providedHash = trimmed ? sha256Hex(trimmed) : '';
       const matchesCurrent =
         Boolean(trimmed) && safeStringEqual(providedHash, doc.pollTokenHash);
@@ -447,7 +493,7 @@ export const enforceIdempotency = async (
     const apiPath: string =
       meta?.path ??
       res.locals.idempotencyMeta?.path ??
-      (`${req.baseUrl}${req.path}`.replace(/\/+$/, '') || '/');
+      buildSignedApiPath(req);
     const bodyHash: string =
       meta?.bodyHash ??
       res.locals.idempotencyMeta?.bodyHash ??

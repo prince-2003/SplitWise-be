@@ -43,6 +43,12 @@ export class ConflictError extends AppError {
   }
 }
 
+export class TooManyRequestsError extends AppError {
+  constructor(message: string, details?: Record<string, any>) {
+    super(message, 429, details);
+  }
+}
+
 export const sendErrorResponse = (res: Response, error: unknown): Response => {
   if (error instanceof AppError) {
     return res.status(error.statusCode).json({

@@ -68,12 +68,40 @@ export const createPerson = async (personData: CreatePersonInput): Promise<IPers
   return person!;
 };
 
-export const getMyGroups = async (personId: string) => {
-  const groups = await Group.find({ members: personId })
+export interface PaginationOptions {
+  paginated?: boolean;
+  limit?: number;
+  before?: string;
+}
+
+export const getMyGroups = async (personId: string, opts?: PaginationOptions) => {
+  const usePagination =
+    Boolean(opts?.paginated) || opts?.limit !== undefined || opts?.before !== undefined;
+  if (!usePagination) {
+    const groups = await Group.find({ members: personId })
+      .select('-groupSecret')
+      .populate('members', 'name _id')
+      .lean();
+    return groups || [];
+  }
+
+  const filter: Record<string, any> = { members: personId };
+  if (opts?.before) {
+    filter._id = { $lt: opts.before };
+  }
+  const pageSize = Math.min(Math.max(opts?.limit || 50, 1), 100);
+  const rows = await Group.find(filter)
+    .sort({ _id: -1 })
+    .limit(pageSize + 1)
     .select('-groupSecret')
     .populate('members', 'name _id')
     .lean();
-  return groups || [];
+
+  const list = rows || [];
+  const hasMore = list.length > pageSize;
+  const items = hasMore ? list.slice(0, pageSize) : list;
+  const nextCursor = hasMore && items.length > 0 ? String(items[items.length - 1]._id) : null;
+  return { items, nextCursor, hasMore };
 };
 
 export const updatePersonName = async (

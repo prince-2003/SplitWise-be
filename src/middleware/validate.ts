@@ -162,3 +162,7 @@ export const unlockInvitedSchema = z.object({
   deviceLabel: z.string().trim().max(80).optional(),
   publicKeyJwk: ecPublicKeyJwkSchema,
 });
+
+export const transferOwnerSchema = z.object({
+  newOwnerId: objectIdSchema,
+});

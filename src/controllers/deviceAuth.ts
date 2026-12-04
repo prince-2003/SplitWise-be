@@ -47,9 +47,8 @@ export const requestDeviceApprovalHandler = async (req: Request, res: Response) 
 
 export const getDeviceApprovalStatusHandler = async (req: Request, res: Response) => {
   try {
-    const pollToken =
-      (req.headers["x-poll-token"] as string | undefined) ||
-      (req.query.pollToken as string | undefined);
+    const headerToken = req.headers["x-poll-token"];
+    const pollToken = typeof headerToken === "string" ? headerToken : undefined;
     const result = await getDeviceApprovalStatus(
       req.params.requestId,
       pollToken,
@@ -62,13 +61,12 @@ export const getDeviceApprovalStatusHandler = async (req: Request, res: Response
 };
 
 export const listPendingDeviceApprovalsHandler = async (
-  req: Request,
+  _req: Request,
   res: Response
 ) => {
   try {
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     const list = await listPendingDeviceApprovals(verifiedPersonId);
-    await persistIdempotency(req.params.groupId || null, verifiedPersonId, res, 200, list);
     return res.status(200).json(list);
   } catch (error) {
     return sendErrorResponse(res, error);
@@ -130,13 +128,12 @@ export const completeAccountLinkHandler = async (req: Request, res: Response) =>
 };
 
 export const listAccountDevicesHandler = async (
-  req: Request,
+  _req: Request,
   res: Response
 ) => {
   try {
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     const devices = await listAccountDevices(verifiedPersonId);
-    await persistIdempotency(req.params.groupId || null, verifiedPersonId, res, 200, devices);
     return res.status(200).json(devices);
   } catch (error) {
     return sendErrorResponse(res, error);

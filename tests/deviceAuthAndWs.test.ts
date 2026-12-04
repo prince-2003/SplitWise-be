@@ -25,6 +25,7 @@ import { IdempotencyRecord } from '@/models/idempotency';
 import { sha256Hex } from '@/utils/crypto';
 import {
   initDeviceAuthWs,
+  type InitDeviceAuthWsOptions,
   notifyApprovalResolved,
   notifyNewApprovalRequest,
   notifyQueryInvalidation,
@@ -39,9 +40,9 @@ import {
   waitFor,
 } from './helpers/testUtils';
 
-async function startWsServer() {
+async function startWsServer(options?: InitDeviceAuthWsOptions) {
   const server = http.createServer();
-  const wss = initDeviceAuthWs(server);
+  const wss = initDeviceAuthWs(server, options);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as { port: number };
   const close = async () => {
@@ -102,6 +103,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       deviceLabel: 'Chrome',
       pollTokenHash: initialPollHash,
       previousPollTokenHash: undefined as string | undefined,
+      // Reuse of existing pending request works inside 30s cooldown without spamming
       expiresAt: new Date(Date.now() + 2 * 60_000),
       createdAt: new Date(Date.now() - 10_000),
       async save() {},
@@ -318,6 +320,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       // Actually use existing5[0]'s keypair! Let's re-create existing5[0] with known keypair:
       const kp0 = kpEvicted;
       existing5[0] = { kid: kp0.kid, jwk: kp0.publicKeyJwk, label: 'Old-0', trustedForAccount: true };
+      const tsEvict = String(Date.now());
       ws.send(
         JSON.stringify({
           type: 'auth_device',
@@ -325,7 +328,8 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
           groupId: g1,
           groupSecret: 'sec-1',
           nonce,
-          signature: kp0.signWs(nonce),
+          timestamp: tsEvict,
+          signature: kp0.signWs(nonce, tsEvict),
         })
       );
       for (let i = 0; i < 20 && !messages.some((m) => m.type === 'auth_ok'); i++) {
@@ -517,6 +521,8 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
 
 describe('ws/deviceAuthWs', () => {
   it('enforces origin check, trusted-only approval replay/broadcast, nonce replay guard, and device:revoked_ack', async (t) => {
+    const prevCors = process.env.CORS_ORIGINS;
+    process.env.CORS_ORIGINS = 'https://ws-allowed.example';
     const { port, close } = await startWsServer();
     const personId = newObjectId();
     const groupId = newObjectId();
@@ -526,7 +532,7 @@ describe('ws/deviceAuthWs', () => {
     const kpRevoked = generateTestKeyPair();
 
     try {
-      // 1. Disallowed origin is rejected during WS handshake
+      // 1. Dynamic env-based origin check rejects unlisted origins (403) and allows CORS_ORIGINS entries
       const badOriginWs = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
         origin: 'https://evil.example.com',
       });
@@ -535,6 +541,13 @@ describe('ws/deviceAuthWs', () => {
         badOriginWs.once('error', () => resolve('error'));
       });
       assert.equal(errCode, '403');
+
+      const goodOriginWs = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+        origin: 'https://ws-allowed.example',
+      });
+      await new Promise<void>((r) => goodOriginWs.once('open', () => r()));
+      assert.equal(goodOriginWs.readyState, WebSocket.OPEN);
+      goodOriginWs.terminate();
 
       // 2. Trusted vs Untrusted auth_device & approval replay/broadcast
       t.mock.method(Group, 'findById', () =>
@@ -567,6 +580,8 @@ describe('ws/deviceAuthWs', () => {
 
       const n1 = `n1-${newObjectId()}`;
       const n2 = `n2-${newObjectId()}`;
+      const ts1 = String(Date.now());
+      const ts2 = String(Date.now());
       trustedClient.ws.send(
         JSON.stringify({
           type: 'auth_device',
@@ -574,7 +589,8 @@ describe('ws/deviceAuthWs', () => {
           groupId,
           groupSecret,
           nonce: n1,
-          signature: kpTrusted.signWs(n1),
+          timestamp: ts1,
+          signature: kpTrusted.signWs(n1, ts1),
         })
       );
       untrustedClient.ws.send(
@@ -584,7 +600,8 @@ describe('ws/deviceAuthWs', () => {
           groupId,
           groupSecret,
           nonce: n2,
-          signature: kpUntrusted.signWs(n2),
+          timestamp: ts2,
+          signature: kpUntrusted.signWs(n2, ts2),
         })
       );
 
@@ -625,9 +642,30 @@ describe('ws/deviceAuthWs', () => {
           groupId,
           groupSecret,
           nonce: n1,
-          signature: kpTrusted.signWs(n1),
+          timestamp: ts1,
+          signature: kpTrusted.signWs(n1, ts1),
         })
       );
+
+      // Group-scoped WS auth STILL succeeds even when client's groupSecret is stale after rotation
+      const staleWs = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((r) => staleWs.ws.once('open', () => r()));
+      const nStale = `nstale-${newObjectId()}`;
+      const tsStale = String(Date.now());
+      staleWs.ws.send(
+        JSON.stringify({
+          type: 'auth_device',
+          personId,
+          groupId,
+          groupSecret: 'stale-old-secret',
+          nonce: nStale,
+          timestamp: tsStale,
+          signature: kpTrusted.signWs(nStale, tsStale),
+        })
+      );
+      await waitFor(30);
+      assert.equal(staleWs.messages.some((m) => m.type === 'auth_ok'), true);
+      staleWs.ws.terminate();
       await waitFor(30);
       assert.equal(trustedClient.messages.some((m) => m.type === 'auth_error'), true);
 
@@ -647,6 +685,7 @@ describe('ws/deviceAuthWs', () => {
       const revokedClient = connectWsClient(`ws://127.0.0.1:${port}/ws`);
       await new Promise<void>((r) => revokedClient.ws.once('open', () => r()));
       const nRev = `nrev-${newObjectId()}`;
+      const tsRev = String(Date.now());
       revokedClient.ws.send(
         JSON.stringify({
           type: 'auth_device',
@@ -654,7 +693,8 @@ describe('ws/deviceAuthWs', () => {
           groupId,
           groupSecret,
           nonce: nRev,
-          signature: kpRevoked.signWs(nRev),
+          timestamp: tsRev,
+          signature: kpRevoked.signWs(nRev, tsRev),
         })
       );
       await waitFor(40);
@@ -683,12 +723,14 @@ describe('ws/deviceAuthWs', () => {
       const accountWsClient = connectWsClient(`ws://127.0.0.1:${port}/ws`);
       await new Promise<void>((r) => accountWsClient.ws.once('open', () => r()));
       const nAcc = `nacc-${newObjectId()}`;
+      const tsAcc = String(Date.now());
       accountWsClient.ws.send(
         JSON.stringify({
           type: 'auth_device',
           personId,
           nonce: nAcc,
-          signature: kpTrusted.signWs(nAcc),
+          timestamp: tsAcc,
+          signature: kpTrusted.signWs(nAcc, tsAcc),
         })
       );
       await waitFor(40);
@@ -724,6 +766,8 @@ describe('ws/deviceAuthWs', () => {
       trustedClient.ws.terminate();
       untrustedClient.ws.terminate();
     } finally {
+      if (prevCors === undefined) delete process.env.CORS_ORIGINS;
+      else process.env.CORS_ORIGINS = prevCors;
       await close();
     }
   });
@@ -851,6 +895,90 @@ describe('ws/deviceAuthWs', () => {
       });
 
       client.ws.terminate();
+    } finally {
+      await close();
+    }
+  });
+
+  it('terminates idle unauthenticated WS connections after authTimeoutMs, enforces per-IP concurrent cap, and does not consume nonces on invalid auth', async (t) => {
+    const { port, close } = await startWsServer({
+      authTimeoutMs: 180,
+      maxConnectionsPerIp: 2,
+    });
+    const personId = newObjectId();
+    const kp = generateTestKeyPair();
+
+    try {
+      t.mock.method(Person, 'findById', () =>
+        createQueryMock({
+          _id: personId,
+          publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Mac' }],
+        })
+      );
+      t.mock.method(Group, 'find', () => createQueryMock([]));
+      t.mock.method(DeviceAuthRequest, 'find', () => createQueryMock([]));
+
+      // 1. Socket 1 stays idle -> terminated automatically after ~180ms
+      const idleWs = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((r) => idleWs.ws.once('open', () => r()));
+      const idleClosed = new Promise<void>((resolve) => idleWs.ws.once('close', () => resolve()));
+
+      // 2. Socket 2 authenticates AND reuses a nonce that failed with bogus signature
+      const authedWs = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((r) => authedWs.ws.once('open', () => r()));
+      const reusedAfterFailNonce = `nonce-safe-${newObjectId()}`;
+      const ts = String(Date.now());
+      // Bogus signature must NOT burn the nonce
+      authedWs.ws.send(
+        JSON.stringify({
+          type: 'auth_device',
+          personId,
+          nonce: reusedAfterFailNonce,
+          timestamp: ts,
+          signature: Buffer.alloc(64, 1).toString('base64'),
+        })
+      );
+      await waitFor(40);
+      assert.equal(authedWs.messages.some((m) => m.type === 'auth_error'), true);
+
+      // Valid signature using the SAME nonce still succeeds (nonce was not pre-consumed)
+      authedWs.ws.send(
+        JSON.stringify({
+          type: 'auth_device',
+          personId,
+          nonce: reusedAfterFailNonce,
+          timestamp: ts,
+          signature: kp.signWs(reusedAfterFailNonce, ts),
+        })
+      );
+      await waitFor(40);
+      assert.equal(authedWs.messages.some((m) => m.type === 'auth_ok'), true);
+
+      // Wait for idle socket termination while authed socket survives well past authTimeoutMs
+      await idleClosed;
+      await waitFor(100);
+      assert.equal(authedWs.ws.readyState, WebSocket.OPEN);
+
+      // 3. Open a second concurrent connection from same IP (reaches cap = 2) -> 3rd concurrent fails with 429
+      const secondWs = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((r) => secondWs.ws.once('open', () => r()));
+      const thirdWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      const thirdStatus = await new Promise<string>((resolve) => {
+        thirdWs.once('unexpected-response', (_req, res) => resolve(String(res.statusCode)));
+        thirdWs.once('error', () => resolve('error'));
+      });
+      assert.equal(thirdStatus, '429');
+
+      // Closing one active socket frees the per-IP slot so a new connection succeeds
+      const secondClosed = new Promise<void>((resolve) => secondWs.ws.once('close', () => resolve()));
+      secondWs.ws.close();
+      await secondClosed;
+      const fourthWs = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((r) => fourthWs.ws.once('open', () => r()));
+      assert.equal(fourthWs.ws.readyState, WebSocket.OPEN);
+
+      fourthWs.ws.terminate();
+      authedWs.ws.terminate();
     } finally {
       await close();
     }

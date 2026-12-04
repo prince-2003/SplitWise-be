@@ -11,7 +11,8 @@ import {
   removePersonPublicKey,
   upsertPersonPublicKey,
 } from "@/utils/deviceKeys";
-import { BadRequestError, ForbiddenError, NotFoundError } from "@/utils/errors";
+import { BadRequestError, ForbiddenError, NotFoundError, TooManyRequestsError } from "@/utils/errors";
+import { getCoordinationAdapter } from "@/utils/coordination";
 import {
   notifyApprovalResolved,
   notifyDeviceRevoked,
@@ -23,6 +24,9 @@ import {
 
 const TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING_APPROVALS = 5;
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
+const OTP_EMAIL_WINDOW_MS = 15 * 60 * 1000;
+const MAX_OTP_REQUESTS_PER_EMAIL = 10;
 
 function emitAccountInvalidation(personId: string, actor?: QueryInvalidationActor) {
   notifyTrustedQueryInvalidation(
@@ -179,6 +183,17 @@ export const requestDeviceApproval = async (
 
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
 
+  // Per-email flood limit across all source IPs (prevents approval-popup DoS against known emails)
+  const reqCount = await getCoordinationAdapter().incrementWindow(
+    `otp-req:${personId}`,
+    OTP_EMAIL_WINDOW_MS
+  );
+  if (reqCount > MAX_OTP_REQUESTS_PER_EMAIL) {
+    throw new TooManyRequestsError(
+      "Too many sign-in approval requests for this account. Please wait a few minutes and try again."
+    );
+  }
+
   // If this exact key is already registered on Person.publicKeys[], no approval is needed
   if (
     hasPersonDevice &&
@@ -212,7 +227,7 @@ export const requestDeviceApproval = async (
     const createdMs = (existing as any).createdAt
       ? new Date((existing as any).createdAt).getTime()
       : 0;
-    if (Date.now() - createdMs > 5000) {
+    if (Date.now() - createdMs > OTP_RESEND_COOLDOWN_MS) {
       notifyNewApprovalRequest(personId, {
         _id: reqId,
         code: existing.code!,

@@ -2,6 +2,7 @@ import { Group } from "@/models/group";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Person, IPerson } from "@/models/user";
+import mongoose from "mongoose";
 import { computeKid, generateToken } from "@/utils/crypto";
 import {
   MAX_DEVICES,
@@ -895,4 +896,72 @@ export const createMemberRecoveryToken = async (
   }
 
   return createDeviceLinkToken(groupId, targetPersonId, false);
+};
+
+/**
+ * Transfers group ownership from the current owner to another active group member
+ * who has at least one registered device key.
+ */
+export const transferOwnership = async (
+  groupId: string,
+  ownerPersonId: string,
+  newOwnerId: string,
+  actor?: QueryInvalidationActor
+) => {
+  const { safeGroup, memberIds } = await runInTransaction(async (session) => {
+    const group = await Group.findById(groupId).session(session);
+    if (!group) throw new NotFoundError("Group not found.");
+
+    const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
+    if (effectiveOwner !== ownerPersonId) {
+      throw new ForbiddenError("Only the group owner can transfer ownership.");
+    }
+
+    if (newOwnerId === ownerPersonId) {
+      throw new BadRequestError("Selected member is already the group owner.");
+    }
+
+    const isMember = group.members.some((m) => m.toString() === newOwnerId);
+    if (!isMember) {
+      throw new NotFoundError("Selected member is not in this group.");
+    }
+
+    const [bal, targetPerson] = await Promise.all([
+      Balance.findOne({ group: groupId, person: newOwnerId }).select("publicKeys").session(session).lean(),
+      Person.findById(newOwnerId).select("publicKeys").session(session).lean(),
+    ]);
+    const hasDevice =
+      (Array.isArray(bal?.publicKeys) && bal.publicKeys.length > 0) ||
+      (Array.isArray(targetPerson?.publicKeys) && targetPerson.publicKeys.length > 0);
+    if (!hasDevice) {
+      throw new BadRequestError("New owner must claim their device access before taking ownership.");
+    }
+
+    group.owner = new mongoose.Types.ObjectId(newOwnerId) as any;
+    await group.save({ session });
+
+    const populated = await Group.findById(groupId)
+      .select("-groupSecret")
+      .populate("members", "name _id")
+      .session(session)
+      .lean();
+    const resolved = populated ?? group;
+    return {
+      safeGroup: formatSafeGroup(resolved),
+      memberIds: (resolved.members ?? []).map((m: any) => (m._id ?? m).toString()),
+    };
+  });
+
+  for (const mId of memberIds) {
+    notifyQueryInvalidation(
+      [mId],
+      [
+        ["group", groupId, "detail"],
+        ["user", mId, "groups"],
+      ],
+      actor
+    );
+  }
+
+  return safeGroup;
 };

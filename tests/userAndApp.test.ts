@@ -267,6 +267,7 @@ describe('services/user & controllers/user', () => {
 describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
   it('enforces v2 routes, removes legacy routes, requires ECDSA for expense reads/addMember, and supports /users/me/groups & /users/device-auth/*', async (t) => {
     const prevPort = process.env.PORT;
+    const prevCorsOrigins = process.env.CORS_ORIGINS;
     process.env.PORT = '0';
 
     let capturedServer: http.Server | undefined;
@@ -322,11 +323,23 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
       assert.equal((await fetch(`${baseUrl}/users/${pid}/groups`)).status, 404);
       assert.equal((await fetch(`${baseUrl}/groups/${gid}/device-auth/devices`)).status, 404);
 
-      // 3. CORS allows configured origin
-      const corsRes = await fetch(`${baseUrl}/`, {
-        headers: { Origin: 'http://localhost:5173' },
+      // 3. CORS dynamically loads and normalizes allowed origins from process.env.CORS_ORIGINS
+      process.env.CORS_ORIGINS = 'https://dynamic-one.example';
+      const corsAllowed = await fetch(`${baseUrl}/`, {
+        headers: { Origin: 'https://dynamic-one.example' },
       });
-      assert.equal(corsRes.headers.get('access-control-allow-origin'), 'http://localhost:5173');
+      assert.equal(corsAllowed.headers.get('access-control-allow-origin'), 'https://dynamic-one.example');
+
+      const corsRejected = await fetch(`${baseUrl}/`, {
+        headers: { Origin: 'https://disallowed.example' },
+      });
+      assert.equal(corsRejected.headers.get('access-control-allow-origin'), null);
+
+      process.env.CORS_ORIGINS = 'https://dynamic-two.example/, https://dynamic-one.example';
+      const corsUpdated = await fetch(`${baseUrl}/`, {
+        headers: { Origin: 'https://dynamic-two.example' },
+      });
+      assert.equal(corsUpdated.headers.get('access-control-allow-origin'), 'https://dynamic-two.example');
 
       // 4. GET /groups/:groupId/expenses rejects x-group-secret alone (401), requires ECDSA headers
       const groupSecret = 'e2e-group-secret';
@@ -360,14 +373,19 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
       );
       t.mock.method(Balance, 'find', () => createQueryMock([]));
       t.mock.method(IdempotencyRecord, 'findOne', () => createQueryMock(null));
-      t.mock.method(IdempotencyRecord, 'create', async (doc: any) => doc);
+      let idempotencyCreateCount = 0;
+      t.mock.method(IdempotencyRecord, 'create', async (doc: any) => {
+        idempotencyCreateCount += 1;
+        return doc;
+      });
       t.mock.method(IdempotencyRecord, 'deleteOne', async () => ({ deletedCount: 1 }));
       t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
 
       const nMe = `nme-${newObjectId()}`;
-      const sigMe = kp.signHttp('GET', '/users/me/groups', nMe, '');
+      const tsMe = String(Date.now());
+      const sigMe = kp.signHttp('GET', '/users/me/groups', nMe, '', tsMe);
       const myGroupsRes = await fetch(`${baseUrl}/users/me/groups`, {
-        headers: { 'x-person-id': alice, 'x-nonce': nMe, 'x-signature': sigMe },
+        headers: { 'x-person-id': alice, 'x-nonce': nMe, 'x-timestamp': tsMe, 'x-signature': sigMe },
       });
       assert.equal(myGroupsRes.status, 200);
       const myGroupsJson: any = await myGroupsRes.json();
@@ -375,14 +393,16 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
       assert.equal(myGroupsJson[0].name, 'Trip');
 
       const nDev = `ndev-${newObjectId()}`;
-      const sigDev = kp.signHttp('GET', '/users/device-auth/devices', nDev, '');
+      const tsDev = String(Date.now());
+      const sigDev = kp.signHttp('GET', '/users/device-auth/devices', nDev, '', tsDev);
       const accDevsRes = await fetch(`${baseUrl}/users/device-auth/devices`, {
-        headers: { 'x-person-id': alice, 'x-nonce': nDev, 'x-signature': sigDev },
+        headers: { 'x-person-id': alice, 'x-nonce': nDev, 'x-timestamp': tsDev, 'x-signature': sigDev },
       });
       assert.equal(accDevsRes.status, 200);
       const accDevsJson: any = await accDevsRes.json();
       assert.equal(accDevsJson.length, 1);
       assert.equal(accDevsJson[0].kid, kp.kid);
+      assert.equal(idempotencyCreateCount, 0, 'GET routes must not create IdempotencyRecord entries');
 
       // 6. Signed GET /groups/:groupId/expenses & POST /groups/:groupId/expenses through real Express stack
       t.mock.method(Group, 'findById', () =>
@@ -398,11 +418,14 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
       t.mock.method(Expense, 'find', () => createQueryMock([]));
 
       const nRead = `nread-${newObjectId()}`;
-      const sigRead = kp.signHttp('GET', `/groups/${gid}/expenses`, nRead, '');
-      const expReadRes = await fetch(`${baseUrl}/groups/${gid}/expenses`, {
-        headers: { 'x-person-id': alice, 'x-nonce': nRead, 'x-signature': sigRead },
+      const tsRead = String(Date.now());
+      const sigRead = kp.signHttp('GET', `/groups/${gid}/expenses?paginated=1&limit=10`, nRead, '', tsRead);
+      const expReadRes = await fetch(`${baseUrl}/groups/${gid}/expenses?paginated=1&limit=10`, {
+        headers: { 'x-person-id': alice, 'x-nonce': nRead, 'x-timestamp': tsRead, 'x-signature': sigRead },
       });
       assert.equal(expReadRes.status, 200);
+      const expPageJson: any = await expReadRes.json();
+      assert.deepEqual(expPageJson, { items: [], nextCursor: null, hasMore: false });
 
       const session = createMockSession();
       t.mock.method(mongoose, 'startSession', async () => session as any);
@@ -426,7 +449,8 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
         ],
       });
       const nonce = `e2e-${newObjectId()}`;
-      const sig = kp.signHttp('POST', `/groups/${gid}/expenses`, nonce, payloadStr);
+      const tsPost = String(Date.now());
+      const sig = kp.signHttp('POST', `/groups/${gid}/expenses`, nonce, payloadStr, tsPost);
 
       const expRes = await fetch(`${baseUrl}/groups/${gid}/expenses`, {
         method: 'POST',
@@ -434,6 +458,7 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
           'Content-Type': 'application/json',
           'x-person-id': alice,
           'x-nonce': nonce,
+          'x-timestamp': tsPost,
           'x-signature': sig,
         },
         body: payloadStr,
@@ -445,6 +470,8 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
     } finally {
       if (prevPort === undefined) delete process.env.PORT;
       else process.env.PORT = prevPort;
+      if (prevCorsOrigins === undefined) delete process.env.CORS_ORIGINS;
+      else process.env.CORS_ORIGINS = prevCorsOrigins;
 
       if (capturedWss) {
         for (const c of capturedWss.clients) c.terminate();

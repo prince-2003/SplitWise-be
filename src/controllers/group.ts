@@ -13,6 +13,7 @@ import {
   revokeMyDevice,
   createMemberRecoveryToken,
   kickMember,
+  transferOwnership,
 } from '@/services/group';
 import { saveIdempotencyResult } from '@/middleware/auth';
 import { NotFoundError, sendErrorResponse } from '@/utils/errors';
@@ -113,11 +114,8 @@ export const claimMemberTokenHandler = async (req: Request, res: Response) => {
 export const getInviteSecretHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const verifiedPersonId: string = res.locals.verifiedPersonId;
     const groupSecret = await getGroupInviteSecret(groupId);
-    const body = { groupSecret };
-    await persistIdempotency(groupId, verifiedPersonId, res, 200, body);
-    return res.status(200).json(body);
+    return res.status(200).json({ groupSecret });
   } catch (error) {
     return sendErrorResponse(res, error);
   }
@@ -171,7 +169,6 @@ export const listMyDevicesHandler = async (req: Request, res: Response) => {
     const { groupId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     const devices = await listMyDevices(groupId, verifiedPersonId);
-    await persistIdempotency(groupId, verifiedPersonId, res, 200, devices);
     return res.status(200).json(devices);
   } catch (error) {
     return sendErrorResponse(res, error);
@@ -215,6 +212,22 @@ export const kickMemberHandler = async (req: Request, res: Response) => {
     });
     await persistIdempotency(groupId, verifiedPersonId, res, 204, null);
     return res.status(204).send();
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const transferOwnershipHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const { newOwnerId } = req.body;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const updatedGroup = await transferOwnership(groupId, verifiedPersonId, newOwnerId, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updatedGroup);
+    return res.status(200).json(updatedGroup);
   } catch (error) {
     return sendErrorResponse(res, error);
   }

@@ -8,6 +8,7 @@ import {
   updateExpenseInGroup,
   recordSettlement,
   getSettlementHistory,
+  voidSettlement,
 } from "@/services/expenses";
 import { saveIdempotencyResult } from "@/middleware/auth";
 import { BadRequestError, sendErrorResponse } from "@/utils/errors";
@@ -64,10 +65,24 @@ export const addExpenseHandler = async (req: Request, res: Response) => {
   }
 };
 
+function parsePaginationQuery(req: Request) {
+  const rawLimit = typeof req.query?.limit === "string" ? Number(req.query.limit) : undefined;
+  const before =
+    typeof req.query?.before === "string" && req.query.before.trim()
+      ? req.query.before.trim()
+      : undefined;
+  const paginated = req.query?.paginated === "1" || req.query?.paginated === "true";
+  return {
+    paginated,
+    limit: rawLimit !== undefined && Number.isFinite(rawLimit) ? rawLimit : undefined,
+    before,
+  };
+}
+
 export const getExpensesHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const expenses = await getExpensesForGroup(groupId);
+    const expenses = await getExpensesForGroup(groupId, parsePaginationQuery(req));
     return res.status(200).json(expenses);
   } catch (error) {
     return handleError(res, error);
@@ -161,10 +176,25 @@ export const recordSettlementHandler = async (req: Request, res: Response) => {
   }
 };
 
+export const voidSettlementHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, settlementId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    await voidSettlement(groupId, settlementId, verifiedPersonId, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotencyIfNeeded(res, groupId, verifiedPersonId, 204, null);
+    return res.status(204).send();
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
 export const getSettlementHistoryHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const history = await getSettlementHistory(groupId);
+    const history = await getSettlementHistory(groupId, parsePaginationQuery(req));
     return res.status(200).json(history);
   } catch (error) {
     return handleError(res, error);

@@ -74,19 +74,22 @@ async function signedFetch(
   actor: { personId: string; keyPair: TestKeyPair },
   body?: unknown,
   nonce = `n-${newObjectId()}`,
-  query = ''
+  query = '',
+  timestamp = String(Date.now())
 ) {
   const rawBody = body !== undefined ? JSON.stringify(body) : '';
-  const sig = actor.keyPair.signHttp(method, apiPath, nonce, rawBody);
+  const fullPath = `${apiPath}${query}`;
+  const sig = actor.keyPair.signHttp(method, fullPath, nonce, rawBody, timestamp);
   const headers: Record<string, string> = {
     'x-person-id': actor.personId,
     'x-nonce': nonce,
+    'x-timestamp': timestamp,
     'x-signature': sig,
   };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(`${baseUrl}${apiPath}${query}`, {
+  const res = await fetch(`${baseUrl}${fullPath}`, {
     method,
     headers,
     ...(body !== undefined ? { body: rawBody } : {}),
@@ -120,13 +123,15 @@ async function openAuthenticatedWs(
   });
 
   const nonce = `ws-${newObjectId()}`;
+  const ts = String(Date.now());
   ws.send(
     JSON.stringify({
       type: 'auth_device',
       personId: actor.personId,
       ...(groupScope || {}),
       nonce,
-      signature: actor.keyPair.signWs(nonce),
+      timestamp: ts,
+      signature: actor.keyPair.signWs(nonce, ts),
     })
   );
 
@@ -1035,6 +1040,74 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
           m.keys.some((k: string[]) => k[0] === 'user' && k[1] === carol.personId && k[2] === 'groups')
       );
       assert.ok(renameInv);
+
+      // 5. Settlement void & pagination & ownership transfer
+      // Add an extra expense -> Bob pays 20 split 10/10, Alice records settlement $5 -> voids it -> balances revert!
+      const extraExp = await signedFetch(baseUrl, 'POST', `/groups/${groupId}/expenses`, bobRejoined, {
+        description: 'Dinner',
+        amount: 20,
+        paid_by: bob.personId,
+        split_details: [
+          { id: alice.personId, share: 10 },
+          { id: bob.personId, share: 10 },
+        ],
+      });
+      assert.equal(extraExp.status, 201);
+
+      const page1 = await signedFetch(
+        baseUrl,
+        'GET',
+        `/groups/${groupId}/expenses`,
+        alice,
+        undefined,
+        `pg1-${newObjectId()}`,
+        '?paginated=1&limit=1'
+      );
+      assert.equal(page1.status, 200);
+      assert.equal(page1.json.items.length, 1);
+      assert.equal(page1.json.hasMore, true);
+      assert.ok(page1.json.nextCursor);
+
+      const page2 = await signedFetch(
+        baseUrl,
+        'GET',
+        `/groups/${groupId}/expenses`,
+        alice,
+        undefined,
+        `pg2-${newObjectId()}`,
+        `?paginated=1&limit=1&before=${page1.json.nextCursor}`
+      );
+      assert.equal(page2.status, 200);
+      assert.equal(page2.json.items.length, 1);
+      assert.notEqual(page2.json.items[0]._id, page1.json.items[0]._id);
+
+      const badSettle = await signedFetch(baseUrl, 'POST', `/groups/${groupId}/settlements`, alice, {
+        to: bob.personId,
+        amount: 10,
+      });
+      assert.equal(badSettle.status, 201);
+      const voidRes = await signedFetch(
+        baseUrl,
+        'DELETE',
+        `/groups/${groupId}/settlements/${badSettle.json._id}`,
+        alice
+      );
+      assert.equal(voidRes.status, 204);
+      const balsAfterVoid = await signedFetch(baseUrl, 'GET', `/groups/${groupId}/balances`, alice);
+      const aliceBal = balsAfterVoid.json.find((b: any) => b.person._id === alice.personId);
+      assert.equal(aliceBal.balance, -10);
+
+      // Ownership transfer: Alice -> Carol, then Alice can no longer rotate invite secret (403) while Carol can (200)
+      const transferRes = await signedFetch(baseUrl, 'PATCH', `/groups/${groupId}/owner`, alice, {
+        newOwnerId: carol.personId,
+      });
+      assert.equal(transferRes.status, 200);
+      assert.equal(transferRes.json.owner, carol.personId);
+
+      const oldOwnerRot = await signedFetch(baseUrl, 'POST', `/groups/${groupId}/invite/rotate`, alice);
+      assert.equal(oldOwnerRot.status, 403);
+      const newOwnerRot = await signedFetch(baseUrl, 'POST', `/groups/${groupId}/invite/rotate`, carol);
+      assert.equal(newOwnerRot.status, 200);
 
       bobWs.ws.terminate();
       carolWs.ws.terminate();

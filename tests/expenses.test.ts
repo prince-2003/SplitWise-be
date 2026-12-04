@@ -194,7 +194,7 @@ describe('services/expenses & controllers/expenses', () => {
 
     const list = await getExpensesForGroup(groupId);
     assert.deepEqual(capturedFilter, { group: groupId, deletedAt: null });
-    assert.deepEqual(capturedSort, { createdAt: -1 });
+    assert.deepEqual(capturedSort, { createdAt: -1, _id: -1 });
     assert.equal(list.length, 1);
     assert.deepEqual(list[0].split_details, [
       { id: alice, name: 'Alice', share: 10 },

@@ -407,6 +407,7 @@ export class InMemoryMongoStore {
     let selectSpec: string | undefined;
     const pops: { path: string; select?: string }[] = [];
     let sortSpec: Record<string, 1 | -1> | undefined;
+    let limitNum: number | undefined;
     let isLean = false;
 
     const execute = async (): Promise<T> => {
@@ -422,6 +423,9 @@ export class InMemoryMongoStore {
           }
           return 0;
         });
+      }
+      if (typeof limitNum === 'number' && limitNum >= 0) {
+        rows = rows.slice(0, limitNum);
       }
       rows = rows.map((r) => {
         const projected = this.projectDoc(col, r, selectSpec);
@@ -445,6 +449,10 @@ export class InMemoryMongoStore {
       },
       sort(spec: Record<string, 1 | -1>) {
         sortSpec = spec;
+        return query;
+      },
+      limit(n: number) {
+        limitNum = n;
         return query;
       },
       session() {
