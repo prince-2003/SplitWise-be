@@ -169,6 +169,314 @@ export const createGroup = async (
   return txResult;
 };
 
+const isDuplicateKeyError = (err: any): boolean =>
+  err?.code === 11000 || err?.cause?.code === 11000;
+
+const buildDeviceEntry = (
+  jwkInput: Record<string, any>,
+  opts?: { kid?: string; label?: string; addedAt?: Date | string }
+) => {
+  const { safeJwk, kid } = parsePublicKeyJwk(jwkInput);
+  return {
+    kid: opts?.kid || kid,
+    label: (opts?.label || "Primary device").slice(0, 60),
+    addedAt: opts?.addedAt || new Date().toISOString(),
+    trustedForAccount: true,
+    jwk: safeJwk,
+  };
+};
+
+const resolveCallerDirectDeviceEntries = async (
+  meId: string,
+  mePublicKeys: any[],
+  callerDevice?: { kid?: string; jwk?: Record<string, any>; label?: string }
+): Promise<any[]> => {
+  if (callerDevice?.jwk) {
+    return [buildDeviceEntry(callerDevice.jwk, { kid: callerDevice.kid, label: callerDevice.label })];
+  }
+
+  const personEntries = Array.isArray(mePublicKeys) ? mePublicKeys : [];
+  if (callerDevice?.kid) {
+    const matched = personEntries.find((e: any) =>
+      matchesKid(callerDevice.kid!, e?.jwk || e, e?.kid)
+    );
+    if (matched) {
+      const jwk = matched.jwk || matched;
+      if (jwk?.x && jwk?.y) {
+        return [
+          buildDeviceEntry(jwk, {
+            label: callerDevice.label || matched.label,
+            addedAt: matched.addedAt,
+          }),
+        ];
+      }
+    }
+
+    const canQueryBalances =
+      mongoose.connection.readyState === 1 || Boolean((Balance.find as any)?.mock);
+    if (canQueryBalances) {
+      const balances = await Balance.find({
+        person: meId,
+        "publicKeys.0": { $exists: true },
+      })
+        .select("publicKeys")
+        .lean();
+      for (const b of balances || []) {
+        const entries: any[] = Array.isArray(b?.publicKeys) ? b.publicKeys : [];
+        const found = entries.find(
+          (e: any) =>
+            e &&
+            e.trustedForAccount !== false &&
+            matchesKid(callerDevice.kid!, e.jwk || e, e.kid)
+        );
+        if (found) {
+          const jwk = found.jwk || found;
+          if (jwk?.x && jwk?.y) {
+            return [
+              buildDeviceEntry(jwk, {
+                label: callerDevice.label || found.label,
+                addedAt: found.addedAt,
+              }),
+            ];
+          }
+        }
+      }
+    }
+    return [];
+  }
+
+  const entries: any[] = [];
+  for (const entry of personEntries) {
+    const jwk = entry?.jwk || entry;
+    if (!jwk?.x || !jwk?.y) continue;
+    try {
+      entries.push(buildDeviceEntry(jwk, { label: entry.label, addedAt: entry.addedAt }));
+    } catch {
+      // ignore invalid stored key
+    }
+  }
+  return entries.slice(-MAX_DEVICES);
+};
+
+const mergeBalanceDeviceEntries = async (balance: any, entries: any[]) => {
+  const keys: any[] = Array.isArray(balance.publicKeys) ? [...balance.publicKeys] : [];
+  let changed = false;
+  for (const entry of entries) {
+    const alreadyPresent = keys.some((k: any) =>
+      matchesKid(entry.kid, k?.jwk || k, k?.kid)
+    );
+    if (!alreadyPresent) {
+      keys.push(entry);
+      while (keys.length > MAX_DEVICES) keys.shift();
+      changed = true;
+    }
+  }
+  if (changed || balance.claimToken) {
+    await Balance.updateOne(
+      { _id: balance._id },
+      { $set: { publicKeys: keys, claimToken: null } }
+    );
+  }
+};
+
+export async function ensureDirectGroup(
+  meId: string,
+  friendId: string,
+  callerDevice?: { kid?: string; jwk?: Record<string, any>; label?: string }
+) {
+  const meIdStr = meId.toString();
+  const friendIdStr = friendId.toString();
+  if (meIdStr === friendIdStr) {
+    throw new BadRequestError("You cannot split with yourself.");
+  }
+
+  const [me, friend] = await Promise.all([
+    Person.findById(meIdStr).select("name email publicKeys").lean(),
+    Person.findById(friendIdStr).select("name email publicKeys").lean(),
+  ]);
+  if (!me || !friend) {
+    throw new NotFoundError("Friend not found.");
+  }
+
+  const pairKey = [meIdStr, friendIdStr].sort().join(":");
+  const meDeviceEntries = await resolveCallerDirectDeviceEntries(
+    meIdStr,
+    (me as any).publicKeys || [],
+    callerDevice
+  );
+
+  const findExistingDirectGroup = () =>
+    Group.findOne({
+      $or: [
+        { directPairKey: pairKey },
+        { members: { $all: [meIdStr, friendIdStr], $size: 2 }, category: "default" },
+      ],
+    })
+      .select("+groupSecret")
+      .populate("members", "name")
+      .lean();
+
+  const syncExistingDirectGroupState = async (existing: any) => {
+    const groupId = existing._id.toString();
+    if (!existing.directPairKey) {
+      try {
+        await Group.updateOne({ _id: existing._id }, { $set: { directPairKey: pairKey } });
+      } catch (err: any) {
+        if (!isDuplicateKeyError(err)) throw err;
+      }
+    }
+
+    const meBal = await Balance.findOne({ person: meIdStr, group: groupId }).lean();
+    if (!meBal) {
+      try {
+        await Balance.create({
+          person: meIdStr,
+          group: groupId,
+          amount: 0,
+          publicKeys: meDeviceEntries,
+          claimToken: meDeviceEntries.length > 0 ? null : generateToken(),
+        });
+      } catch (err: any) {
+        if (!isDuplicateKeyError(err)) throw err;
+        const retryMeBal = await Balance.findOne({ person: meIdStr, group: groupId }).lean();
+        if (retryMeBal && meDeviceEntries.length > 0) {
+          await mergeBalanceDeviceEntries(retryMeBal, meDeviceEntries);
+        }
+      }
+    } else if (meDeviceEntries.length > 0) {
+      await mergeBalanceDeviceEntries(meBal, meDeviceEntries);
+    }
+
+    let friendClaimToken: string | null = null;
+    const friendBal = await Balance.findOne({ person: friendIdStr, group: groupId }).lean();
+    if (!friendBal) {
+      friendClaimToken = generateToken();
+      try {
+        await Balance.create({
+          person: friendIdStr,
+          group: groupId,
+          amount: 0,
+          claimToken: friendClaimToken,
+          publicKeys: [],
+        });
+      } catch (err: any) {
+        if (!isDuplicateKeyError(err)) throw err;
+        const retryFriendBal = await Balance.findOne({
+          person: friendIdStr,
+          group: groupId,
+        }).lean();
+        if (retryFriendBal) {
+          const hasKey =
+            Array.isArray(retryFriendBal.publicKeys) &&
+            retryFriendBal.publicKeys.length > 0;
+          friendClaimToken = hasKey ? null : retryFriendBal.claimToken || null;
+        }
+      }
+    } else {
+      const friendHasKey =
+        Array.isArray(friendBal.publicKeys) && friendBal.publicKeys.length > 0;
+      if (!friendHasKey) {
+        if (friendBal.claimToken) {
+          friendClaimToken = friendBal.claimToken;
+        } else {
+          friendClaimToken = generateToken();
+          await Balance.updateOne(
+            { _id: friendBal._id },
+            { $set: { claimToken: friendClaimToken } }
+          );
+        }
+      }
+    }
+
+    return {
+      group: formatSafeGroup(existing),
+      groupSecret: existing.groupSecret,
+      claimToken: friendClaimToken,
+      created: false as const,
+    };
+  };
+
+  const existing = await findExistingDirectGroup();
+  if (existing) {
+    return syncExistingDirectGroupState(existing);
+  }
+
+  const friendClaimToken = generateToken();
+  const meClaimToken = meDeviceEntries.length > 0 ? null : generateToken();
+
+  try {
+    const createdResult = await runInTransaction(async (session) => {
+      const [newGroup] = await Group.create(
+        [
+          {
+            name: `${me.name} & ${friend.name}`,
+            category: "default",
+            members: [meIdStr, friendIdStr],
+            owner: meIdStr,
+            directPairKey: pairKey,
+          },
+        ],
+        { session }
+      );
+
+      await Balance.insertMany(
+        [
+          {
+            person: meIdStr,
+            group: newGroup._id,
+            amount: 0,
+            publicKeys: meDeviceEntries,
+            claimToken: meClaimToken,
+          },
+          {
+            person: friendIdStr,
+            group: newGroup._id,
+            amount: 0,
+            publicKeys: [],
+            claimToken: friendClaimToken,
+          },
+        ],
+        { session }
+      );
+
+      return {
+        group: formatSafeGroup({
+          _id: newGroup._id,
+          name: newGroup.name,
+          category: newGroup.category,
+          owner: newGroup.owner,
+          members: [
+            { _id: me._id ?? meIdStr, name: me.name },
+            { _id: friend._id ?? friendIdStr, name: friend.name },
+          ],
+          createdAt: (newGroup as any).createdAt,
+        }),
+        groupSecret: newGroup.groupSecret,
+        claimToken: friendClaimToken,
+        created: true as const,
+      };
+    });
+
+    notifyQueryInvalidation(
+      [meIdStr, friendIdStr],
+      [
+        ["user", meIdStr, "groups"],
+        ["user", friendIdStr, "groups"],
+      ]
+    );
+
+    return createdResult;
+  } catch (err: any) {
+    if (isDuplicateKeyError(err)) {
+      const winner = await findExistingDirectGroup();
+      if (winner) {
+        return syncExistingDirectGroupState(winner);
+      }
+    }
+    throw err;
+  }
+}
+
 export const getGroupById = async (groupId: string) => {
   // Only expose _id, name, category, owner, members: [{ _id, name }], createdAt — never expose email or groupSecret
   const group = await Group.findById(groupId)

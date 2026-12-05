@@ -1,8 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'http';
+import express from 'express';
 import mongoose from 'mongoose';
 import WebSocket from 'ws';
+import groupRouter from '@/routers/group';
 import {
   addMember,
   claimMemberToken,
@@ -10,6 +12,7 @@ import {
   createDeviceLinkToken,
   createGroup,
   createMemberRecoveryToken,
+  ensureDirectGroup,
   getGroupById,
   joinGroup,
   kickMember,
@@ -23,6 +26,7 @@ import {
   claimMemberTokenHandler,
   completeDeviceLinkHandler,
   createGroupHandler,
+  ensureDirectGroupHandler,
   joinGroupHandler,
   kickMemberHandler,
   recoverMemberDeviceHandler,
@@ -823,5 +827,380 @@ describe('services/group & controllers/group', () => {
     assert.equal(resOk.statusCode, 200);
     assert.equal(groupDoc.owner.toString(), memberId);
     assert.equal(invEvents.length, 2);
+  });
+
+  it('ensureDirectGroup creates a single 2-member direct group without friend email, reuses it on repeat / legacy match, and handles 11000 race', async (t) => {
+    const meId = newObjectId();
+    const friendId = newObjectId();
+    const kp = generateTestKeyPair();
+    const pairKey = [meId, friendId].sort().join(':');
+
+    // 1. Rejects self-split (400)
+    await assert.rejects(
+      () => ensureDirectGroup(meId, meId),
+      /cannot split with yourself/i
+    );
+
+    // 2. Rejects missing friend (404)
+    t.mock.method(Person, 'findById', (id: string) =>
+      createQueryMock(
+        id === meId
+          ? { _id: meId, name: 'Alice', publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Phone' }] }
+          : null
+      )
+    );
+    await assert.rejects(
+      () => ensureDirectGroup(meId, friendId),
+      /Friend not found/i
+    );
+
+    // 3. Creates single 2-member direct group without friend email, pre-authorizes caller key, emits invalidation
+    t.mock.method(Person, 'findById', (id: string) =>
+      createQueryMock(
+        id === meId
+          ? { _id: meId, name: 'Alice', publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Phone' }] }
+          : { _id: friendId, name: 'Bob', publicKeys: [] }
+      )
+    );
+    const invEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][]) => {
+      invEvents.push({ ids, keys });
+      return true;
+    });
+    const session = createMockSession();
+    t.mock.method(mongoose, 'startSession', async () => session as any);
+
+    const groupId = newObjectId();
+    let createdGroupDoc: any = null;
+    let insertedBalances: any[] = [];
+    t.mock.method(Group, 'findOne', () => createQueryMock(null));
+    t.mock.method(Group, 'create', async (docs: any[]) => {
+      createdGroupDoc = {
+        _id: groupId,
+        groupSecret: 'direct-secret-1',
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+        ...docs[0],
+      };
+      return [createdGroupDoc];
+    });
+    t.mock.method(Balance, 'insertMany', async (docs: any[]) => {
+      insertedBalances = docs;
+      return docs;
+    });
+
+    const createdRes = await ensureDirectGroup(meId, friendId, { kid: kp.kid });
+    assert.equal(createdRes.created, true);
+    assert.equal(createdRes.groupSecret, 'direct-secret-1');
+    assert.ok(createdRes.claimToken);
+    assert.equal(createdRes.group._id, groupId);
+    assert.equal(createdRes.group.name, 'Alice & Bob');
+    assert.equal(createdRes.group.category, 'default');
+    assert.equal(createdRes.group.owner, meId);
+    assert.deepEqual(createdRes.group.members, [
+      { _id: meId, name: 'Alice' },
+      { _id: friendId, name: 'Bob' },
+    ]);
+    assert.equal('groupSecret' in createdRes.group, false);
+    assert.equal(createdGroupDoc.directPairKey, pairKey);
+    assert.equal(insertedBalances.length, 2);
+    const meBalInsert = insertedBalances.find((b) => b.person === meId);
+    const friendBalInsert = insertedBalances.find((b) => b.person === friendId);
+    assert.equal(meBalInsert.publicKeys.length, 1);
+    assert.equal(meBalInsert.publicKeys[0].kid, kp.kid);
+    assert.equal(meBalInsert.claimToken, null);
+    assert.deepEqual(friendBalInsert.publicKeys, []);
+    assert.equal(friendBalInsert.claimToken, createdRes.claimToken);
+    assert.equal(invEvents.length, 1);
+    assert.deepEqual(invEvents[0], {
+      ids: [meId, friendId],
+      keys: [
+        ['user', meId, 'groups'],
+        ['user', friendId, 'groups'],
+      ],
+    });
+
+    // 4. Reuses legacy 2-member direct group without directPairKey, backfills directPairKey,
+    //    authorizes missing caller key onto me's Balance, and returns created: false
+    const legacyGroup = {
+      _id: groupId,
+      name: 'Alice & Bob',
+      category: 'default',
+      owner: meId,
+      groupSecret: 'legacy-secret',
+      members: [
+        { _id: meId, name: 'Alice' },
+        { _id: friendId, name: 'Bob' },
+      ],
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+    };
+    let groupUpdateArgs: any = null;
+    t.mock.method(Group, 'findOne', () => createQueryMock(legacyGroup));
+    t.mock.method(Group, 'updateOne', async (filter: any, update: any) => {
+      groupUpdateArgs = { filter, update };
+      return { modifiedCount: 1 };
+    });
+    const balanceUpdates: any[] = [];
+    t.mock.method(Balance, 'findOne', (filter: any) =>
+      createQueryMock(
+        filter.person === meId
+          ? { _id: 'bal-me', person: meId, group: groupId, publicKeys: [], claimToken: 'old-ct' }
+          : {
+              _id: 'bal-friend',
+              person: friendId,
+              group: groupId,
+              publicKeys: [{ kid: 'friend-kid', jwk: kp.publicKeyJwk }],
+              claimToken: null,
+            }
+      )
+    );
+    t.mock.method(Balance, 'updateOne', async (filter: any, update: any) => {
+      balanceUpdates.push({ filter, update });
+      return { modifiedCount: 1 };
+    });
+
+    const reusedRes = await ensureDirectGroup(meId, friendId, { kid: kp.kid });
+    assert.equal(reusedRes.created, false);
+    assert.equal(reusedRes.group._id, groupId);
+    assert.equal(reusedRes.groupSecret, 'legacy-secret');
+    assert.equal(reusedRes.claimToken, null);
+    assert.deepEqual(groupUpdateArgs, {
+      filter: { _id: groupId },
+      update: { $set: { directPairKey: pairKey } },
+    });
+    assert.equal(balanceUpdates.length, 1);
+    assert.equal(balanceUpdates[0].filter._id, 'bal-me');
+    assert.equal(balanceUpdates[0].update.$set.publicKeys[0].kid, kp.kid);
+    assert.equal(balanceUpdates[0].update.$set.claimToken, null);
+    assert.equal(invEvents.length, 1, 'Reusing existing group must not emit creation invalidation');
+
+    // 5. Concurrent 11000 duplicate-key race on directPairKey returns winning group cleanly
+    const winningGroup = {
+      ...legacyGroup,
+      directPairKey: pairKey,
+      groupSecret: 'winner-secret',
+    };
+    let findCalls = 0;
+    t.mock.method(Group, 'findOne', () => {
+      findCalls += 1;
+      return createQueryMock(findCalls === 1 ? null : winningGroup);
+    });
+    t.mock.method(Group, 'create', async () => {
+      const err: any = new Error('E11000 duplicate key error');
+      err.code = 11000;
+      throw err;
+    });
+    t.mock.method(Balance, 'findOne', (filter: any) =>
+      createQueryMock(
+        filter.person === meId
+          ? {
+              _id: 'bal-me',
+              person: meId,
+              group: groupId,
+              publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk }],
+              claimToken: null,
+            }
+          : {
+              _id: 'bal-friend',
+              person: friendId,
+              group: groupId,
+              publicKeys: [],
+              claimToken: 'friend-ct-win',
+            }
+      )
+    );
+
+    const raceRes = await ensureDirectGroup(meId, friendId, { kid: kp.kid });
+    assert.equal(raceRes.created, false);
+    assert.equal(raceRes.group._id, groupId);
+    assert.equal(raceRes.groupSecret, 'winner-secret');
+    assert.equal(raceRes.claimToken, 'friend-ct-win');
+  });
+
+  it('HTTP POST /groups/direct enforces auth, trusted device, validation, and idempotency before /:groupId', async (t) => {
+    const meId = newObjectId();
+    const friendId = newObjectId();
+    const groupId = newObjectId();
+    const kp = generateTestKeyPair();
+    const untrustedKp = generateTestKeyPair();
+
+    const app = express();
+    app.use(
+      express.json({
+        verify: (req: any, _res, buf) => {
+          req.rawBody = buf;
+        },
+      })
+    );
+    app.use('/groups', groupRouter);
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // 1. Unauthenticated request -> 401 (proves /direct is not swallowed by /:groupId validation)
+      const unauthRes = await fetch(`${baseUrl}/groups/direct`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ friendId }),
+      });
+      assert.equal(unauthRes.status, 401);
+
+      // 2. Untrusted device key (only in Balance with trustedForAccount: false) -> 403
+      t.mock.method(Person, 'findById', () =>
+        createQueryMock({ _id: meId, name: 'Alice', publicKeys: [] })
+      );
+      t.mock.method(Group, 'find', () => createQueryMock([{ _id: newObjectId() }]));
+      t.mock.method(Balance, 'find', () =>
+        createQueryMock([
+          { publicKeys: [{ kid: untrustedKp.kid, jwk: untrustedKp.publicKeyJwk, trustedForAccount: false }] },
+        ])
+      );
+      const untrustedBody = JSON.stringify({ friendId });
+      const nUntrusted = `nu-${newObjectId()}`;
+      const tsUntrusted = String(Date.now());
+      const sigUntrusted = untrustedKp.signHttp(
+        'POST',
+        '/groups/direct',
+        nUntrusted,
+        untrustedBody,
+        tsUntrusted
+      );
+      const untrustedRes = await fetch(`${baseUrl}/groups/direct`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': meId,
+          'x-nonce': nUntrusted,
+          'x-timestamp': tsUntrusted,
+          'x-signature': sigUntrusted,
+        },
+        body: untrustedBody,
+      });
+      assert.equal(untrustedRes.status, 403);
+
+      // 3. Invalid friendId -> 400
+      t.mock.method(Person, 'findById', (id: string) =>
+        createQueryMock(
+          id === meId
+            ? { _id: meId, name: 'Alice', publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Laptop' }] }
+            : { _id: friendId, name: 'Bob', publicKeys: [] }
+        )
+      );
+      const badBody = JSON.stringify({ friendId: 'not-an-id' });
+      const nBad = `nb-${newObjectId()}`;
+      const tsBad = String(Date.now());
+      const sigBad = kp.signHttp('POST', '/groups/direct', nBad, badBody, tsBad);
+      const badRes = await fetch(`${baseUrl}/groups/direct`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': meId,
+          'x-nonce': nBad,
+          'x-timestamp': tsBad,
+          'x-signature': sigBad,
+        },
+        body: badBody,
+      });
+      assert.equal(badRes.status, 400);
+
+      // 4. Valid signed POST /groups/direct creates group (201) and enforces idempotency on replay
+      const idempStore = new Map<string, any>();
+      t.mock.method(IdempotencyRecord, 'findOne', (filter: any) =>
+        createQueryMock(idempStore.get(`${filter.person}:${filter.group}:${filter.key}`) ?? null)
+      );
+      t.mock.method(IdempotencyRecord, 'create', async (doc: any) => {
+        const k = `${doc.person}:${doc.group}:${doc.key}`;
+        if (idempStore.has(k)) {
+          const err: any = new Error('dup');
+          err.code = 11000;
+          throw err;
+        }
+        idempStore.set(k, { ...doc });
+        return doc;
+      });
+      t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async (filter: any, update: any) => {
+        const k = `${filter.person}:${filter.group}:${filter.key}`;
+        const prev = idempStore.get(k) ?? {};
+        const next = { ...prev, ...filter, ...(update?.$set ?? {}) };
+        idempStore.set(k, next);
+        return next;
+      });
+      t.mock.method(IdempotencyRecord, 'deleteOne', async () => ({ deletedCount: 1 }));
+
+      const session = createMockSession();
+      t.mock.method(mongoose, 'startSession', async () => session as any);
+      t.mock.method(wsMod, 'notifyQueryInvalidation', () => true);
+
+      let groupCreateCount = 0;
+      t.mock.method(Group, 'findOne', () => createQueryMock(null));
+      t.mock.method(Group, 'create', async (docs: any[]) => {
+        groupCreateCount += 1;
+        return [{ _id: groupId, groupSecret: 'http-direct-secret', ...docs[0] }];
+      });
+      t.mock.method(Balance, 'insertMany', async (docs: any[]) => docs);
+
+      const okBody = JSON.stringify({ friendId });
+      const nOk = `nok-${newObjectId()}`;
+      const tsOk = String(Date.now());
+      const sigOk = kp.signHttp('POST', '/groups/direct', nOk, okBody, tsOk);
+
+      const okRes = await fetch(`${baseUrl}/groups/direct`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': meId,
+          'x-nonce': nOk,
+          'x-timestamp': tsOk,
+          'x-signature': sigOk,
+        },
+        body: okBody,
+      });
+      assert.equal(okRes.status, 201);
+      const okJson: any = await okRes.json();
+      assert.equal(okJson.created, true);
+      assert.equal(okJson.group._id, groupId);
+      assert.equal(okJson.groupSecret, 'http-direct-secret');
+      assert.ok(okJson.claimToken);
+      assert.equal(groupCreateCount, 1);
+
+      // Replay with exact same nonce + payload returns cached 201 without calling Group.create again
+      await waitFor(10);
+      const replayRes = await fetch(`${baseUrl}/groups/direct`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': meId,
+          'x-nonce': nOk,
+          'x-timestamp': tsOk,
+          'x-signature': sigOk,
+        },
+        body: okBody,
+      });
+      assert.equal(replayRes.status, 201);
+      const replayJson: any = await replayRes.json();
+      assert.equal(replayJson.group._id, groupId);
+      assert.equal(replayJson.claimToken, okJson.claimToken);
+      assert.equal(groupCreateCount, 1);
+
+      // Reusing same nonce with a different friendId -> 409
+      const diffBody = JSON.stringify({ friendId: newObjectId() });
+      const sigDiff = kp.signHttp('POST', '/groups/direct', nOk, diffBody, tsOk);
+      const diffRes = await fetch(`${baseUrl}/groups/direct`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': meId,
+          'x-nonce': nOk,
+          'x-timestamp': tsOk,
+          'x-signature': sigDiff,
+        },
+        body: diffBody,
+      });
+      assert.equal(diffRes.status, 409);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

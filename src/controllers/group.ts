@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import {
   createGroup,
+  ensureDirectGroup,
   addMember,
   joinGroup,
   getGroupById,
@@ -19,7 +20,7 @@ import { saveIdempotencyResult } from '@/middleware/auth';
 import { NotFoundError, sendErrorResponse } from '@/utils/errors';
 
 const persistIdempotency = async (
-  groupId: string,
+  groupId: string | null,
   personId: string,
   res: Response,
   statusCode: number,
@@ -48,6 +49,27 @@ export const createGroupHandler = async (req: Request, res: Response) => {
       claimTokens: result.claimTokens,
       message: "Share each member's one-time claimToken with them so they can claim their private rotating token.",
     });
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const ensureDirectGroupHandler = async (req: Request, res: Response) => {
+  try {
+    const verifiedPersonId: string =
+      res.locals.auth?.personId ?? res.locals.verifiedPersonId;
+    const verifiedKid: string | undefined =
+      res.locals.auth?.kid ?? res.locals.verifiedKeyKid;
+    const { friendId } = req.body;
+
+    const result = await ensureDirectGroup(
+      verifiedPersonId,
+      friendId,
+      verifiedKid ? { kid: verifiedKid } : undefined
+    );
+    const statusCode = result.created ? 201 : 200;
+    await persistIdempotency(null, verifiedPersonId, res, statusCode, result);
+    return res.status(statusCode).json(result);
   } catch (error) {
     return sendErrorResponse(res, error);
   }

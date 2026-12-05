@@ -166,3 +166,7 @@ export const unlockInvitedSchema = z.object({
 export const transferOwnerSchema = z.object({
   newOwnerId: objectIdSchema,
 });
+
+export const directGroupSchema = z.object({
+  friendId: objectIdSchema,
+});

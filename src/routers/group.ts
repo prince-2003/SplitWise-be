@@ -4,6 +4,7 @@ import {
   completeDeviceLinkHandler,
   createDeviceLinkHandler,
   createGroupHandler,
+  ensureDirectGroupHandler,
   getGroupHandler,
   getInviteSecretHandler,
   joinGroupHandler,
@@ -17,10 +18,12 @@ import {
 import { updateMyNameHandler } from '@/controllers/user';
 import {
   allowMemberOrInviteSecret,
+  authenticateAccountDevice,
   authenticateGroupDevice,
   enforceIdempotency,
   requireGroupMember,
   requireGroupOwner,
+  requireTrustedDevice,
   verifyInviteSecret,
 } from '@/middleware/auth';
 import {
@@ -28,6 +31,7 @@ import {
   claimTokenSchema,
   completeDeviceLinkSchema,
   createGroupSchema,
+  directGroupSchema,
   joinGroupSchema,
   renameMeSchema,
   transferOwnerSchema,
@@ -39,6 +43,15 @@ import { Router } from 'express';
 const groupRouter = Router();
 
 groupRouter.post('/', validateBody(createGroupSchema), createGroupHandler);
+
+groupRouter.post(
+  '/direct',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(directGroupSchema),
+  enforceIdempotency,
+  ensureDirectGroupHandler
+);
 
 groupRouter.get(
   '/:groupId',

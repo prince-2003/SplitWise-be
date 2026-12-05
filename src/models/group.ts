@@ -7,6 +7,7 @@ export interface IGroup extends Document {
   members: Types.ObjectId[];
   owner?: Types.ObjectId;
   groupSecret: string; // shared secret embedded in the invite link
+  directPairKey?: string;
 }
 
 const groupSchema = new Schema<IGroup>({
@@ -33,7 +34,11 @@ const groupSchema = new Schema<IGroup>({
     required: true,
     select: false,
     default: () => randomUUID(), // auto-generated, never changes unless rotated
-  }
+  },
+  directPairKey: {
+    type: String,
+    index: { unique: true, sparse: true },
+  },
 }, {
   timestamps: true
 });
