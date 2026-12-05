@@ -6,6 +6,7 @@ import mongoose from 'mongoose';
 import { Person } from '@/models/user';
 import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
+import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { WebAuthnChallenge, WEBAUTHN_CHALLENGE_TTL_MS } from '@/models/webauthnChallenge';
 import * as wsMod from '@/ws/deviceAuthWs';
@@ -272,6 +273,18 @@ describe('services/recoveryCodes', () => {
     t.mock.method(Balance, 'bulkWrite', async () => ({ modifiedCount: 1 }));
 
     const invEvents: any[] = [];
+    const approvalResolvedEvents: any[] = [];
+    const pendingReqId = newObjectId();
+    let updatedApprovalFilter: any = null;
+    t.mock.method(DeviceAuthRequest, 'find', () => createQueryMock([{ _id: pendingReqId }]));
+    t.mock.method(DeviceAuthRequest, 'findOneAndUpdate', (filter: any) => {
+      updatedApprovalFilter = filter;
+      return createQueryMock({ _id: pendingReqId });
+    });
+    t.mock.method(wsMod, 'notifyApprovalResolved', (requestId: string, payload: any) => {
+      approvalResolvedEvents.push({ requestId, payload });
+      return true;
+    });
     t.mock.method(wsMod, 'notifyTrustedQueryInvalidation', (ids: string[], keys: string[][]) => {
       invEvents.push({ ids, keys });
       return true;
@@ -289,6 +302,16 @@ describe('services/recoveryCodes', () => {
     assert.equal(recovered.remainingRecoveryCodes, 1);
     assert.deepEqual(recovered.groups, [{ groupId: gid, groupSecret: 'sec-1' }]);
     assert.ok((storedCodes[0].usedAt as unknown) instanceof Date);
+    assert.ok(updatedApprovalFilter, 'Pending OTP approval must be marked completed after recovery');
+    assert.equal(approvalResolvedEvents.length, 1);
+    assert.equal(approvalResolvedEvents[0].requestId, pendingReqId);
+    assert.ok(
+      invEvents.some(
+        (e) =>
+          e.ids[0] === personId &&
+          JSON.stringify(e.keys) === JSON.stringify([['account', 'approvals']])
+      )
+    );
     assert.ok(
       invEvents.some(
         (e) =>
@@ -665,6 +688,22 @@ describe('models & services/passkey', () => {
     t.mock.method(Balance, 'find', () => createQueryMock([]));
     t.mock.method(Balance, 'bulkWrite', async () => ({ modifiedCount: 1 }));
 
+    const passkeyPendingReqId = newObjectId();
+    const passkeyResolvedEvents: any[] = [];
+    const passkeyInvEvents: any[] = [];
+    t.mock.method(DeviceAuthRequest, 'find', () => createQueryMock([{ _id: passkeyPendingReqId }]));
+    t.mock.method(DeviceAuthRequest, 'findOneAndUpdate', () =>
+      createQueryMock({ _id: passkeyPendingReqId })
+    );
+    t.mock.method(wsMod, 'notifyApprovalResolved', (requestId: string, payload: any) => {
+      passkeyResolvedEvents.push({ requestId, payload });
+      return true;
+    });
+    t.mock.method(wsMod, 'notifyTrustedQueryInvalidation', (ids: string[], keys: string[][]) => {
+      passkeyInvEvents.push({ ids, keys });
+      return true;
+    });
+
     const loginRes = await verifyPasskeyLogin(
       {
         challengeId: targetedOpts.challengeId,
@@ -681,6 +720,13 @@ describe('models & services/passkey', () => {
     assert.deepEqual(loginRes.groups, [{ groupId: gid, groupSecret: 'group-sec-passkey' }]);
     assert.equal(updatedPasskeyFields['passkeys.$.counter'], 4);
     assert.ok(updatedPasskeyFields['passkeys.$.lastUsedAt'] instanceof Date);
+    assert.equal(passkeyResolvedEvents.length, 1);
+    assert.equal(passkeyResolvedEvents[0].requestId, passkeyPendingReqId);
+    assert.ok(
+      passkeyInvEvents.some(
+        (e) => e.ids[0] === personId && JSON.stringify(e.keys) === JSON.stringify([['account', 'approvals']])
+      )
+    );
 
     // Replaying the same challenge fails because it was atomically deleted
     await assert.rejects(

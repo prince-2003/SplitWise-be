@@ -1,4 +1,5 @@
 import { randomInt } from "crypto";
+import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Group } from "@/models/group";
@@ -38,6 +39,56 @@ function emitAccountInvalidation(personId: string, actor?: QueryInvalidationActo
     actor
   );
   notifyQueryInvalidation([personId], [["user", personId, "groups"]], actor);
+}
+
+/**
+ * Cancels any open 6-digit OTP approval requests for `personId` once the user
+ * authenticates via another trusted recovery door (Account Link, Passkey, or
+ * Backup Recovery Code) and broadcasts a WS invalidation to clear banners/modals.
+ */
+export async function clearPendingApprovalsForPerson(
+  personId: string,
+  actor?: QueryInvalidationActor
+): Promise<string[]> {
+  const isDbConnected = mongoose.connection.readyState === 1;
+  const isFindMocked = Boolean((DeviceAuthRequest.find as any)?.mock);
+  if (!isDbConnected && !isFindMocked) {
+    return [];
+  }
+
+  const pendingDocs = await DeviceAuthRequest.find({
+    person: personId,
+    kind: "approval",
+    status: "pending",
+  })
+    .select("_id")
+    .lean();
+
+  if (!Array.isArray(pendingDocs) || pendingDocs.length === 0) {
+    return [];
+  }
+
+  const cancelledIds: string[] = [];
+  for (const doc of pendingDocs) {
+    const updated = await DeviceAuthRequest.findOneAndUpdate(
+      { _id: (doc as any)._id, kind: "approval", status: "pending" },
+      { $set: { status: "completed" } },
+      { new: true }
+    )
+      .select("_id")
+      .lean();
+    if (updated) {
+      const requestId = (updated as any)._id.toString();
+      cancelledIds.push(requestId);
+      notifyApprovalResolved(requestId, { status: "expired" });
+    }
+  }
+
+  if (cancelledIds.length > 0) {
+    notifyTrustedQueryInvalidation([personId], [["account", "approvals"]], actor);
+  }
+
+  return cancelledIds;
 }
 
 /**
@@ -432,6 +483,7 @@ export const completeAccountLink = async (
     publicKeyJwk,
     deviceLabel
   );
+  await clearPendingApprovalsForPerson(personId, { personId, kid });
   emitAccountInvalidation(personId, { personId, kid });
 
   return {

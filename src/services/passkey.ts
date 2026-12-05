@@ -14,7 +14,10 @@ import {
   WEBAUTHN_CHALLENGE_TTL_MS,
   WebAuthnChallenge,
 } from '@/models/webauthnChallenge';
-import { authorizeKeyAcrossAllGroups } from '@/services/deviceAuth';
+import {
+  authorizeKeyAcrossAllGroups,
+  clearPendingApprovalsForPerson,
+} from '@/services/deviceAuth';
 import { parsePublicKeyJwk } from '@/utils/deviceKeys';
 import { getAllowedOrigins } from '@/utils/env';
 import {
@@ -499,6 +502,8 @@ export async function verifyPasskeyLogin(
     safeJwk,
     input.deviceLabel
   );
+
+  await clearPendingApprovalsForPerson(personId, { personId, kid });
 
   notifyTrustedQueryInvalidation(
     [personId],

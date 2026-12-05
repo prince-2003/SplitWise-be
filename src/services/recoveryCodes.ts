@@ -1,6 +1,9 @@
 import { randomBytes } from 'crypto';
 import { Person } from '@/models/user';
-import { authorizeKeyAcrossAllGroups } from '@/services/deviceAuth';
+import {
+  authorizeKeyAcrossAllGroups,
+  clearPendingApprovalsForPerson,
+} from '@/services/deviceAuth';
 import { sha256Hex } from '@/utils/crypto';
 import { parsePublicKeyJwk } from '@/utils/deviceKeys';
 import { NotFoundError, UnauthorizedError } from '@/utils/errors';
@@ -149,6 +152,8 @@ export async function recoverWithCode(input: {
     safeJwk,
     input.deviceLabel
   );
+
+  await clearPendingApprovalsForPerson(personId, { personId, kid });
 
   notifyTrustedQueryInvalidation(
     [personId],
