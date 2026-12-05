@@ -45,7 +45,7 @@ function emitAccountInvalidation(personId: string, actor?: QueryInvalidationActo
  * the user belongs to, returning `{ groupId, groupSecret }[]` so the new device unlocks
  * account-wide access.
  */
-async function authorizeKeyAcrossAllGroups(
+export async function authorizeKeyAcrossAllGroups(
   personId: string,
   publicKeyJwk: Record<string, any>,
   deviceLabel?: string

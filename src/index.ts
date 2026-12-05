@@ -7,6 +7,8 @@ import mongoose from "mongoose";
 import dns from "dns";
 import expenseRouter from "@routers/expense";
 import groupRouter from "@routers/group";
+import passkeyRouter from "@routers/passkey";
+import recoveryCodesRouter from "@routers/recoveryCodes";
 import userRouter from "@routers/user";
 import { initDeviceAuthWs } from "@/ws/deviceAuthWs";
 import { isOriginAllowed } from "@/utils/env";
@@ -88,9 +90,14 @@ app.post("/groups", strictCreateLimiter);
 app.post("/users", strictCreateLimiter);
 app.post("/users/device-auth/request", strictCreateLimiter);
 app.post("/users/device-auth/account-link/complete", strictCreateLimiter);
+app.post("/users/passkeys/login/options", strictCreateLimiter);
+app.post("/users/passkeys/login/verify", strictCreateLimiter);
+app.post("/users/recovery-codes/recover", strictCreateLimiter);
 
 app.use("/groups/:groupId", expenseRouter);
 app.use("/groups", groupRouter);
+app.use("/users/passkeys", passkeyRouter);
+app.use("/users/recovery-codes", recoveryCodesRouter);
 app.use("/users", userRouter);
 
 app.get("/", (_req: Request, res: Response) => {
