@@ -710,4 +710,58 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     );
     assert.equal(resQueryPoll.statusCode, 403);
   });
+
+  it('enforceIdempotency accepts Idempotency-Key fallback and cleans stale >30s pending locks', async (t) => {
+    const groupId = newObjectId();
+    const personId = newObjectId();
+    let staleCleanedFilter: any = null;
+    let createdLock: any = null;
+    let savedPayload: any = null;
+
+    t.mock.method(IdempotencyRecord, 'findOne', () =>
+      createQueryMock({
+        key: 'idem-fallback-1',
+        group: groupId,
+        person: personId,
+        statusCode: 0,
+        createdAt: new Date(Date.now() - 35_000),
+      })
+    );
+    t.mock.method(IdempotencyRecord, 'deleteOne', async (filter: any) => {
+      staleCleanedFilter = filter;
+      return { deletedCount: 1 };
+    });
+    t.mock.method(IdempotencyRecord, 'create', async (doc: any) => {
+      createdLock = doc;
+      return doc;
+    });
+    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async (_f: any, upd: any) => {
+      savedPayload = upd.$set;
+      return {};
+    });
+
+    const req = createMockReq({
+      method: 'POST',
+      baseUrl: `/groups/${groupId}`,
+      path: '/expenses',
+      params: { groupId },
+      rawBody: Buffer.from('{"a":1}'),
+      headers: { 'idempotency-key': 'idem-fallback-1' },
+    });
+    const res = createMockRes();
+    res.locals.verifiedPersonId = personId;
+
+    let nextCalled = false;
+    await enforceIdempotency(req, res as any, () => {
+      nextCalled = true;
+      res.status(201).json({ ok: true });
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(nextCalled, true);
+    assert.equal(staleCleanedFilter.statusCode, 0);
+    assert.ok(staleCleanedFilter.createdAt.$lt instanceof Date);
+    assert.equal(createdLock.key, 'idem-fallback-1');
+    assert.equal(savedPayload.statusCode, 201);
+  });
 });

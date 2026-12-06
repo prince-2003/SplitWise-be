@@ -14,7 +14,8 @@ import {
   verifyPasskeyLogin,
   verifyPasskeyRegistration,
 } from '@/services/passkey';
-import { sendErrorResponse, UnauthorizedError } from '@/utils/errors';
+import { getAuthenticatedActor, getAuthenticatedPersonId } from '@/routers/helpers';
+import { sendErrorResponse } from '@/utils/errors';
 
 const passkeyRegisterVerifySchema = z.object({
   challengeId: z.string().trim().min(1, 'challengeId is required.'),
@@ -66,22 +67,6 @@ const passkeyLoginVerifySchema = z.object({
   deviceLabel: z.string().trim().max(80).optional(),
 });
 
-function getAuthenticatedPersonId(res: Response): string {
-  const personId: string | undefined =
-    res.locals.auth?.personId ?? res.locals.verifiedPersonId;
-  if (!personId) {
-    throw new UnauthorizedError('Authentication required.');
-  }
-  return personId;
-}
-
-function getAuthenticatedActor(res: Response) {
-  return {
-    personId: res.locals.auth?.personId ?? res.locals.verifiedPersonId,
-    kid: res.locals.auth?.kid ?? res.locals.verifiedKeyKid,
-  };
-}
-
 const passkeyRouter = Router();
 
 passkeyRouter.get(
@@ -103,6 +88,7 @@ passkeyRouter.post(
   '/register/options',
   authenticateAccountDevice,
   requireTrustedDevice,
+  enforceIdempotency,
   async (req: Request, res: Response) => {
     try {
       const personId = getAuthenticatedPersonId(res);

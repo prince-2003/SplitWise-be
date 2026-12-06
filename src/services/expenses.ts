@@ -3,6 +3,8 @@ import { Group } from "@/models/group";
 import { Balance } from "@/models/balance";
 import { Settlement } from "@/models/settlement";
 import mongoose from "mongoose";
+import { runInTransaction } from "@/utils/db";
+import { logger } from "@/utils/logger";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 
 import {
@@ -12,7 +14,9 @@ import {
   NotFoundError,
 } from "@/utils/errors";
 
-export { ConflictError };
+export { ConflictError, runInTransaction };
+
+const expensesLogger = logger.child({ component: "expenses" });
 
 const toCents = (amount: number): number => Math.round(amount * 100);
 const fromCents = (cents: number): number => cents / 100;
@@ -65,39 +69,6 @@ const applyBalanceDeltas = async (
   });
 
   await Balance.bulkWrite(ops, { session });
-};
-
-export const runInTransaction = async <T>(
-  fn: (session: mongoose.ClientSession) => Promise<T>
-): Promise<T> => {
-  const maxAttempts = 4;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const session = await mongoose.startSession();
-    session.startTransaction();
-    try {
-      const result = await fn(session);
-      await session.commitTransaction();
-      return result;
-    } catch (error: any) {
-      if (session.inTransaction()) {
-        await session.abortTransaction().catch(() => {});
-      }
-      const isTransient =
-        error?.hasErrorLabel?.("TransientTransactionError") ||
-        error?.hasErrorLabel?.("UnknownTransactionCommitResult") ||
-        error?.errorLabels?.includes?.("TransientTransactionError") ||
-        error?.errorLabels?.includes?.("UnknownTransactionCommitResult") ||
-        /Write conflict/i.test(error?.message || "");
-      if (isTransient && attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 40 * attempt));
-        continue;
-      }
-      throw error;
-    } finally {
-      await session.endSession();
-    }
-  }
-  throw new Error("Transaction failed after retries.");
 };
 
 export const addExpenseToGroup = async (
@@ -160,6 +131,14 @@ export const addExpenseToGroup = async (
     actor
   );
 
+  expensesLogger.info("expense.created", {
+    groupId,
+    expenseId: newExpense._id?.toString(),
+    paidBy: paid_by?.toString(),
+    amount: newExpense.amount,
+    splitCount: split_details?.length ?? 0,
+  });
+
   return newExpense;
 };
 
@@ -174,7 +153,10 @@ export const getExpensesForGroup = async (
   opts?: PaginationQuery
 ): Promise<any> => {
   const filter: Record<string, any> = { group: groupId, deletedAt: null };
-  if (opts?.before) {
+  if (opts?.before !== undefined) {
+    if (!/^[a-f\d]{24}$/i.test(opts.before)) {
+      throw new BadRequestError("Invalid pagination cursor.");
+    }
     filter._id = { $lt: opts.before };
   }
   const pageSize = Math.min(Math.max(opts?.limit || 50, 1), 100);
@@ -185,6 +167,8 @@ export const getExpensesForGroup = async (
 
   if (opts?.paginated || opts?.limit !== undefined || opts?.before !== undefined) {
     query.limit(pageSize + 1);
+  } else if (typeof (query as any).limit === "function") {
+    query.limit(200);
   }
 
   const rawExpenses = await query.lean();
@@ -227,6 +211,11 @@ export const deleteExpenseFromGroup = async (
 
     if (expense.deletedAt) {
       if (expectedVersion !== undefined) {
+        expensesLogger.warn("expense.delete_conflict_already_deleted", {
+          groupId,
+          expenseId,
+          expectedVersion,
+        });
         throw new ConflictError("This expense was already deleted while you were offline.", {
           reason: "deleted",
           deletedAt: expense.deletedAt,
@@ -239,6 +228,12 @@ export const deleteExpenseFromGroup = async (
       expectedVersion !== undefined &&
       (expense.version ?? 1) !== expectedVersion
     ) {
+      expensesLogger.warn("expense.delete_conflict_version_mismatch", {
+        groupId,
+        expenseId,
+        expectedVersion,
+        currentVersion: expense.version ?? 1,
+      });
       throw new ConflictError(
         "This expense was modified by someone else while you were offline.",
         {
@@ -278,6 +273,13 @@ export const deleteExpenseFromGroup = async (
       actor
     );
   }
+
+  expensesLogger.info("expense.deleted", {
+    groupId,
+    expenseId,
+    verifiedPersonId,
+    expectedVersion,
+  });
 };
 
 export const updateExpenseInGroup = async (
@@ -299,6 +301,11 @@ export const updateExpenseInGroup = async (
     }
 
     if (oldExpense.deletedAt) {
+      expensesLogger.warn("expense.update_conflict_deleted", {
+        groupId,
+        expenseId,
+        expectedVersion,
+      });
       throw new ConflictError("This expense was deleted while you were offline.", {
         reason: "deleted",
         deletedAt: oldExpense.deletedAt,
@@ -309,6 +316,12 @@ export const updateExpenseInGroup = async (
       expectedVersion !== undefined &&
       (oldExpense.version ?? 1) !== expectedVersion
     ) {
+      expensesLogger.warn("expense.update_conflict_version_mismatch", {
+        groupId,
+        expenseId,
+        expectedVersion,
+        currentVersion: oldExpense.version ?? 1,
+      });
       throw new ConflictError(
         "This expense was modified by someone else while you were offline.",
         {
@@ -383,13 +396,23 @@ export const updateExpenseInGroup = async (
     actor
   );
 
+  expensesLogger.info("expense.updated", {
+    groupId,
+    expenseId,
+    verifiedPersonId,
+    amount: updatedExpense.amount,
+    version: updatedExpense.version,
+  });
+
   return updatedExpense;
 };
 
 export const getBalances = async (groupId: string) => {
-  const balances = await Balance.find({ group: groupId })
-    .populate('person', 'name')
-    .lean();
+  const balancesQuery = Balance.find({ group: groupId }).populate('person', 'name');
+  if (typeof (balancesQuery as any).limit === 'function') {
+    balancesQuery.limit(200);
+  }
+  const balances = await balancesQuery.lean();
 
   if (!balances || balances.length === 0) {
     return [];
@@ -402,9 +425,11 @@ export const getBalances = async (groupId: string) => {
 };
 
 export const getSettlements = async (groupId: string) => {
-  const rawBalances = await Balance.find({ group: groupId })
-    .populate('person', 'name')
-    .lean();
+  const rawBalancesQuery = Balance.find({ group: groupId }).populate('person', 'name');
+  if (typeof (rawBalancesQuery as any).limit === 'function') {
+    rawBalancesQuery.limit(200);
+  }
+  const rawBalances = await rawBalancesQuery.lean();
 
   const debtors: { person: any; cents: number }[] = [];
   const creditors: { person: any; cents: number }[] = [];
@@ -524,6 +549,14 @@ export const recordSettlement = async (
     actor
   );
 
+  expensesLogger.info("settlement.recorded", {
+    groupId,
+    settlementId: settlement._id?.toString(),
+    fromPersonId,
+    toPersonId,
+    amount: settlement.amount,
+  });
+
   return settlement;
 };
 
@@ -573,6 +606,12 @@ export const voidSettlement = async (
       actor
     );
   }
+
+  expensesLogger.info("settlement.voided", {
+    groupId,
+    settlementId,
+    verifiedPersonId,
+  });
 };
 
 /** Get all recorded settlement payments for a group */
@@ -581,7 +620,10 @@ export const getSettlementHistory = async (
   opts?: PaginationQuery
 ): Promise<any> => {
   const filter: Record<string, any> = { group: groupId };
-  if (opts?.before) {
+  if (opts?.before !== undefined) {
+    if (!/^[a-f\d]{24}$/i.test(opts.before)) {
+      throw new BadRequestError("Invalid pagination cursor.");
+    }
     filter._id = { $lt: opts.before };
   }
   const pageSize = Math.min(Math.max(opts?.limit || 50, 1), 100);
@@ -592,6 +634,8 @@ export const getSettlementHistory = async (
 
   if (opts?.paginated || opts?.limit !== undefined || opts?.before !== undefined) {
     query.limit(pageSize + 1);
+  } else if (typeof (query as any).limit === 'function') {
+    query.limit(200);
   }
 
   const rows = await query.lean();

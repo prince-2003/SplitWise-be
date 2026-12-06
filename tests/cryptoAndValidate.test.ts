@@ -19,7 +19,16 @@ import {
   validateBody,
   validateObjectIdParams,
 } from '@/middleware/validate';
-import { createMockReq, createMockRes, generateTestKeyPair, newObjectId } from './helpers/testUtils';
+import {
+  getCoordinationAdapter,
+  InMemoryCoordinationAdapter,
+  MAX_MEM_ENTRIES,
+  MinimalRedisConnection,
+  resetCoordinationAdapter,
+} from '@/utils/coordination';
+import { sendErrorResponse } from '@/utils/errors';
+import net from 'net';
+import { createMockReq, createMockRes, generateTestKeyPair, newObjectId, waitFor } from './helpers/testUtils';
 
 describe('utils/crypto', () => {
   it('generateToken produces unique 64-char hex tokens', () => {
@@ -292,5 +301,174 @@ describe('middleware/validate', () => {
       }).success,
       false
     );
+  });
+});
+
+function parseRespCommands(buf: Buffer): { cmds: string[][]; rest: Buffer } {
+  const cmds: string[][] = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    if (buf[offset] !== 42) break;
+    const firstEnd = buf.indexOf('\r\n', offset);
+    if (firstEnd === -1) break;
+    const count = Number(buf.toString('utf8', offset + 1, firstEnd));
+    let cur = firstEnd + 2;
+    const args: string[] = [];
+    let incomplete = false;
+    for (let i = 0; i < count; i++) {
+      if (cur >= buf.length || buf[cur] !== 36) {
+        incomplete = true;
+        break;
+      }
+      const lenEnd = buf.indexOf('\r\n', cur);
+      if (lenEnd === -1) {
+        incomplete = true;
+        break;
+      }
+      const byteLen = Number(buf.toString('utf8', cur + 1, lenEnd));
+      const strStart = lenEnd + 2;
+      const strEnd = strStart + byteLen;
+      if (buf.length < strEnd + 2) {
+        incomplete = true;
+        break;
+      }
+      args.push(buf.toString('utf8', strStart, strEnd));
+      cur = strEnd + 2;
+    }
+    if (incomplete) break;
+    cmds.push(args);
+    offset = cur;
+  }
+  return { cmds, rest: buf.subarray(offset) };
+}
+
+function encodeRespArray(items: (string | number)[]): Buffer {
+  let out = `*${items.length}\r\n`;
+  for (const item of items) {
+    out += typeof item === 'number' ? `:${item}\r\n` : `$${Buffer.byteLength(item, 'utf8')}\r\n${item}\r\n`;
+  }
+  return Buffer.from(out, 'utf8');
+}
+
+describe('utils/coordination & utils/errors', () => {
+  it('MinimalRedisConnection routes async message frames without desync, re-subscribes on reconnect, and InMemoryCoordinationAdapter caps size', async () => {
+    const receivedCmds: string[][] = [];
+    const sockets: net.Socket[] = [];
+    let connCount = 0;
+
+    const mockRedis = net.createServer((sock) => {
+      sockets.push(sock);
+      connCount += 1;
+      const myConn = connCount;
+      let buf = Buffer.alloc(0);
+
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        const parsed = parseRespCommands(buf);
+        buf = parsed.rest;
+
+        for (const args of parsed.cmds) {
+          receivedCmds.push(args);
+          const cmd = args[0]?.toUpperCase();
+          if (cmd === 'AUTH') {
+            sock.write('+OK\r\n');
+          } else if (cmd === 'SUBSCRIBE') {
+            const ch = args[1];
+            if (myConn === 1 && ch === 'ch-desync-test') {
+              sock.write(encodeRespArray(['message', 'ch-1', JSON.stringify({ hello: 'before-ack' })]));
+            }
+            sock.write(encodeRespArray(['subscribe', ch, 1]));
+          } else if (cmd === 'UNSUBSCRIBE') {
+            sock.write(encodeRespArray(['unsubscribe', args[1], 0]));
+          } else if (cmd === 'PUBLISH') {
+            sock.write(':1\r\n');
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => mockRedis.listen(0, '127.0.0.1', resolve));
+    const { port } = mockRedis.address() as { port: number };
+    const prevRedisUrl = process.env.REDIS_URL;
+
+    try {
+      const pushed: any[][] = [];
+      const directSub = new MinimalRedisConnection(
+        `redis://:secret@127.0.0.1:${port}`,
+        (msg) => pushed.push(msg)
+      );
+      await directSub.subscribeChannel('ch-1');
+      await directSub.subscribeChannel('ch-desync-test');
+      assert.equal(pushed.length, 1);
+      assert.equal(pushed[0][0], 'message');
+      assert.equal(pushed[0][1], 'ch-1');
+      await directSub.close();
+
+      await resetCoordinationAdapter();
+      process.env.REDIS_URL = `redis://:secret@127.0.0.1:${port}`;
+      const adapter = getCoordinationAdapter();
+
+      const unsub = adapter.subscribe('room:alpha', () => {});
+      await waitFor(80);
+      const beforeDropSubCount = receivedCmds.filter(
+        (c) => c[0] === 'SUBSCRIBE' && c[1] === 'room:alpha'
+      ).length;
+      assert.ok(beforeDropSubCount >= 1);
+
+      for (const s of sockets) s.destroy();
+      for (let i = 0; i < 30; i++) {
+        const cur = receivedCmds.filter((c) => c[0] === 'SUBSCRIBE' && c[1] === 'room:alpha').length;
+        if (cur > beforeDropSubCount) break;
+        await waitFor(50);
+      }
+      const afterDropSubCount = receivedCmds.filter(
+        (c) => c[0] === 'SUBSCRIBE' && c[1] === 'room:alpha'
+      ).length;
+      assert.ok(afterDropSubCount > beforeDropSubCount);
+      unsub();
+    } finally {
+      await resetCoordinationAdapter();
+      if (prevRedisUrl === undefined) delete process.env.REDIS_URL;
+      else process.env.REDIS_URL = prevRedisUrl;
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => mockRedis.close(() => resolve()));
+    }
+
+    assert.equal(MAX_MEM_ENTRIES, 50_000);
+    const mem = new InMemoryCoordinationAdapter(50);
+    for (let i = 0; i < 20; i++) {
+      await mem.consumeNonce(`exp-${i}`, 1);
+    }
+    await waitFor(10);
+    for (let i = 0; i < 65; i++) {
+      await mem.consumeNonce(`k-${i}`, 60_000);
+      await mem.incrementWindow(`w-${i}`, 60_000);
+    }
+    assert.ok((mem as any).nonces.size <= 50);
+    assert.ok((mem as any).counters.size <= 50);
+    assert.equal(await mem.consumeNonce('k-0', 60_000), true);
+    assert.equal(await mem.consumeNonce('k-64', 60_000), false);
+    await mem.close();
+  });
+
+  it('sendErrorResponse maps PayloadTooLargeError -> 413, SyntaxError -> 400, and CastError -> 400', () => {
+    const res413 = createMockRes();
+    const ptlErr: any = new Error('request entity too large');
+    ptlErr.type = 'entity.too.large';
+    ptlErr.status = 413;
+    sendErrorResponse(res413 as any, ptlErr);
+    assert.equal(res413.statusCode, 413);
+
+    const resSyntax = createMockRes();
+    const synErr: any = new SyntaxError('Unexpected token');
+    synErr.status = 400;
+    sendErrorResponse(resSyntax as any, synErr);
+    assert.equal(resSyntax.statusCode, 400);
+
+    const resCast = createMockRes();
+    const castErr = new Error('Cast to ObjectId failed');
+    castErr.name = 'CastError';
+    sendErrorResponse(resCast as any, castErr);
+    assert.equal(resCast.statusCode, 400);
   });
 });

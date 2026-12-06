@@ -1,0 +1,97 @@
+import { DeviceAuthRequest } from "@/models/deviceAuth";
+import { Person } from "@/models/user";
+import { generateToken, sha256Hex } from "@/utils/crypto";
+import { parsePublicKeyJwk } from "@/utils/deviceKeys";
+import { BadRequestError, NotFoundError } from "@/utils/errors";
+import { QueryInvalidationActor } from "@/ws/deviceAuthWs";
+import { clearPendingApprovalsForPerson } from "./approvals";
+import {
+  authorizeKeyAcrossAllGroups,
+  deviceAuthLogger,
+  emitAccountInvalidation,
+  TTL_MS,
+} from "./shared";
+
+export const createAccountLink = async (personId: string) => {
+  const token = generateToken();
+  await DeviceAuthRequest.create({
+    person: personId,
+    kind: "account_link",
+    tokenHash: sha256Hex(token),
+    status: "pending",
+    expiresAt: new Date(Date.now() + TTL_MS),
+  });
+  deviceAuthLogger.info("device_auth.account_link_created", { personId });
+  return { accountLinkToken: token };
+};
+
+export const completeAccountLink = async (
+  accountLinkToken: string,
+  publicKeyJwk: Record<string, any>,
+  deviceLabel?: string
+) => {
+  // Validate the JWK curve point BEFORE consuming the one-time accountLinkToken
+  parsePublicKeyJwk(publicKeyJwk);
+
+  const tokenHash = sha256Hex(accountLinkToken.trim());
+  const doc = await DeviceAuthRequest.findOneAndUpdate(
+    {
+      kind: "account_link",
+      tokenHash,
+      status: "pending",
+      expiresAt: { $gt: new Date() },
+    },
+    { $set: { status: "completed" } },
+    { new: true }
+  );
+  if (!doc) {
+    deviceAuthLogger.warn("device_auth.account_link_invalid_or_expired");
+    throw new BadRequestError("Account link expired or already used.");
+  }
+
+  const personId = doc.person.toString();
+  const person = await Person.findById(personId).select("name email").lean();
+  if (!person) {
+    throw new NotFoundError("Account not found.");
+  }
+
+  const { kid, secrets: groups } = await authorizeKeyAcrossAllGroups(
+    personId,
+    publicKeyJwk,
+    deviceLabel
+  );
+  await clearPendingApprovalsForPerson(personId, { personId, kid });
+  emitAccountInvalidation(personId, { personId, kid });
+
+  deviceAuthLogger.info("device_auth.account_link_completed", {
+    personId,
+    kid,
+    groupCount: groups.length,
+  });
+
+  return {
+    person,
+    groups,
+  };
+};
+
+/** Unlocks all groups the verified member belongs to for this device's account key. */
+export const unlockInvitedGroups = async (
+  personId: string,
+  publicKeyJwk: Record<string, any>,
+  deviceLabel?: string,
+  actor?: QueryInvalidationActor
+) => {
+  const { kid, secrets: groups } = await authorizeKeyAcrossAllGroups(
+    personId,
+    publicKeyJwk,
+    deviceLabel
+  );
+  emitAccountInvalidation(personId, actor);
+  deviceAuthLogger.info("device_auth.invited_groups_unlocked", {
+    personId,
+    kid,
+    groupCount: groups.length,
+  });
+  return { groups };
+};

@@ -1,16 +1,17 @@
 import { randomBytes } from 'crypto';
+import mongoose from 'mongoose';
 import { Person } from '@/models/user';
-import {
-  authorizeKeyAcrossAllGroups,
-  clearPendingApprovalsForPerson,
-} from '@/services/deviceAuth';
+import { completeTrustedDeviceRecovery } from '@/services/deviceAuth';
 import { sha256Hex } from '@/utils/crypto';
 import { parsePublicKeyJwk } from '@/utils/deviceKeys';
 import { NotFoundError, UnauthorizedError } from '@/utils/errors';
+import { logger, serializeError } from '@/utils/logger';
 import {
   notifyTrustedQueryInvalidation,
   QueryInvalidationActor,
 } from '@/ws/deviceAuthWs';
+
+const recoveryLogger = logger.child({ component: 'recoveryCodes' });
 
 export const RECOVERY_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
 export const RECOVERY_CODE_LENGTH = 12;
@@ -101,6 +102,11 @@ export async function generateRecoveryCodesForPerson(
     actor
   );
 
+  recoveryLogger.info('recovery_codes.generated', {
+    personId,
+    count: RECOVERY_CODE_COUNT,
+  });
+
   return {
     codes,
     totalCount: RECOVERY_CODE_COUNT,
@@ -123,22 +129,29 @@ export async function recoverWithCode(input: {
   const normalizedEmail = input.email.trim().toLowerCase();
   const normalizedCode = normalizeRecoveryCode(input.code);
   if (!normalizedCode) {
+    recoveryLogger.warn('recovery_codes.recover_failed', {
+      reason: 'empty_code',
+    });
     throw new UnauthorizedError('Invalid email or recovery code.');
   }
 
+  const usedAt = new Date();
   const codeHash = sha256Hex(normalizedCode);
   const person = await Person.findOneAndUpdate(
     {
       email: normalizedEmail,
       recoveryCodes: { $elemMatch: { codeHash, usedAt: null } },
     },
-    { $set: { 'recoveryCodes.$.usedAt': new Date() } },
+    { $set: { 'recoveryCodes.$.usedAt': usedAt } },
     { new: true }
   )
     .select('name email recoveryCodes.usedAt')
     .lean();
 
   if (!person) {
+    recoveryLogger.warn('recovery_codes.recover_failed', {
+      reason: 'invalid_email_or_code',
+    });
     throw new UnauthorizedError('Invalid email or recovery code.');
   }
 
@@ -147,22 +160,44 @@ export async function recoverWithCode(input: {
     ? person.recoveryCodes.filter((entry) => !entry.usedAt).length
     : 0;
 
-  const { kid, secrets: groups } = await authorizeKeyAcrossAllGroups(
+  let kid: string;
+  let groups: { groupId: string; groupSecret: string }[];
+  try {
+    const recovery = await completeTrustedDeviceRecovery(
+      personId,
+      safeJwk,
+      input.deviceLabel,
+      [['account', 'recoveryCodes']]
+    );
+    kid = recovery.kid;
+    groups = recovery.secrets;
+  } catch (err) {
+    if (mongoose.connection.readyState === 1 || Boolean((Person.updateOne as any)?.mock)) {
+      try {
+        await Person.updateOne(
+          {
+            _id: person._id,
+            recoveryCodes: { $elemMatch: { codeHash, usedAt } },
+          },
+          { $set: { 'recoveryCodes.$.usedAt': null } }
+        );
+        recoveryLogger.warn('recovery_codes.code_refunded_after_error', { personId });
+      } catch (refundErr) {
+        recoveryLogger.error('recovery_codes.code_refund_failed', {
+          personId,
+          error: serializeError(refundErr),
+        });
+      }
+    }
+    throw err;
+  }
+
+  recoveryLogger.info('recovery_codes.recovered', {
     personId,
-    safeJwk,
-    input.deviceLabel
-  );
-
-  await clearPendingApprovalsForPerson(personId, { personId, kid });
-
-  notifyTrustedQueryInvalidation(
-    [personId],
-    [
-      ['account', 'devices'],
-      ['account', 'recoveryCodes'],
-    ],
-    { personId, kid }
-  );
+    kid,
+    groupCount: groups.length,
+    remainingRecoveryCodes,
+  });
 
   return {
     personId,

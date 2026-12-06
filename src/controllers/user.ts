@@ -1,5 +1,5 @@
 import { createPerson, getMyGroups, updatePersonName } from '@/services/user';
-import { saveIdempotencyResult } from '@/middleware/auth';
+import { persistIdempotency } from '@/controllers/helpers';
 import { computeKid } from '@/utils/crypto';
 import { sendErrorResponse } from '@/utils/errors';
 import { Request, Response } from 'express';
@@ -32,7 +32,7 @@ export const getMyGroupsHandler = async (req: Request, res: Response) => {
   try {
     const verifiedPersonId: string = res.locals.verifiedPersonId;
     const rawLimit = typeof req.query?.limit === 'string' ? Number(req.query.limit) : undefined;
-    const before = typeof req.query?.before === 'string' ? req.query.before : undefined;
+    const before = typeof req.query?.before === 'string' ? req.query.before.trim() : undefined;
     const paginated = req.query?.paginated === '1' || req.query?.paginated === 'true';
     const result = await getMyGroups(verifiedPersonId, {
       paginated,
@@ -58,16 +58,7 @@ export const updateMyNameHandler = async (req: Request, res: Response) => {
     if (!updated) {
       return res.status(404).json({ message: 'Person not found.' });
     }
-    if (!res.locals.idempotencyManaged) {
-      await saveIdempotencyResult(
-        groupId,
-        verifiedPersonId,
-        res.locals.idempotencyKey,
-        200,
-        updated,
-        res.locals.idempotencyMeta
-      );
-    }
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updated);
     return res.status(200).json(updated);
   } catch (error) {
     return sendErrorResponse(res, error);

@@ -1,0 +1,307 @@
+import { Balance } from "@/models/balance";
+import { Group } from "@/models/group";
+import { computeKid, generateToken } from "@/utils/crypto";
+import {
+  MAX_DEVICES,
+  matchesKid,
+  parsePublicKeyJwk,
+  recordDeviceRevocationsAndNotify,
+  upsertPersonPublicKey,
+} from "@/utils/deviceKeys";
+import { ForbiddenError, NotFoundError } from "@/utils/errors";
+import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
+import { groupLogger } from "./shared";
+
+async function isKidActiveInOtherGroups(
+  personId: string,
+  excludeGroupId: string,
+  kid: string
+): Promise<boolean> {
+  const otherBalances = await Balance.find({
+    person: personId,
+    group: { $ne: excludeGroupId },
+  })
+    .select("publicKeys")
+    .lean();
+  return otherBalances.some((b) => {
+    const entries: any[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
+    return entries.some((e: any) => matchesKid(kid, e?.jwk || e, e?.kid));
+  });
+}
+
+/** Generates a 5-minute single-use token so an existing device can authorize a second device. */
+export const createDeviceLinkToken = async (
+  groupId: string,
+  personId: string,
+  trusted = true
+): Promise<{ linkToken: string; expiresAt: Date }> => {
+  const linkToken = generateToken();
+  const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+  const updated = await Balance.findOneAndUpdate(
+    { group: groupId, person: personId },
+    {
+      $set: {
+        deviceLinkToken: linkToken,
+        deviceLinkExpiresAt: expiresAt,
+        deviceLinkTrusted: trusted,
+      },
+    },
+    { new: true }
+  );
+  if (!updated) throw new NotFoundError("Member balance record not found.");
+
+  groupLogger.info("group.device_link_created", {
+    groupId,
+    personId,
+    trusted,
+  });
+
+  return { linkToken, expiresAt };
+};
+
+/** Consumes a deviceLinkToken and registers the new device's ECDSA public key (deduplicated, max 5). */
+export const completeDeviceLink = async (
+  groupId: string,
+  linkToken: string,
+  publicKeyJwk: Record<string, any>,
+  deviceLabel?: string
+): Promise<{
+  personId: string;
+  person: { _id: string; name: string; email: string };
+  trustedForAccount: boolean;
+}> => {
+  const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
+
+  const balance = await Balance.findOneAndUpdate(
+    {
+      group: groupId,
+      deviceLinkToken: linkToken,
+      deviceLinkExpiresAt: { $gt: new Date() },
+    },
+    {
+      $set: {
+        deviceLinkToken: null,
+        deviceLinkExpiresAt: null,
+        deviceLinkTrusted: false,
+        claimToken: null,
+      },
+    },
+    { new: false }
+  ).populate("person", "name email");
+
+  if (!balance) {
+    throw new ForbiddenError("Invalid or expired device link token.");
+  }
+
+  const label = (deviceLabel || "Linked device").slice(0, 60);
+  const addedAt = new Date().toISOString();
+  const trustedForAccount = Boolean(balance.deviceLinkTrusted);
+  const existingKeys = Array.isArray(balance.publicKeys)
+    ? [...balance.publicKeys]
+    : [];
+  const existingIdx = existingKeys.findIndex((k: any) => k.kid === kid);
+  const evictedDevices: { kid: string; jwk: Record<string, any> }[] = [];
+
+  if (existingIdx >= 0) {
+    existingKeys[existingIdx] = {
+      ...existingKeys[existingIdx],
+      kid,
+      label,
+      jwk: safeJwk,
+      trustedForAccount:
+        trustedForAccount || existingKeys[existingIdx].trustedForAccount === true,
+    };
+  } else {
+    existingKeys.push({
+      kid,
+      label,
+      addedAt,
+      trustedForAccount,
+      jwk: safeJwk,
+    });
+    while (existingKeys.length > MAX_DEVICES) {
+      const evicted = existingKeys.shift();
+      const evictedJwk = evicted?.jwk || evicted;
+      if (evictedJwk?.x && evictedJwk?.y) {
+        const evictedKid = evicted?.kid || computeKid(evictedJwk);
+        if (evictedKid !== kid) {
+          evictedDevices.push({ kid: evictedKid, jwk: evictedJwk });
+        }
+      }
+    }
+  }
+
+  await Balance.updateOne(
+    { _id: balance._id },
+    { $set: { publicKeys: existingKeys } }
+  );
+
+  const personDoc = balance.person as any;
+  const personIdStr = personDoc._id.toString();
+
+  if (trustedForAccount) {
+    await upsertPersonPublicKey(personIdStr, {
+      kid,
+      jwk: safeJwk,
+      label,
+      addedAt,
+    });
+  }
+
+  const revocationsToEmit = [];
+  for (const ev of evictedDevices) {
+    if (!(await isKidActiveInOtherGroups(personIdStr, groupId, ev.kid))) {
+      revocationsToEmit.push({
+        kid: ev.kid,
+        jwk: ev.jwk,
+        removeFromPerson: true,
+        reason: "max_devices_evicted",
+      });
+    }
+  }
+  if (revocationsToEmit.length > 0) {
+    await recordDeviceRevocationsAndNotify(personIdStr, revocationsToEmit);
+  }
+
+  notifyQueryInvalidation(
+    [personIdStr],
+    [
+      ["group", groupId, "devices"],
+      ["account", "devices"],
+    ],
+    { personId: personIdStr, kid }
+  );
+
+  groupLogger.info("group.device_link_completed", {
+    groupId,
+    personId: personIdStr,
+    kid,
+    trustedForAccount,
+    evictedCount: revocationsToEmit.length,
+  });
+
+  return {
+    personId: personIdStr,
+    person: {
+      _id: personIdStr,
+      name: personDoc.name,
+      email: personDoc.email,
+    },
+    trustedForAccount,
+  };
+};
+
+/** Lists all linked devices (kid, label, addedAt) for the authenticated member. */
+export const listMyDevices = async (groupId: string, personId: string) => {
+  const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
+  if (!balance) throw new NotFoundError("Member balance record not found.");
+
+  const entries: any[] = Array.isArray(balance.publicKeys)
+    ? balance.publicKeys
+    : [];
+
+  return entries.map((e) => {
+    const jwk = e.jwk || e;
+    return {
+      kid: e.kid || computeKid(jwk),
+      label: e.label || "Linked device",
+      addedAt: e.addedAt || null,
+    };
+  });
+};
+
+/** Revokes a specific linked device key by its `kid`. */
+export const revokeMyDevice = async (
+  groupId: string,
+  personId: string,
+  kid: string,
+  actor?: QueryInvalidationActor
+) => {
+  const balance = await Balance.findOne({ group: groupId, person: personId });
+  if (!balance) throw new NotFoundError("Member balance record not found.");
+
+  const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
+  let removedBalanceJwk: Record<string, any> | null = null;
+  const filtered = existing.filter((e: any) => {
+    const jwk = e.jwk || e;
+    const match = matchesKid(kid, jwk, e.kid);
+    if (match && !removedBalanceJwk && jwk?.x && jwk?.y) {
+      removedBalanceJwk = jwk;
+    }
+    return !match;
+  });
+
+  if (filtered.length === existing.length) {
+    throw new NotFoundError("Device not found.");
+  }
+
+  balance.publicKeys = filtered;
+  balance.markModified("publicKeys");
+  await balance.save();
+
+  // Only kill the user's account-wide WS session & remove from Person.publicKeys if inactive in all other groups
+  const stillActiveElsewhere = await isKidActiveInOtherGroups(
+    personId,
+    groupId,
+    kid
+  );
+  if (!stillActiveElsewhere) {
+    await recordDeviceRevocationsAndNotify(personId, [
+      {
+        kid,
+        jwk: removedBalanceJwk,
+        removeFromPerson: true,
+        reason: "group_device_revoked",
+      },
+    ]);
+  }
+
+  notifyQueryInvalidation(
+    [personId],
+    [
+      ["group", groupId, "devices"],
+      ["account", "devices"],
+    ],
+    actor
+  );
+
+  groupLogger.info("group.device_revoked", {
+    groupId,
+    personId,
+    kid,
+    stillActiveElsewhere,
+  });
+};
+
+/**
+ * Group Owner Recovery: Allows the group creator (owner) to issue a 5-min one-time
+ * recovery link for a member who lost all of their devices.
+ */
+export const createMemberRecoveryToken = async (
+  groupId: string,
+  ownerPersonId: string,
+  targetPersonId: string
+): Promise<{ linkToken: string; expiresAt: Date }> => {
+  const group = await Group.findById(groupId).lean();
+  if (!group) throw new NotFoundError("Group not found.");
+
+  const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
+  if (effectiveOwner !== ownerPersonId) {
+    throw new ForbiddenError(
+      "Only the group owner can issue a recovery link for another member."
+    );
+  }
+
+  const isMember = group.members.some((m) => m.toString() === targetPersonId);
+  if (!isMember) {
+    throw new NotFoundError("Target person is not a member of this group.");
+  }
+
+  groupLogger.info("group.member_recovery_token_created", {
+    groupId,
+    ownerPersonId,
+    targetPersonId,
+  });
+
+  return createDeviceLinkToken(groupId, targetPersonId, false);
+};

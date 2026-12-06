@@ -1,0 +1,294 @@
+import { Request, Response, NextFunction } from 'express';
+import { Balance } from '@/models/balance';
+import { Group } from '@/models/group';
+import { Person } from '@/models/user';
+import { getCoordinationAdapter } from '@/utils/coordination';
+import { sha256Hex } from '@/utils/crypto';
+import { extractKidInfo, findMatchingKeyEntry } from '@/utils/deviceKeys';
+import { logger, serializeError, updateTraceContext } from '@/utils/logger';
+
+export const TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;
+
+const authLogger = logger.child({ component: 'auth' });
+
+export interface ParsedDeviceHeaders {
+  personId: string;
+  nonce: string;
+  timestamp: string;
+  signature: string;
+  method: string;
+  apiPath: string;
+  bodyHash: string;
+  canonical: string;
+}
+
+export function buildSignedApiPath(req: Request): string {
+  if (typeof req.originalUrl === 'string' && req.originalUrl) {
+    const qIdx = req.originalUrl.indexOf('?');
+    const rawPath = qIdx >= 0 ? req.originalUrl.slice(0, qIdx) : req.originalUrl;
+    const rawQuery = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+    const normalizedPath = rawPath.replace(/\/+$/, '') || '/';
+    return `${normalizedPath}${rawQuery}`;
+  }
+  const normalizedPath = `${req.baseUrl}${req.path}`.replace(/\/+$/, '') || '/';
+  const entries = Object.entries(req.query || {}).filter(([, v]) => v !== undefined);
+  if (entries.length === 0) return normalizedPath;
+  const qs = new URLSearchParams(entries.map(([k, v]) => [k, String(v)])).toString();
+  return qs ? `${normalizedPath}?${qs}` : normalizedPath;
+}
+
+export function parseDeviceHeaders(req: Request, res: Response): ParsedDeviceHeaders | null {
+  const personId = req.headers['x-person-id'] as string | undefined;
+  const nonce = req.headers['x-nonce'] as string | undefined;
+  const timestamp = req.headers['x-timestamp'] as string | undefined;
+  const signature = req.headers['x-signature'] as string | undefined;
+
+  if (!personId || !nonce || !timestamp || !signature) {
+    authLogger.warn('auth.device_headers.missing', {
+      hasPersonId: Boolean(personId),
+      hasNonce: Boolean(nonce),
+      hasTimestamp: Boolean(timestamp),
+      hasSignature: Boolean(signature),
+    });
+    res.status(401).json({
+      message: 'Missing device auth headers (x-person-id, x-nonce, x-timestamp, x-signature).',
+    });
+    return null;
+  }
+
+  if (!/^[a-fA-F0-9]{24}$/.test(personId)) {
+    authLogger.warn('auth.device_headers.invalid_person_id');
+    res.status(401).json({ message: 'Invalid x-person-id format.' });
+    return null;
+  }
+
+  updateTraceContext({ personId });
+
+  if (!/^\d{10,16}$/.test(timestamp)) {
+    authLogger.warn('auth.device_headers.invalid_timestamp', { personId });
+    res.status(401).json({ message: 'Invalid x-timestamp format.' });
+    return null;
+  }
+  const tsMs = Number(timestamp);
+  if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > TIMESTAMP_WINDOW_MS) {
+    authLogger.warn('auth.device_headers.timestamp_expired', { personId });
+    res.status(401).json({ message: 'Request timestamp expired or outside replay window.' });
+    return null;
+  }
+
+  const method = req.method.toUpperCase();
+  const apiPath = buildSignedApiPath(req);
+  const rawBody: Buffer = (req as any).rawBody ?? Buffer.from('');
+  const bodyHash = sha256Hex(rawBody);
+  const canonical = `${method}:${apiPath}:${timestamp}:${nonce}:${bodyHash}`;
+
+  return { personId, nonce, timestamp, signature, method, apiPath, bodyHash, canonical };
+}
+
+export async function consumeReadNonceIfNeeded(
+  parsed: ParsedDeviceHeaders,
+  res: Response
+): Promise<boolean> {
+  if (parsed.method !== 'GET' && parsed.method !== 'HEAD') {
+    return true;
+  }
+  const accepted = await getCoordinationAdapter().consumeNonce(
+    `http-read:${parsed.personId}:${parsed.nonce}`,
+    TIMESTAMP_WINDOW_MS
+  );
+  if (!accepted) {
+    authLogger.warn('auth.device_signature.nonce_replay', {
+      personId: parsed.personId,
+      method: parsed.method,
+      path: parsed.apiPath,
+      nonce: parsed.nonce,
+    });
+    res.status(401).json({ message: 'Duplicate request nonce within replay window.' });
+    return false;
+  }
+  return true;
+}
+
+export function applyVerifiedDeviceLocals(
+  res: Response,
+  parsed: ParsedDeviceHeaders,
+  matchedEntry: any,
+  scope: 'group' | 'account',
+  trustedForAccount: boolean,
+  groupId?: string
+): void {
+  const { canonicalKid, legacyKid } = extractKidInfo(matchedEntry);
+
+  updateTraceContext({
+    personId: parsed.personId,
+    ...(canonicalKid ? { kid: canonicalKid } : {}),
+    ...(groupId ? { groupId } : {}),
+  });
+
+  res.locals.auth = {
+    personId: parsed.personId,
+    kid: canonicalKid,
+    legacyKid,
+    trustedForAccount,
+    scope,
+  };
+  res.locals.signatureMeta = {
+    nonce: parsed.nonce,
+    method: parsed.method,
+    path: parsed.apiPath,
+    bodyHash: parsed.bodyHash,
+  };
+
+  res.locals.verifiedPersonId = parsed.personId;
+  res.locals.verifiedKeyTrusted = trustedForAccount;
+  res.locals.verifiedKeyKid = canonicalKid;
+  res.locals.idempotencyKey = parsed.nonce;
+  res.locals.idempotencyMeta = {
+    method: parsed.method,
+    path: parsed.apiPath,
+    bodyHash: parsed.bodyHash,
+  };
+}
+
+/**
+ * Pure AuthN middleware: verifies stateless ECDSA P-256 device signature + canonical request payload
+ * against `Balance.publicKeys[]` for `req.params.groupId`.
+ */
+export const authenticateGroupDevice = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const groupId = req.params.groupId;
+    if (!groupId) {
+      res.status(400).json({ message: 'Group ID is required.' });
+      return;
+    }
+
+    updateTraceContext({ groupId });
+
+    const parsed = parseDeviceHeaders(req, res);
+    if (!parsed) return;
+
+    const balance = await Balance.findOne({ group: groupId, person: parsed.personId }).lean();
+    const rawEntries: any[] = Array.isArray(balance?.publicKeys) ? balance.publicKeys : [];
+
+    if (!balance || rawEntries.length === 0) {
+      authLogger.warn('auth.group_device.no_keys_registered', {
+        groupId,
+        personId: parsed.personId,
+      });
+      res.status(403).json({
+        message: 'Device public key not registered for this member. Claim your invite first.',
+      });
+      return;
+    }
+
+    const matchedEntry = findMatchingKeyEntry(rawEntries, parsed.canonical, parsed.signature);
+    if (!matchedEntry) {
+      authLogger.warn('auth.group_device.invalid_signature', {
+        groupId,
+        personId: parsed.personId,
+        method: parsed.method,
+        path: parsed.apiPath,
+      });
+      res.status(403).json({ message: 'Invalid ECDSA device signature.' });
+      return;
+    }
+
+    if (!(await consumeReadNonceIfNeeded(parsed, res))) return;
+
+    const trustedForAccount = matchedEntry?.trustedForAccount !== false;
+    applyVerifiedDeviceLocals(res, parsed, matchedEntry, 'group', trustedForAccount, groupId);
+    next();
+  } catch (err) {
+    authLogger.error('auth.group_device.error', {
+      groupId: req.params.groupId,
+      error: serializeError(err),
+    });
+    res.status(500).json({ message: 'Error verifying device signature.' });
+  }
+};
+
+/**
+ * Account-level AuthN middleware: verifies stateless ECDSA P-256 device signature
+ * against `Person.publicKeys[]` (and falls back to any `Balance` where `person` is in
+ * `Group.members` and the key entry has `trustedForAccount !== false`).
+ */
+export const authenticateAccountDevice = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const parsed = parseDeviceHeaders(req, res);
+    if (!parsed) return;
+
+    const person = await Person.findById(parsed.personId).select('publicKeys').lean();
+    const personEntries: any[] = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
+
+    let matchedEntry = findMatchingKeyEntry(personEntries, parsed.canonical, parsed.signature);
+    let hasCandidateKeys = personEntries.length > 0;
+
+    if (!matchedEntry) {
+      const groups = await Group.find({ members: parsed.personId }).select('_id').lean();
+      const groupIds = groups.map((g: any) => g._id);
+      const balances =
+        groupIds.length > 0
+          ? await Balance.find({ person: parsed.personId, group: { $in: groupIds } })
+              .select('publicKeys')
+              .lean()
+          : [];
+
+      const balanceTrustedEntries: any[] = [];
+      for (const b of balances) {
+        if (!Array.isArray(b?.publicKeys)) continue;
+        for (const entry of b.publicKeys) {
+          if (entry && entry.trustedForAccount !== false) {
+            balanceTrustedEntries.push(entry);
+          }
+        }
+      }
+
+      if (balanceTrustedEntries.length > 0) {
+        hasCandidateKeys = true;
+        matchedEntry = findMatchingKeyEntry(
+          balanceTrustedEntries,
+          parsed.canonical,
+          parsed.signature
+        );
+      }
+    }
+
+    if (!hasCandidateKeys) {
+      authLogger.warn('auth.account_device.no_keys_registered', {
+        personId: parsed.personId,
+      });
+      res.status(403).json({
+        message: 'No trusted device public key registered for this account.',
+      });
+      return;
+    }
+
+    if (!matchedEntry) {
+      authLogger.warn('auth.account_device.invalid_signature', {
+        personId: parsed.personId,
+        method: parsed.method,
+        path: parsed.apiPath,
+      });
+      res.status(403).json({ message: 'Invalid ECDSA device signature.' });
+      return;
+    }
+
+    if (!(await consumeReadNonceIfNeeded(parsed, res))) return;
+
+    applyVerifiedDeviceLocals(res, parsed, matchedEntry, 'account', true);
+    next();
+  } catch (err) {
+    authLogger.error('auth.account_device.error', {
+      error: serializeError(err),
+    });
+    res.status(500).json({ message: 'Error verifying account device signature.' });
+  }
+};

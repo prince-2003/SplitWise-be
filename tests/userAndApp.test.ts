@@ -15,9 +15,12 @@ import {
 import { Person } from '@/models/user';
 import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
+import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Expense } from '@/models/expenses';
 import { IdempotencyRecord } from '@/models/idempotency';
 import * as wsMod from '@/ws/deviceAuthWs';
+import { getExpensesForGroup, getSettlementHistory } from '@/services/expenses';
+import { BadRequestError } from '@/utils/errors';
 import {
   createMockReq,
   createMockRes,
@@ -47,21 +50,18 @@ describe('services/user & controllers/user', () => {
     assert.deepEqual(capturedArgs.update, { $setOnInsert: { name: 'Alice', email: 'alice@example.com' } });
     assert.deepEqual(capturedArgs.opts, { upsert: true, new: true });
 
-    // Brand new person with publicKeyJwk -> stores in Person.publicKeys[]
+    // Brand new person with publicKeyJwk -> atomically attaches key in $setOnInsert
     t.mock.method(Balance, 'exists', async () => null);
     t.mock.method(Group, 'exists', async () => null);
-    let callIdx = 0;
-    t.mock.method(Person, 'findOneAndUpdate', async (filter: any, update: any) => {
-      callIdx += 1;
-      if (callIdx === 1) {
-        return { _id: personId, email: 'alice@example.com', name: 'Alice', publicKeys: [] };
-      }
-      assert.deepEqual(filter, { _id: personId, 'publicKeys.0': { $exists: false } });
+    t.mock.method(DeviceAuthRequest, 'exists', async () => null);
+    let atomicSetOnInsert: any = null;
+    t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => {
+      atomicSetOnInsert = update.$setOnInsert;
       return {
         _id: personId,
         email: 'alice@example.com',
         name: 'Alice',
-        publicKeys: update.$push.publicKeys.$each,
+        publicKeys: update.$setOnInsert.publicKeys || [],
       };
     });
 
@@ -71,9 +71,40 @@ describe('services/user & controllers/user', () => {
       publicKeyJwk: kp1.publicKeyJwk,
       deviceLabel: 'Laptop',
     });
+    assert.equal(atomicSetOnInsert.publicKeys.length, 1);
     assert.equal(pWithKey.publicKeys!.length, 1);
     assert.equal(pWithKey.publicKeys![0].kid, kp1.kid);
     assert.equal(pWithKey.publicKeys![0].label, 'Laptop');
+
+    // Existing empty addFriend person (0 keys, 0 passkeys, 0 recoveryCodes, 0 Balance/Group/DeviceAuth) -> attaches key
+    let fallbackFilter: any = null;
+    let callIdx = 0;
+    t.mock.method(Person, 'findOneAndUpdate', async (filter: any, update: any) => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return { _id: personId, email: 'friend@example.com', name: 'Friend', publicKeys: [] };
+      }
+      fallbackFilter = filter;
+      return {
+        _id: personId,
+        email: 'friend@example.com',
+        name: 'Friend',
+        publicKeys: update.$push.publicKeys.$each,
+      };
+    });
+    const pFriend = await createPerson({
+      email: 'friend@example.com',
+      name: 'Friend',
+      publicKeyJwk: kp1.publicKeyJwk,
+      deviceLabel: 'Friend Phone',
+    });
+    assert.deepEqual(fallbackFilter, {
+      _id: personId,
+      'publicKeys.0': { $exists: false },
+      'passkeys.0': { $exists: false },
+      'recoveryCodes.0': { $exists: false },
+    });
+    assert.equal(pFriend.publicKeys!.length, 1);
 
     // Existing person who ALREADY has a key in Person.publicKeys -> NEVER adds kp2
     let pushedSecondKey = false;
@@ -110,19 +141,13 @@ describe('services/user & controllers/user', () => {
     // Controller returns { _id, name, email, keyRegistered } without leaking publicKeys
     t.mock.method(Balance, 'exists', async () => null);
     t.mock.method(Group, 'exists', async () => null);
-    let ctrlCallIdx = 0;
-    t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => {
-      ctrlCallIdx += 1;
-      if (ctrlCallIdx === 1) {
-        return { _id: personId, email: 'new@example.com', name: 'New', publicKeys: [] };
-      }
-      return {
-        _id: personId,
-        email: 'new@example.com',
-        name: 'New',
-        publicKeys: update.$push.publicKeys.$each,
-      };
-    });
+    t.mock.method(DeviceAuthRequest, 'exists', async () => null);
+    t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => ({
+      _id: personId,
+      email: 'new@example.com',
+      name: 'New',
+      publicKeys: update.$setOnInsert.publicKeys || [],
+    }));
     const reqNew = createMockReq({
       body: { email: 'new@example.com', name: 'New', publicKeyJwk: kp1.publicKeyJwk },
     });
@@ -157,6 +182,47 @@ describe('services/user & controllers/user', () => {
     const resErr = createMockRes();
     await createPersonHandler(reqErr, resErr as any);
     assert.equal(resErr.statusCode, 400);
+
+    // Anti-hijack: existing user with passkeys, recoveryCodes, or prior DeviceAuthRequest history -> key NOT attached
+    t.mock.method(Balance, 'exists', async () => null);
+    t.mock.method(Group, 'exists', async () => null);
+    t.mock.method(DeviceAuthRequest, 'exists', async () => null);
+    let hijackPushCalled = false;
+    t.mock.method(Person, 'findOneAndUpdate', async (_f: any, update: any) => {
+      if (update.$push) hijackPushCalled = true;
+      return { _id: personId, email: 'pk@example.com', name: 'A', publicKeys: [], passkeys: [{ credentialId: 'c1' }], recoveryCodes: [] };
+    });
+    assert.equal((await createPerson({ email: 'pk@example.com', name: 'A', publicKeyJwk: kp2.publicKeyJwk })).publicKeys!.length, 0);
+    assert.equal(hijackPushCalled, false);
+
+    t.mock.method(Person, 'findOneAndUpdate', async (_f: any, update: any) => {
+      if (update.$push) hijackPushCalled = true;
+      return { _id: personId, email: 'rc@example.com', name: 'A', publicKeys: [], passkeys: [], recoveryCodes: [{ codeHash: 'h', usedAt: null }] };
+    });
+    assert.equal((await createPerson({ email: 'rc@example.com', name: 'A', publicKeyJwk: kp2.publicKeyJwk })).publicKeys!.length, 0);
+    assert.equal(hijackPushCalled, false);
+
+    t.mock.method(DeviceAuthRequest, 'exists', async () => ({ _id: newObjectId() }));
+    t.mock.method(Person, 'findOneAndUpdate', async (_f: any, update: any) => {
+      if (update.$push) hijackPushCalled = true;
+      return { _id: personId, email: 'da@example.com', name: 'A', publicKeys: [], passkeys: [], recoveryCodes: [] };
+    });
+    assert.equal((await createPerson({ email: 'da@example.com', name: 'A', publicKeyJwk: kp2.publicKeyJwk })).publicKeys!.length, 0);
+    assert.equal(hijackPushCalled, false);
+
+    // Invalid pagination cursor throws 400 BadRequestError across getMyGroups, getExpensesForGroup, getSettlementHistory
+    await assert.rejects(
+      () => getMyGroups(personId, { paginated: true, before: 'bad-cursor' }),
+      (err: any) => err instanceof BadRequestError && err.statusCode === 400
+    );
+    await assert.rejects(
+      () => getExpensesForGroup(newObjectId(), { paginated: true, before: 'bad-cursor' }),
+      (err: any) => err instanceof BadRequestError && err.statusCode === 400
+    );
+    await assert.rejects(
+      () => getSettlementHistory(newObjectId(), { paginated: true, before: 'bad-cursor' }),
+      (err: any) => err instanceof BadRequestError && err.statusCode === 400
+    );
   });
 
   it('getMyGroups returns [] when user has no groups, excludes groupSecret, and saves account idempotency', async (t) => {
@@ -340,6 +406,15 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
         headers: { Origin: 'https://dynamic-two.example' },
       });
       assert.equal(corsUpdated.headers.get('access-control-allow-origin'), 'https://dynamic-two.example');
+
+      // Malformed JSON returns 400 (not 500) AND retains CORS headers
+      const badJsonRes = await fetch(`${baseUrl}/users`, {
+        method: 'POST',
+        headers: { Origin: 'https://dynamic-two.example', 'Content-Type': 'application/json' },
+        body: '{"broken": ',
+      });
+      assert.equal(badJsonRes.status, 400);
+      assert.equal(badJsonRes.headers.get('access-control-allow-origin'), 'https://dynamic-two.example');
 
       // 4. GET /groups/:groupId/expenses rejects x-group-secret alone (401), requires ECDSA headers
       const groupSecret = 'e2e-group-secret';

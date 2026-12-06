@@ -16,27 +16,8 @@ import {
   kickMember,
   transferOwnership,
 } from '@/services/group';
-import { saveIdempotencyResult } from '@/middleware/auth';
+import { persistIdempotency } from '@/controllers/helpers';
 import { NotFoundError, sendErrorResponse } from '@/utils/errors';
-
-const persistIdempotency = async (
-  groupId: string | null,
-  personId: string,
-  res: Response,
-  statusCode: number,
-  body: unknown
-) => {
-  if (!res.locals.idempotencyManaged) {
-    await saveIdempotencyResult(
-      groupId,
-      personId,
-      res.locals.idempotencyKey,
-      statusCode,
-      body,
-      res.locals.idempotencyMeta
-    );
-  }
-};
 
 export const createGroupHandler = async (req: Request, res: Response) => {
   try {

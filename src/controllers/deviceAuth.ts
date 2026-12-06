@@ -1,5 +1,5 @@
 import { Request, Response } from "express";
-import { saveIdempotencyResult } from "@/middleware/auth";
+import { persistIdempotency } from "@/controllers/helpers";
 import { BadRequestError, sendErrorResponse } from "@/utils/errors";
 import {
   completeAccountLink,
@@ -12,25 +12,6 @@ import {
   revokeAccountDevice,
   unlockInvitedGroups,
 } from "@/services/deviceAuth";
-
-const persistIdempotency = async (
-  groupId: string | null,
-  personId: string,
-  res: Response,
-  statusCode: number,
-  body: unknown
-) => {
-  if (!res.locals.idempotencyManaged) {
-    await saveIdempotencyResult(
-      groupId,
-      personId,
-      res.locals.idempotencyKey,
-      statusCode,
-      body,
-      res.locals.idempotencyMeta
-    );
-  }
-};
 
 export const requestDeviceApprovalHandler = async (req: Request, res: Response) => {
   try {

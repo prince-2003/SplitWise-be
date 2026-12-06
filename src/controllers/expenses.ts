@@ -10,30 +10,11 @@ import {
   getSettlementHistory,
   voidSettlement,
 } from "@/services/expenses";
-import { saveIdempotencyResult } from "@/middleware/auth";
+import { persistIdempotency } from "@/controllers/helpers";
 import { BadRequestError, sendErrorResponse } from "@/utils/errors";
 
 const handleError = (res: Response, error: unknown) => {
   return sendErrorResponse(res, error);
-};
-
-const persistIdempotencyIfNeeded = async (
-  res: Response,
-  groupId: string,
-  personId: string,
-  statusCode: number,
-  body: any
-) => {
-  if (!res.locals.idempotencyManaged) {
-    await saveIdempotencyResult(
-      groupId,
-      personId,
-      res.locals.idempotencyKey,
-      statusCode,
-      body,
-      res.locals.idempotencyMeta
-    );
-  }
 };
 
 export const addExpenseHandler = async (req: Request, res: Response) => {
@@ -58,7 +39,7 @@ export const addExpenseHandler = async (req: Request, res: Response) => {
       personId: verifiedPersonId,
       kid: res.locals.verifiedKeyKid,
     });
-    await persistIdempotencyIfNeeded(res, groupId, verifiedPersonId, 201, newExpense);
+    await persistIdempotency(groupId, verifiedPersonId, res, 201, newExpense);
     return res.status(201).json(newExpense);
   } catch (error) {
     return handleError(res, error);
@@ -129,7 +110,7 @@ export const updateExpenseHandler = async (req: Request, res: Response) => {
       expectedVersion,
       { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid }
     );
-    await persistIdempotencyIfNeeded(res, groupId, verifiedPersonId, 200, updatedExpense);
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updatedExpense);
     return res.status(200).json(updatedExpense);
   } catch (error) {
     return handleError(res, error);
@@ -152,7 +133,7 @@ export const deleteExpenseHandler = async (req: Request, res: Response) => {
       personId: verifiedPersonId,
       kid: res.locals.verifiedKeyKid,
     });
-    await persistIdempotencyIfNeeded(res, groupId, verifiedPersonId, 204, null);
+    await persistIdempotency(groupId, verifiedPersonId, res, 204, null);
     return res.status(204).send();
   } catch (error) {
     return handleError(res, error);
@@ -169,7 +150,7 @@ export const recordSettlementHandler = async (req: Request, res: Response) => {
       personId: verifiedPersonId,
       kid: res.locals.verifiedKeyKid,
     });
-    await persistIdempotencyIfNeeded(res, groupId, verifiedPersonId, 201, settlement);
+    await persistIdempotency(groupId, verifiedPersonId, res, 201, settlement);
     return res.status(201).json(settlement);
   } catch (error) {
     return handleError(res, error);
@@ -184,7 +165,7 @@ export const voidSettlementHandler = async (req: Request, res: Response) => {
       personId: verifiedPersonId,
       kid: res.locals.verifiedKeyKid,
     });
-    await persistIdempotencyIfNeeded(res, groupId, verifiedPersonId, 204, null);
+    await persistIdempotency(groupId, verifiedPersonId, res, 204, null);
     return res.status(204).send();
   } catch (error) {
     return handleError(res, error);

@@ -94,6 +94,7 @@ function buildRealSignedAssertion(opts: {
   rpId: string;
   counter: number;
   backedUp?: boolean;
+  userVerified?: boolean;
 }) {
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const jwk = publicKey.export({ format: 'jwk' }) as Record<string, any>;
@@ -109,7 +110,9 @@ function buildRealSignedAssertion(opts: {
   const clientDataHash = createHash('sha256').update(clientDataJSONBuf).digest();
 
   const rpIdHash = createHash('sha256').update(opts.rpId, 'utf8').digest();
-  const flags = Buffer.from([opts.backedUp ? 0x1d : 0x05]); // UP (0x01) + UV (0x04) [+ BE (0x08) + BS (0x10)]
+  const uvBit = opts.userVerified === false ? 0x00 : 0x04;
+  const beBsBits = opts.backedUp ? 0x18 : 0x00;
+  const flags = Buffer.from([0x01 | uvBit | beBsBits]); // UP (0x01) + optional UV (0x04) + optional BE/BS
   const signCount = Buffer.alloc(4);
   signCount.writeUInt32BE(opts.counter, 0);
   const authenticatorDataBuf = Buffer.concat([rpIdHash, flags, signCount]);
@@ -432,7 +435,7 @@ describe('models & services/passkey', () => {
     assert.equal(regOpts.options.rp.id, 'localhost');
     assert.equal(regOpts.options.user.name, 'alice@example.com');
     assert.equal(regOpts.options.authenticatorSelection?.residentKey, 'preferred');
-    assert.equal(regOpts.options.authenticatorSelection?.userVerification, 'preferred');
+    assert.equal(regOpts.options.authenticatorSelection?.userVerification, 'required');
     assert.deepEqual(regOpts.options.excludeCredentials, [
       { id: 'existing-cred', type: 'public-key', transports: ['hybrid', 'internal'] },
     ]);
@@ -741,6 +744,97 @@ describe('models & services/passkey', () => {
         ),
       (err: any) => err instanceof BadRequestError
     );
+
+    // 4. Presence-only (uv: false) assertion is rejected when requireUserVerification is true
+    const uvOpts = await createPasskeyLoginOptions('alice@example.com', 'http://localhost:5173');
+    assert.equal(uvOpts.options.userVerification, 'required');
+    const { cosePublicKey: uvPk, assertion: uvFalseAssertion } = buildRealSignedAssertion({
+      credentialId,
+      challenge: uvOpts.options.challenge,
+      origin: 'http://localhost:5173',
+      rpId: 'localhost',
+      counter: 5,
+      userVerified: false,
+    });
+    t.mock.method(Person, 'findOne', () =>
+      createQueryMock({
+        _id: personId,
+        email: 'alice@example.com',
+        name: 'Alice',
+        passkeys: [{ credentialId, publicKey: uvPk, counter: 1, transports: ['internal'] }],
+      })
+    );
+    await assert.rejects(
+      () =>
+        verifyPasskeyLogin(
+          {
+            challengeId: uvOpts.challengeId,
+            assertion: uvFalseAssertion,
+            publicKeyJwk: kp.publicKeyJwk,
+          },
+          'http://localhost:5173'
+        ),
+      (err: any) => err instanceof UnauthorizedError && /verification/i.test(err.message)
+    );
+
+    // 5. If completeTrustedDeviceRecovery throws unexpectedly, verifyPasskeyLogin restores challenge & recoverWithCode refunds code
+    const refundOpts = await createPasskeyLoginOptions('alice@example.com', 'http://localhost:5173');
+    const { cosePublicKey: refPk, assertion: refAssertion } = buildRealSignedAssertion({
+      credentialId,
+      challenge: refundOpts.options.challenge,
+      origin: 'http://localhost:5173',
+      rpId: 'localhost',
+      counter: 6,
+      userVerified: true,
+    });
+    t.mock.method(Person, 'findOne', () =>
+      createQueryMock({
+        _id: personId,
+        email: 'alice@example.com',
+        name: 'Alice',
+        passkeys: [{ credentialId, publicKey: refPk, counter: 1, transports: ['internal'] }],
+      })
+    );
+    t.mock.method(Balance, 'bulkWrite', async () => {
+      throw new Error('DB outage during recovery');
+    });
+    await assert.rejects(
+      () =>
+        verifyPasskeyLogin(
+          {
+            challengeId: refundOpts.challengeId,
+            assertion: refAssertion,
+            publicKeyJwk: kp.publicKeyJwk,
+          },
+          'http://localhost:5173'
+        ),
+      /DB outage/
+    );
+    assert.ok(savedChallenges[refundOpts.challengeId], 'Challenge must be restored on recovery failure');
+
+    const refCode = 'WXYZ-2345-6789';
+    const refHash = sha256Hex(normalizeRecoveryCode(refCode));
+    const refCodes = [{ codeHash: refHash, usedAt: null as Date | null }];
+    t.mock.method(Person, 'findOneAndUpdate', (_filter: any, update: any) => {
+      refCodes[0].usedAt = update.$set['recoveryCodes.$.usedAt'];
+      return createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', recoveryCodes: refCodes });
+    });
+    t.mock.method(Person, 'updateOne', async (filter: any, update: any) => {
+      if (filter.recoveryCodes?.$elemMatch?.codeHash === refHash && update.$set?.['recoveryCodes.$.usedAt'] === null) {
+        refCodes[0].usedAt = null;
+      }
+      return { modifiedCount: 1 };
+    });
+    await assert.rejects(
+      () =>
+        recoverWithCode({
+          email: 'alice@example.com',
+          code: refCode,
+          publicKeyJwk: kp.publicKeyJwk,
+        }),
+      /DB outage/
+    );
+    assert.equal(refCodes[0].usedAt, null, 'Recovery code must be refunded on recovery failure');
   });
 });
 
@@ -922,8 +1016,10 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
       });
       assert.equal(reuseRecoverRes.status, 401);
 
-      // 7 more attempts reach 10 total, 11th attempt must be rate-limited (429)
-      for (let i = 0; i < 7; i++) {
+      // 5 more attempts for alice@example.com reach 8 total for this email (3 prior + 5 = 8 -> 401),
+      // 9th attempt for alice@example.com hits per-email 8/15m limit (429),
+      // 10th IP attempt for bob@example.com succeeds (401), 11th IP attempt hits 10/15m IP limit (429).
+      for (let i = 0; i < 5; i++) {
         const r = await fetch(`${baseUrl}/users/recovery-codes/recover`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -935,11 +1031,33 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
         });
         assert.equal(r.status, 401);
       }
-      const rateLimitedRes = await fetch(`${baseUrl}/users/recovery-codes/recover`, {
+      const emailRateLimitedRes = await fetch(`${baseUrl}/users/recovery-codes/recover`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: 'alice@example.com',
+          code: 'WRONG-CODE-1234',
+          publicKeyJwk: newDeviceKp.publicKeyJwk,
+        }),
+      });
+      assert.equal(emailRateLimitedRes.status, 429);
+
+      const otherEmailRes = await fetch(`${baseUrl}/users/recovery-codes/recover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'bob-ip-check@example.com',
+          code: 'WRONG-CODE-1234',
+          publicKeyJwk: newDeviceKp.publicKeyJwk,
+        }),
+      });
+      assert.equal(otherEmailRes.status, 401);
+
+      const rateLimitedRes = await fetch(`${baseUrl}/users/recovery-codes/recover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'carol-ip-check@example.com',
           code: 'WRONG-CODE-1234',
           publicKeyJwk: newDeviceKp.publicKeyJwk,
         }),
@@ -1024,6 +1142,108 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
       assert.equal(loginVerifyBody.personId, personId);
       assert.equal(loginVerifyBody.passkeyBackedUp, true);
       assert.deepEqual(loginVerifyBody.groups, [{ groupId: gid, groupSecret: 'http-sec' }]);
+
+      // 7. Replay of signed POST /users/passkeys/register/options & POST /users/recovery-codes/generate via enforceIdempotency
+      const idempStore = new Map<string, any>();
+      const keyOf = (f: any) => `${f.key}:${f.group ?? 'null'}:${f.person}`;
+      t.mock.method(IdempotencyRecord, 'findOne', (filter: any) =>
+        createQueryMock(idempStore.get(keyOf(filter)) ?? null)
+      );
+      t.mock.method(IdempotencyRecord, 'create', async (doc: any) => {
+        const k = keyOf(doc);
+        if (idempStore.has(k)) {
+          const err: any = new Error('E11000');
+          err.code = 11000;
+          throw err;
+        }
+        const stored = { ...doc, createdAt: new Date() };
+        idempStore.set(k, stored);
+        return stored;
+      });
+      t.mock.method(IdempotencyRecord, 'deleteOne', async (filter: any) => {
+        idempStore.delete(keyOf(filter));
+        return { deletedCount: 1 };
+      });
+      t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async (filter: any, update: any) => {
+        const k = keyOf(filter);
+        const existing = idempStore.get(k) || { ...filter };
+        idempStore.set(k, { ...existing, ...(update.$set || {}) });
+        return idempStore.get(k);
+      });
+
+      let regOptCreates = 0;
+      t.mock.method(WebAuthnChallenge, 'create', async (doc: any) => {
+        regOptCreates += 1;
+        return doc;
+      });
+      t.mock.method(Person, 'findById', () =>
+        createQueryMock({
+          _id: personId,
+          email: 'alice@example.com',
+          name: 'Alice',
+          publicKeys: [{ kid: trustedKp.kid, jwk: trustedKp.publicKeyJwk, label: 'Primary' }],
+          passkeys: [],
+        })
+      );
+
+      const repNonce1 = `rep-reg-${newObjectId()}`;
+      const rTs1 = String(Date.now());
+      const rSig1 = trustedKp.signHttp('POST', '/users/passkeys/register/options', repNonce1, '', rTs1);
+      const repReg1 = await fetch(`${baseUrl}/users/passkeys/register/options`, {
+        method: 'POST',
+        headers: {
+          Origin: 'http://localhost:5173',
+          'x-person-id': personId,
+          'x-nonce': repNonce1,
+          'x-timestamp': rTs1,
+          'x-signature': rSig1,
+        },
+      });
+      assert.equal(repReg1.status, 200);
+      const repRegBody1: any = await repReg1.json();
+      await waitFor(25);
+
+      const rTs2 = String(Date.now());
+      const rSig2 = trustedKp.signHttp('POST', '/users/passkeys/register/options', repNonce1, '', rTs2);
+      const repReg2 = await fetch(`${baseUrl}/users/passkeys/register/options`, {
+        method: 'POST',
+        headers: {
+          Origin: 'http://localhost:5173',
+          'x-person-id': personId,
+          'x-nonce': repNonce1,
+          'x-timestamp': rTs2,
+          'x-signature': rSig2,
+        },
+      });
+      assert.equal(repReg2.status, 200);
+      assert.equal(((await repReg2.json()) as any).challengeId, repRegBody1.challengeId);
+      assert.equal(regOptCreates, 1);
+
+      let genUpdates = 0;
+      t.mock.method(Person, 'findByIdAndUpdate', () => {
+        genUpdates += 1;
+        return createQueryMock({ _id: personId });
+      });
+      const repNonce2 = `rep-gen-${newObjectId()}`;
+      const gTs1 = String(Date.now());
+      const gSig1 = trustedKp.signHttp('POST', '/users/recovery-codes/generate', repNonce2, '', gTs1);
+      const repGen1 = await fetch(`${baseUrl}/users/recovery-codes/generate`, {
+        method: 'POST',
+        headers: { 'x-person-id': personId, 'x-nonce': repNonce2, 'x-timestamp': gTs1, 'x-signature': gSig1 },
+      });
+      assert.equal(repGen1.status, 200);
+      const repGenBody1: any = await repGen1.json();
+      await waitFor(25);
+
+      const gTs2 = String(Date.now());
+      const gSig2 = trustedKp.signHttp('POST', '/users/recovery-codes/generate', repNonce2, '', gTs2);
+      const repGen2 = await fetch(`${baseUrl}/users/recovery-codes/generate`, {
+        method: 'POST',
+        headers: { 'x-person-id': personId, 'x-nonce': repNonce2, 'x-timestamp': gTs2, 'x-signature': gSig2 },
+      });
+      assert.equal(repGen2.status, 200);
+      assert.deepEqual(((await repGen2.json()) as any).codes, repGenBody1.codes);
+      assert.equal(genUpdates, 1);
     } finally {
       if (prevPort === undefined) delete process.env.PORT;
       else process.env.PORT = prevPort;

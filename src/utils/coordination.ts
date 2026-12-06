@@ -1,5 +1,8 @@
 import net from 'net';
 import tls from 'tls';
+import { logger, serializeError } from '@/utils/logger';
+
+const coordLogger = logger.child({ component: 'coordination' });
 
 export interface CoordinationAdapter {
   consumeNonce(key: string, ttlMs: number): Promise<boolean>;
@@ -9,35 +12,55 @@ export interface CoordinationAdapter {
   close(): Promise<void>;
 }
 
-const MAX_INMEM_ENTRIES = 10_000;
+export const MAX_MEM_ENTRIES = 50_000;
 
-class InMemoryCoordinationAdapter implements CoordinationAdapter {
+function evictMapEntries<V>(
+  map: Map<string, V>,
+  maxEntries: number,
+  isExpired: (val: V) => boolean
+): void {
+  if (map.size < maxEntries) return;
+  for (const [k, v] of map) {
+    if (isExpired(v)) map.delete(k);
+  }
+  if (map.size >= maxEntries) {
+    const toRemove = map.size - maxEntries + 1;
+    let removed = 0;
+    for (const k of map.keys()) {
+      map.delete(k);
+      removed += 1;
+      if (removed >= toRemove) break;
+    }
+  }
+}
+
+export class InMemoryCoordinationAdapter implements CoordinationAdapter {
   private nonces = new Map<string, number>();
   private counters = new Map<string, { count: number; expiresAt: number }>();
   private subs = new Map<string, Set<(payload: any) => void>>();
 
+  constructor(private readonly maxEntries = MAX_MEM_ENTRIES) {}
+
   async consumeNonce(key: string, ttlMs: number): Promise<boolean> {
     const now = Date.now();
-    if (this.nonces.size > MAX_INMEM_ENTRIES) {
-      for (const [k, exp] of this.nonces) {
-        if (exp <= now) this.nonces.delete(k);
-      }
-    }
     const existing = this.nonces.get(key);
     if (existing && existing > now) return false;
+    if (existing !== undefined) {
+      this.nonces.delete(key);
+    }
+    evictMapEntries(this.nonces, this.maxEntries, (exp) => exp <= now);
     this.nonces.set(key, now + ttlMs);
     return true;
   }
 
   async incrementWindow(key: string, windowMs: number): Promise<number> {
     const now = Date.now();
-    if (this.counters.size > MAX_INMEM_ENTRIES) {
-      for (const [k, entry] of this.counters) {
-        if (entry.expiresAt <= now) this.counters.delete(k);
-      }
-    }
     const existing = this.counters.get(key);
     if (!existing || existing.expiresAt <= now) {
+      if (existing) {
+        this.counters.delete(key);
+      }
+      evictMapEntries(this.counters, this.maxEntries, (entry) => entry.expiresAt <= now);
       this.counters.set(key, { count: 1, expiresAt: now + windowMs });
       return 1;
     }
@@ -51,8 +74,11 @@ class InMemoryCoordinationAdapter implements CoordinationAdapter {
     for (const fn of listeners) {
       try {
         fn(payload);
-      } catch {
-        // Isolate subscriber failures
+      } catch (err) {
+        coordLogger.warn('coordination.inmem.subscriber_error', {
+          channel,
+          error: serializeError(err),
+        });
       }
     }
   }
@@ -127,21 +153,38 @@ function tryParseResp(buf: Buffer, offset = 0): RespParseResult | null {
   return null;
 }
 
-class MinimalRedisConnection {
+export class MinimalRedisConnection {
   private socket: net.Socket | tls.TLSSocket | null = null;
   private buffer: Buffer = Buffer.alloc(0);
   private pending: { resolve: (v: any) => void; reject: (e: Error) => void }[] = [];
   private connectPromise: Promise<void> | null = null;
   private closed = false;
   private onPush?: (msg: any[]) => void;
+  private onConnect?: () => Promise<void> | void;
+  private onClose?: () => void;
 
-  constructor(private readonly urlStr: string, onPush?: (msg: any[]) => void) {
+  constructor(
+    private readonly urlStr: string,
+    onPush?: (msg: any[]) => void,
+    onConnect?: () => Promise<void> | void,
+    onClose?: () => void
+  ) {
     this.onPush = onPush;
+    this.onConnect = onConnect;
+    this.onClose = onClose;
+  }
+
+  isConnected(): boolean {
+    return Boolean(this.socket && !this.socket.destroyed && !this.connectPromise);
+  }
+
+  async connect(): Promise<void> {
+    return this.ensureConnected();
   }
 
   private async ensureConnected(): Promise<void> {
     if (this.closed) throw new Error('Redis connection closed');
-    if (this.socket && !this.socket.destroyed) return;
+    if (this.socket && !this.socket.destroyed && !this.connectPromise) return;
     if (this.connectPromise) return this.connectPromise;
 
     this.connectPromise = new Promise<void>((resolve, reject) => {
@@ -158,6 +201,7 @@ class MinimalRedisConnection {
 
       this.socket = sock;
       this.buffer = Buffer.alloc(0);
+      let settled = false;
 
       const failAll = (err: Error) => {
         while (this.pending.length > 0) {
@@ -165,16 +209,24 @@ class MinimalRedisConnection {
         }
       };
 
-      sock.once('error', (err) => {
+      sock.on('error', (err) => {
         this.connectPromise = null;
         failAll(err);
-        reject(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       });
 
       sock.on('close', () => {
         this.connectPromise = null;
         this.socket = null;
         failAll(new Error('Redis socket closed'));
+        if (!settled) {
+          settled = true;
+          reject(new Error('Redis socket closed'));
+        }
+        this.onClose?.();
       });
 
       sock.on('data', (chunk: Buffer) => {
@@ -183,15 +235,13 @@ class MinimalRedisConnection {
           const res = tryParseResp(this.buffer, 0);
           if (!res) break;
           this.buffer = this.buffer.subarray(res.nextOffset);
+          // Async pub/sub message frames must bypass pending command waiters
           if (
             this.onPush &&
             Array.isArray(res.value) &&
-            (res.value[0] === 'message' || res.value[0] === 'subscribe') &&
-            this.pending.length === 0
+            res.value[0] === 'message'
           ) {
-            if (res.value[0] === 'message') {
-              this.onPush(res.value);
-            }
+            this.onPush(res.value);
             continue;
           }
           const waiter = this.pending.shift();
@@ -207,11 +257,21 @@ class MinimalRedisConnection {
           if (password) {
             await this.rawSend(username ? ['AUTH', username, password] : ['AUTH', password]);
           }
+          if (this.onConnect) {
+            await this.onConnect();
+          }
           this.connectPromise = null;
+          settled = true;
           resolve();
         } catch (err: any) {
           this.connectPromise = null;
-          reject(err instanceof Error ? err : new Error('Redis auth failed'));
+          coordLogger.error('coordination.redis.connect_failed', {
+            error: serializeError(err),
+          });
+          if (!settled) {
+            settled = true;
+            reject(err instanceof Error ? err : new Error('Redis connect failed'));
+          }
         }
       });
     });
@@ -219,7 +279,7 @@ class MinimalRedisConnection {
     return this.connectPromise;
   }
 
-  private rawSend(args: (string | number)[]): Promise<any> {
+  rawSend(args: (string | number)[]): Promise<any> {
     return new Promise((resolve, reject) => {
       if (!this.socket || this.socket.destroyed) {
         reject(new Error('Redis socket not connected'));
@@ -237,9 +297,7 @@ class MinimalRedisConnection {
 
   async subscribeChannel(channel: string): Promise<void> {
     await this.ensureConnected();
-    if (this.socket && !this.socket.destroyed) {
-      this.socket.write(encodeRespCommand(['SUBSCRIBE', channel]));
-    }
+    await this.rawSend(['SUBSCRIBE', channel]);
   }
 
   async close(): Promise<void> {
@@ -254,35 +312,96 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
   private cmdClient: MinimalRedisConnection;
   private subClient: MinimalRedisConnection;
   private subs = new Map<string, Set<(payload: any) => void>>();
+  private activeSocketSubs = new Set<string>();
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private closed = false;
 
   constructor(redisUrl: string) {
     this.cmdClient = new MinimalRedisConnection(redisUrl);
-    this.subClient = new MinimalRedisConnection(redisUrl, (msg) => {
-      const channel = msg[1];
-      const raw = msg[2];
-      const listeners = this.subs.get(channel);
-      if (!listeners) return;
-      let parsed: unknown = raw;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        // keep string
-      }
-      for (const fn of listeners) {
+    this.subClient = new MinimalRedisConnection(
+      redisUrl,
+      (msg) => {
+        const channel = msg[1];
+        const raw = msg[2];
+        const listeners = this.subs.get(channel);
+        if (!listeners) return;
+        let parsed: unknown = raw;
         try {
-          fn(parsed);
-        } catch {
-          // Isolate handler error
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          coordLogger.debug('coordination.redis.pubsub_non_json', {
+            channel,
+            error: serializeError(err),
+          });
+        }
+        for (const fn of listeners) {
+          try {
+            fn(parsed);
+          } catch (err) {
+            coordLogger.warn('coordination.redis.subscriber_error', {
+              channel,
+              error: serializeError(err),
+            });
+          }
+        }
+      },
+      async () => {
+        for (const channel of Array.from(this.subs.keys())) {
+          if (this.activeSocketSubs.has(channel)) continue;
+          this.activeSocketSubs.add(channel);
+          try {
+            await this.subClient.rawSend(['SUBSCRIBE', channel]);
+          } catch (err) {
+            this.activeSocketSubs.delete(channel);
+            throw err;
+          }
+        }
+      },
+      () => {
+        this.activeSocketSubs.clear();
+        if (!this.closed && this.subs.size > 0 && !this.reconnectTimer) {
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            if (this.closed || this.subs.size === 0) return;
+            void this.subClient.connect().catch((err) => {
+              coordLogger.warn('coordination.redis.reconnect_failed', {
+                error: serializeError(err),
+              });
+            });
+          }, 250);
+          this.reconnectTimer.unref?.();
         }
       }
-    });
+    );
+  }
+
+  private async ensureSubChannel(channel: string): Promise<void> {
+    await this.subClient.connect();
+    if (!this.subs.has(channel) || this.activeSocketSubs.has(channel)) return;
+    this.activeSocketSubs.add(channel);
+    try {
+      await this.subClient.rawSend(['SUBSCRIBE', channel]);
+    } catch (err) {
+      this.activeSocketSubs.delete(channel);
+      throw err;
+    }
   }
 
   async consumeNonce(key: string, ttlMs: number): Promise<boolean> {
     try {
-      const res = await this.cmdClient.command(['SET', `nonce:${key}`, '1', 'PX', Math.max(1000, ttlMs), 'NX']);
+      const res = await this.cmdClient.command([
+        'SET',
+        `nonce:${key}`,
+        '1',
+        'PX',
+        Math.max(1000, ttlMs),
+        'NX',
+      ]);
       return res === 'OK';
-    } catch {
+    } catch (err) {
+      coordLogger.warn('coordination.redis.consume_nonce_fallback', {
+        error: serializeError(err),
+      });
       return this.fallback.consumeNonce(key, ttlMs);
     }
   }
@@ -295,7 +414,10 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
         await this.cmdClient.command(['PEXPIRE', redisKey, Math.max(1000, windowMs)]);
       }
       return count;
-    } catch {
+    } catch (err) {
+      coordLogger.warn('coordination.redis.increment_window_fallback', {
+        error: serializeError(err),
+      });
       return this.fallback.incrementWindow(key, windowMs);
     }
   }
@@ -303,7 +425,11 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
   async publish(channel: string, payload: unknown): Promise<void> {
     try {
       await this.cmdClient.command(['PUBLISH', channel, JSON.stringify(payload)]);
-    } catch {
+    } catch (err) {
+      coordLogger.warn('coordination.redis.publish_fallback', {
+        channel,
+        error: serializeError(err),
+      });
       await this.fallback.publish(channel, payload);
     }
   }
@@ -317,17 +443,33 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
     }
     set.add(handler);
     if (isNewChannel) {
-      void this.subClient.subscribeChannel(channel).catch(() => {});
+      void this.ensureSubChannel(channel).catch((err) => {
+        coordLogger.warn('coordination.redis.subscribe_failed', {
+          channel,
+          error: serializeError(err),
+        });
+      });
     }
     const unsubFallback = this.fallback.subscribe(channel, handler);
     return () => {
       unsubFallback();
       set?.delete(handler);
-      if (set && set.size === 0) this.subs.delete(channel);
+      if (set && set.size === 0) {
+        this.subs.delete(channel);
+        if (this.activeSocketSubs.delete(channel) && this.subClient.isConnected()) {
+          void this.subClient.rawSend(['UNSUBSCRIBE', channel]).catch(() => {});
+        }
+      }
     };
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.activeSocketSubs.clear();
     await Promise.all([this.cmdClient.close(), this.subClient.close(), this.fallback.close()]);
   }
 }
@@ -341,7 +483,11 @@ export function getCoordinationAdapter(): CoordinationAdapter {
     return activeAdapter;
   }
   if (activeAdapter) {
-    void activeAdapter.close().catch(() => {});
+    void activeAdapter.close().catch((err) => {
+      coordLogger.warn('coordination.adapter_close_failed', {
+        error: serializeError(err),
+      });
+    });
   }
   activeUrl = configuredUrl;
   activeAdapter = configuredUrl
@@ -356,4 +502,8 @@ export async function resetCoordinationAdapter(): Promise<void> {
     activeAdapter = null;
     activeUrl = undefined;
   }
+}
+
+export async function closeCoordinationAdapter(): Promise<void> {
+  await resetCoordinationAdapter();
 }

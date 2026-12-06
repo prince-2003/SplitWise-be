@@ -1,4 +1,5 @@
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'crypto';
+import { logger, serializeError } from '@/utils/logger';
 
 /** Constant-time UTF-8 string comparison. */
 export function safeStringEqual(a: string, b: string): boolean {
@@ -45,7 +46,8 @@ export function validatePublicKeyJwk(publicKeyJwk: Record<string, any>) {
   };
   try {
     createPublicKey({ key: safeJwk as any, format: 'jwk' });
-  } catch {
+  } catch (err) {
+    logger.debug('crypto.invalid_jwk_curve', { error: serializeError(err) });
     throw new Error('Invalid ECDSA P-256 curve point.');
   }
   return { safeJwk, kid: computeKid(safeJwk) };
@@ -69,7 +71,8 @@ export function verifyEcdsaSignature(
       { key: keyObj, dsaEncoding: 'ieee-p1363' },
       sigBuf
     );
-  } catch {
+  } catch (err) {
+    logger.debug('crypto.signature_verify_exception', { error: serializeError(err) });
     return false;
   }
 }

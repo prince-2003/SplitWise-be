@@ -1,6 +1,12 @@
+import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Person } from '@/models/user';
 import { computeKid, sha256Hex, validatePublicKeyJwk, verifyEcdsaSignature } from '@/utils/crypto';
 import { AppError, BadRequestError } from '@/utils/errors';
+import { logger, serializeError } from '@/utils/logger';
+import { notifyDeviceRevoked } from '@/ws/deviceAuthWs';
+
+const deviceKeyLogger = logger.child({ component: 'deviceKeys' });
+const REVOCATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const MAX_DEVICES = 5;
 
@@ -12,10 +18,20 @@ export interface StoredDeviceKey {
   trustedForAccount?: boolean;
 }
 
+export interface DeviceRevocationTarget {
+  kid: string;
+  jwk?: Record<string, any> | null;
+  removeFromPerson?: boolean;
+  reason?: string;
+}
+
 export function parsePublicKeyJwk(publicKeyJwk: Record<string, any>) {
   try {
     return validatePublicKeyJwk(publicKeyJwk);
   } catch (err) {
+    deviceKeyLogger.warn('device_key.invalid_jwk', {
+      error: serializeError(err),
+    });
     if (err instanceof AppError) throw err;
     throw new BadRequestError(
       err instanceof Error ? err.message : 'Invalid ECDSA P-256 publicKeyJwk.'
@@ -68,16 +84,25 @@ export async function upsertPersonPublicKey(
 
   const keys = Array.isArray(person.publicKeys) ? [...person.publicKeys] : [];
   const idx = keys.findIndex((k: any) => k?.kid === entry.kid);
+  let evictedCount = 0;
   if (idx >= 0) {
     keys[idx] = { ...keys[idx], ...entry };
   } else {
     keys.push(entry);
     while (keys.length > MAX_DEVICES) {
       keys.shift();
+      evictedCount += 1;
     }
   }
 
   await Person.updateOne({ _id: personId }, { $set: { publicKeys: keys } });
+  deviceKeyLogger.debug('device_key.person_upserted', {
+    personId,
+    kid: entry.kid,
+    replaced: idx >= 0,
+    evictedCount,
+    totalKeys: keys.length,
+  });
 }
 
 /**
@@ -105,7 +130,52 @@ export async function removePersonPublicKey(
 
   if (filtered.length !== person.publicKeys.length) {
     await Person.updateOne({ _id: personId }, { $set: { publicKeys: filtered } });
+    deviceKeyLogger.debug('device_key.person_removed', {
+      personId,
+      kid,
+      remainingKeys: filtered.length,
+    });
   }
 
   return removedJwk;
+}
+
+/**
+ * Records pending device revocation notices (for offline WS reconnect delivery)
+ * and emits real-time `device:revoked` notifications via `@/ws/deviceAuthWs`.
+ */
+export async function recordDeviceRevocationsAndNotify(
+  personId: string,
+  targets: DeviceRevocationTarget[]
+): Promise<void> {
+  for (const target of targets) {
+    let revJwk = target.jwk ?? null;
+    if (target.removeFromPerson) {
+      const removedPersonJwk = await removePersonPublicKey(personId, target.kid);
+      if (removedPersonJwk) {
+        revJwk = removedPersonJwk;
+      }
+    }
+
+    let requestId: string | undefined;
+    if (revJwk) {
+      const revDoc = await DeviceAuthRequest.create({
+        person: personId,
+        kind: 'revocation',
+        kid: target.kid,
+        publicKeyJwk: revJwk,
+        status: 'pending',
+        expiresAt: new Date(Date.now() + REVOCATION_TTL_MS),
+      });
+      requestId = (revDoc._id as any).toString();
+    }
+
+    deviceKeyLogger.warn('device_key.revoked', {
+      personId,
+      kid: target.kid,
+      hasRevocationRecord: Boolean(requestId),
+      reason: target.reason || 'revoked',
+    });
+    notifyDeviceRevoked(personId, target.kid, requestId);
+  }
 }

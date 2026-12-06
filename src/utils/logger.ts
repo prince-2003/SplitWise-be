@@ -1,0 +1,208 @@
+import { AsyncLocalStorage } from "async_hooks";
+
+export type LogLevel = "debug" | "info" | "warn" | "error" | "silent";
+
+export interface TraceContext {
+  traceId?: string;
+  requestId?: string;
+  connectionId?: string;
+  personId?: string;
+  kid?: string;
+  groupId?: string;
+  method?: string;
+  path?: string;
+  [key: string]: unknown;
+}
+
+const LEVEL_PRIORITY: Record<LogLevel, number> = {
+  debug: 10,
+  info: 20,
+  warn: 30,
+  error: 40,
+  silent: 50,
+};
+
+const SENSITIVE_KEY_EXACT = new Set([
+  "groupsecret",
+  "claimtoken",
+  "claimtokens",
+  "linktoken",
+  "polltoken",
+  "accountlinktoken",
+  "recoverycode",
+  "recoverycodes",
+  "authorization",
+  "x-group-secret",
+  "x-poll-token",
+  "x-signature",
+  "password",
+  "signature",
+  "code",
+  "token",
+  "secret",
+]);
+
+const traceStorage = new AsyncLocalStorage<TraceContext>();
+
+export function getLogLevel(): LogLevel {
+  const raw = process.env.LOG_LEVEL?.trim().toLowerCase();
+  if (
+    raw === "debug" ||
+    raw === "info" ||
+    raw === "warn" ||
+    raw === "error" ||
+    raw === "silent"
+  ) {
+    return raw;
+  }
+  const isTestEnv =
+    process.env.NODE_ENV === "test" ||
+    process.execArgv.some((arg) => arg.includes("test")) ||
+    process.argv.some((arg) => arg.includes("test"));
+  return isTestEnv ? "warn" : "info";
+}
+
+export function runWithTraceContext<T>(ctx: TraceContext, fn: () => T): T {
+  const parent = traceStorage.getStore();
+  return traceStorage.run({ ...(parent || {}), ...ctx }, fn);
+}
+
+export function getTraceContext(): TraceContext | undefined {
+  return traceStorage.getStore();
+}
+
+export function updateTraceContext(patch: Partial<TraceContext>): void {
+  const current = traceStorage.getStore();
+  if (!current) return;
+  Object.assign(current, patch);
+}
+
+export function serializeError(error: unknown): Record<string, unknown> {
+  if (error instanceof Error) {
+    const out: Record<string, unknown> = {
+      name: error.name,
+      message: error.message,
+      ...(error.stack ? { stack: error.stack } : {}),
+    };
+    const extra = error as unknown as Record<string, unknown>;
+    if (extra.statusCode !== undefined) out.statusCode = extra.statusCode;
+    if (extra.code !== undefined) out.code = extra.code;
+    if (Array.isArray(extra.errorLabels)) out.errorLabels = extra.errorLabels;
+    return out;
+  }
+  if (typeof error === "object" && error !== null) {
+    return redactSensitive(error) as Record<string, unknown>;
+  }
+  return { value: String(error) };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function shouldRedactKey(key: string, parentJwkLike: boolean): boolean {
+  const lower = key.toLowerCase();
+  if (SENSITIVE_KEY_EXACT.has(lower)) return true;
+  if (parentJwkLike && lower === "d") return true;
+  return (
+    lower.endsWith("secret") ||
+    lower.endsWith("token") ||
+    lower.endsWith("signature") ||
+    lower.endsWith("password")
+  );
+}
+
+export function redactSensitive<T = unknown>(
+  value: T,
+  seen = new WeakSet<object>(),
+  parentKey?: string,
+  depth = 0
+): T {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (depth > 8) return "[MaxDepth]" as T;
+  if (seen.has(value)) return "[Circular]" as T;
+  seen.add(value);
+
+  if (value instanceof Date) {
+    return value.toISOString() as T;
+  }
+  if (value instanceof Error) {
+    return serializeError(value) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitive(item, seen, parentKey, depth + 1)) as T;
+  }
+  if (!isPlainRecord(value)) {
+    return String(value) as T;
+  }
+
+  const jwkLike =
+    Boolean(parentKey && parentKey.toLowerCase().includes("jwk")) ||
+    (typeof value.kty === "string" && typeof value.crv === "string");
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    const isPresenceFlag = k.startsWith("has") && typeof v === "boolean";
+    if (!isPresenceFlag && shouldRedactKey(k, jwkLike)) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = redactSensitive(v, seen, k, depth + 1);
+    }
+  }
+  return out as T;
+}
+
+function emitLog(
+  level: Exclude<LogLevel, "silent">,
+  msg: string,
+  bindings?: Record<string, unknown>,
+  meta?: Record<string, unknown>
+): void {
+  const threshold = getLogLevel();
+  if (LEVEL_PRIORITY[level] < LEVEL_PRIORITY[threshold]) {
+    return;
+  }
+
+  const ctx = traceStorage.getStore();
+  const payload: Record<string, unknown> = {
+    timestamp: new Date().toISOString(),
+    level,
+    msg,
+    ...(ctx ? (redactSensitive(ctx) as Record<string, unknown>) : {}),
+    ...(bindings ? (redactSensitive(bindings) as Record<string, unknown>) : {}),
+    ...(meta ? (redactSensitive(meta) as Record<string, unknown>) : {}),
+  };
+
+  const line = `${JSON.stringify(payload)}\n`;
+  if (level === "error" || level === "warn") {
+    process.stderr.write(line);
+  } else {
+    process.stdout.write(line);
+  }
+}
+
+export interface Logger {
+  debug(msg: string, meta?: Record<string, unknown>): void;
+  info(msg: string, meta?: Record<string, unknown>): void;
+  warn(msg: string, meta?: Record<string, unknown>): void;
+  error(msg: string, meta?: Record<string, unknown>): void;
+  child(bindings: Record<string, unknown>): Logger;
+}
+
+export function createLogger(bindings?: Record<string, unknown>): Logger {
+  return {
+    debug: (msg, meta) => emitLog("debug", msg, bindings, meta),
+    info: (msg, meta) => emitLog("info", msg, bindings, meta),
+    warn: (msg, meta) => emitLog("warn", msg, bindings, meta),
+    error: (msg, meta) => emitLog("error", msg, bindings, meta),
+    child: (extra) => createLogger({ ...(bindings || {}), ...extra }),
+  };
+}
+
+export const logger = createLogger();

@@ -3,6 +3,7 @@ import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import {
   authenticateAccountDevice,
+  enforceIdempotency,
   requireTrustedDevice,
 } from '@/middleware/auth';
 import { validateBody } from '@/middleware/validate';
@@ -11,13 +12,17 @@ import {
   getRecoveryCodesStatus,
   recoverWithCode,
 } from '@/services/recoveryCodes';
-import { sendErrorResponse, UnauthorizedError } from '@/utils/errors';
+import { getAuthenticatedActor, getAuthenticatedPersonId } from '@/routers/helpers';
+import { getCoordinationAdapter } from '@/utils/coordination';
+import { sendErrorResponse, TooManyRequestsError } from '@/utils/errors';
+import { createCoordinationRateLimitStore } from '@/utils/rateLimitStore';
 
 const recoveryAttemptLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 10,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
+  store: createCoordinationRateLimitStore('recovery-attempt'),
   message: { message: 'Too many recovery attempts, please try again later.' },
 });
 
@@ -29,22 +34,6 @@ const recoverWithCodeSchema = z.object({
     .refine((val) => val !== undefined, { message: 'publicKeyJwk is required.' }),
   deviceLabel: z.string().trim().max(80).optional(),
 });
-
-function getAuthenticatedPersonId(res: Response): string {
-  const personId: string | undefined =
-    res.locals.auth?.personId ?? res.locals.verifiedPersonId;
-  if (!personId) {
-    throw new UnauthorizedError('Authentication required.');
-  }
-  return personId;
-}
-
-function getAuthenticatedActor(res: Response) {
-  return {
-    personId: res.locals.auth?.personId ?? res.locals.verifiedPersonId,
-    kid: res.locals.auth?.kid ?? res.locals.verifiedKeyKid,
-  };
-}
 
 const recoveryCodesRouter = Router();
 
@@ -67,6 +56,7 @@ recoveryCodesRouter.post(
   '/generate',
   authenticateAccountDevice,
   requireTrustedDevice,
+  enforceIdempotency,
   async (_req: Request, res: Response) => {
     try {
       const personId = getAuthenticatedPersonId(res);
@@ -87,6 +77,16 @@ recoveryCodesRouter.post(
   validateBody(recoverWithCodeSchema),
   async (req: Request, res: Response) => {
     try {
+      const normalizedEmail = req.body.email.trim().toLowerCase();
+      const emailAttempts = await getCoordinationAdapter().incrementWindow(
+        `recovery:email:${normalizedEmail}`,
+        15 * 60 * 1000
+      );
+      if (emailAttempts > 8) {
+        throw new TooManyRequestsError(
+          'Too many recovery attempts for this account, please try again later.'
+        );
+      }
       const result = await recoverWithCode(req.body);
       return res.status(200).json(result);
     } catch (error) {
