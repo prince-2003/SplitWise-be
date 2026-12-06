@@ -7,10 +7,80 @@ import {
   randomBytes,
   sign,
 } from 'crypto';
+import dns from 'dns';
+import net from 'net';
 import { Person } from '@/models/user';
 import { logger, serializeError } from '@/utils/logger';
 
 const pushLogger = logger.child({ component: 'webPush' });
+
+function isBlockedPushIp(ip: string): boolean {
+  const clean = ip.trim().toLowerCase().replace(/^::ffff:/, '');
+  const version = net.isIP(clean);
+  if (version === 4) {
+    const parts = clean.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && (b === 168 || b === 0)) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmark
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (version === 6) {
+    if (clean === '::' || clean === '::1') return true;
+    if (clean.startsWith('fc') || clean.startsWith('fd')) return true; // ULA
+    if (clean.startsWith('fe8') || clean.startsWith('fe9') || clean.startsWith('fea') || clean.startsWith('feb')) {
+      return true; // fe80::/10 link-local
+    }
+    if (clean.startsWith('ff')) return true; // multicast
+    return false;
+  }
+  return true;
+}
+
+export function isValidPushEndpointUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:') return false;
+    if (url.username || url.password) return false;
+    if (url.port && url.port !== '443') return false;
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || !host.includes('.')) return false;
+    if (net.isIP(host) !== 0) return false;
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.endsWith('.localdomain')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function assertPushEndpointResolvesPublicly(endpoint: string): Promise<void> {
+  if (!isValidPushEndpointUrl(endpoint)) {
+    throw new Error('Blocked unsafe push endpoint URL.');
+  }
+  const hostname = new URL(endpoint).hostname;
+  const records = await dns.promises.lookup(hostname, { all: true });
+  if (!records || records.length === 0) {
+    throw new Error('Push endpoint DNS resolution failed.');
+  }
+  for (const r of records) {
+    if (isBlockedPushIp(r.address)) {
+      throw new Error('Push endpoint resolves to a non-public network address.');
+    }
+  }
+}
 
 export interface VapidConfig {
   enabled: boolean;
@@ -40,10 +110,13 @@ export const webPushTransport = {
     endpoint: string,
     requestInit: { headers: Record<string, string>; body: Uint8Array }
   ): Promise<{ status: number }> => {
+    await assertPushEndpointResolvesPublicly(endpoint);
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: requestInit.headers,
       body: Buffer.from(requestInit.body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
     });
     return { status: res.status };
   },

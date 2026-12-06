@@ -575,6 +575,52 @@ export const deleteMyAccount = async (
         }
 
         await group.save({ session });
+      } else {
+        // Unsettled group retains the anonymized member in `members` for ledger integrity,
+        // but must still release owner/kittyHolder and rotate groupSecret cleanly.
+        let modifiedUnsettled = false;
+        if (group.kittyHolder?.toString() === personId) {
+          group.kittyHolder = null;
+          modifiedUnsettled = true;
+        }
+        if (group.owner?.toString() === personId) {
+          const remainingMembers = group.members.filter(
+            (m) => m.toString() !== personId
+          );
+          if (remainingMembers.length > 0) {
+            const remainingIds = remainingMembers.map((m) => m.toString());
+            const [balDocs, personDocs] = await Promise.all([
+              Balance.find({ group: gid, person: { $in: remainingIds } })
+                .select('person publicKeys')
+                .session(session)
+                .lean(),
+              Person.find({ _id: { $in: remainingIds } })
+                .select('_id publicKeys')
+                .session(session)
+                .lean(),
+            ]);
+            const verifiedSet = new Set<string>();
+            for (const b of balDocs) {
+              if (Array.isArray(b.publicKeys) && b.publicKeys.length > 0) {
+                verifiedSet.add(b.person.toString());
+              }
+            }
+            for (const p of personDocs) {
+              if (Array.isArray(p.publicKeys) && p.publicKeys.length > 0) {
+                verifiedSet.add(p._id.toString());
+              }
+            }
+            group.owner =
+              remainingMembers.find((m) => verifiedSet.has(m.toString())) ??
+              remainingMembers[0];
+            modifiedUnsettled = true;
+          }
+        }
+        group.groupSecret = randomUUID();
+        modifiedUnsettled = true;
+        if (modifiedUnsettled) {
+          await group.save({ session });
+        }
       }
     }
 

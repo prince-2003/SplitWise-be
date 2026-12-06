@@ -41,7 +41,14 @@ function computeInitialDueDate(
   explicitDate?: string | Date
 ): Date {
   if (explicitDate !== undefined && explicitDate !== null && explicitDate !== '') {
-    const parsed = explicitDate instanceof Date ? explicitDate : new Date(explicitDate);
+    let parsed: Date;
+    if (explicitDate instanceof Date) {
+      parsed = explicitDate;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(explicitDate.trim())) {
+      parsed = new Date(`${explicitDate.trim()}T12:00:00.000Z`);
+    } else {
+      parsed = new Date(explicitDate);
+    }
     if (Number.isNaN(parsed.getTime())) {
       throw new BadRequestError('Invalid nextDueDate.');
     }

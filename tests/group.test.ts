@@ -489,6 +489,9 @@ describe('services/group & controllers/group', () => {
     assert.equal(resRecDeny.statusCode, 403);
 
     // Owner issues recovery link -> trusted = false
+    t.mock.method(Person, 'findById', () =>
+      createQueryMock({ _id: memberId, name: 'Member', email: 'm@example.com' })
+    );
     let updatedLinkFields: any;
     t.mock.method(Balance, 'findOneAndUpdate', async (_filter: any, update: any) => {
       updatedLinkFields = update.$set;

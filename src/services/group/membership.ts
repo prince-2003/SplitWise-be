@@ -454,6 +454,9 @@ export const kickMember = async (
     group.members = group.members.filter(
       (m) => m.toString() !== targetPersonId
     );
+    if (group.kittyHolder?.toString() === targetPersonId) {
+      group.kittyHolder = null;
+    }
     // Rotate groupSecret so the removed member immediately loses read and enrollment access
     group.groupSecret = randomUUID();
     await group.save({ session });
@@ -530,6 +533,9 @@ export const leaveGroup = async (
     }
 
     group.members = group.members.filter((m) => m.toString() !== personId);
+    if (group.kittyHolder?.toString() === personId) {
+      group.kittyHolder = null;
+    }
     group.groupSecret = randomUUID();
     await group.save({ session });
 

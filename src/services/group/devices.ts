@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { Group } from "@/models/group";
+import { Person } from "@/models/user";
 import { computeKid, generateToken } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
 import {
@@ -12,7 +13,7 @@ import {
   recordDeviceRevocations,
   upsertPersonPublicKey,
 } from "@/utils/deviceKeys";
-import { ForbiddenError, NotFoundError } from "@/utils/errors";
+import { BadRequestError, ForbiddenError, NotFoundError } from "@/utils/errors";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { groupLogger } from "./shared";
 
@@ -341,6 +342,11 @@ export const createMemberRecoveryToken = async (
   const isMember = group.members.some((m) => m.toString() === targetPersonId);
   if (!isMember) {
     throw new NotFoundError("Target person is not a member of this group.");
+  }
+
+  const targetPerson = await Person.findById(targetPersonId).select("email name").lean();
+  if (!targetPerson || targetPerson.email.endsWith("@deleted.local")) {
+    throw new BadRequestError("Cannot create a recovery link for a deleted account.");
   }
 
   groupLogger.info("group.member_recovery_token_created", {

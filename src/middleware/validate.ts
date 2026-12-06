@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { z, ZodSchema } from 'zod';
 import mongoose from 'mongoose';
+import { isValidPushEndpointUrl } from '@/utils/webPush';
 import {
   EXPENSE_CATEGORIES,
   EXPENSE_KINDS,
@@ -245,7 +246,10 @@ export const pushSubscribeSchema = z.object({
     .trim()
     .url('Valid push endpoint URL is required.')
     .max(2048)
-    .refine((val) => val.startsWith('https://'), 'Push endpoint must use HTTPS.'),
+    .refine(
+      (val) => isValidPushEndpointUrl(val),
+      'Push endpoint must be a valid public HTTPS URL.'
+    ),
   keys: z.object({
     p256dh: z.string().trim().min(16, 'Valid p256dh key is required.').max(512),
     auth: z.string().trim().min(8, 'Valid auth key is required.').max(256),

@@ -16,7 +16,11 @@ export const formatSafeGroup = (group: any) => ({
   members: Array.isArray(group.members)
     ? group.members.map((m: any) =>
         m && typeof m === "object" && "_id" in m
-          ? { _id: m._id, name: m.name, ...(m.upiId ? { upiId: m.upiId } : {}) }
+          ? {
+              _id: m._id,
+              name: m.name,
+              ...(m.upiId !== undefined ? { upiId: m.upiId } : {}),
+            }
           : { _id: m }
       )
     : [],

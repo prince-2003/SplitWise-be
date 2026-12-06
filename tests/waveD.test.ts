@@ -340,6 +340,32 @@ describe('Wave D backend deliverables', () => {
         assert.equal(subRes.json.subscribed, true);
       }
 
+      // SSRF endpoints must be rejected at subscription validation
+      for (const unsafeEndpoint of [
+        'http://push.example.test/sub',
+        'https://127.0.0.1/hook',
+        'https://localhost/hook',
+        'https://169.254.169.254/latest/meta-data',
+        'https://[::1]/hook',
+        'https://user:pass@push.example.test/sub',
+        'https://push.example.test:8443/sub',
+      ]) {
+        const unsafeRes = await signedFetch(
+          baseUrl,
+          'POST',
+          '/users/me/push-subscribe',
+          { personId: bobId, keyPair: bobKp },
+          {
+            endpoint: unsafeEndpoint,
+            keys: {
+              p256dh: receiverPub,
+              auth: receiverAuth.toString('base64url'),
+            },
+          }
+        );
+        assert.equal(unsafeRes.status, 400, `Expected 400 for ${unsafeEndpoint}`);
+      }
+
       // Person default projection must NEVER expose pushSubscriptions
       const bobPublicRead = await Person.findById(bobId).lean();
       assert.equal((bobPublicRead as any).pushSubscriptions, undefined);
@@ -1157,6 +1183,9 @@ describe('Wave D backend deliverables', () => {
         );
         const settlements = await getSettlements(unsettledGroupId);
         assert.equal(settlements.length, 2);
+
+        const unsettledGrpAfter = await Group.findById(unsettledGroupId).lean();
+        assert.equal(unsettledGrpAfter!.owner!.toString(), bobId);
 
         // Settled group: Alice removed, Bob (verified) promoted to owner, groupSecret rotated
         const settledGrpAfter = await Group.findById(settledGroupId)
