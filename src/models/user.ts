@@ -24,9 +24,21 @@ export interface IPersonRecoveryCode {
   usedAt: Date | null;
 }
 
+export interface IPushSubscription {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  kid?: string | null;
+  deviceLabel?: string;
+  createdAt: Date;
+}
+
 export interface IPerson extends Document {
   email: string;
   name: string;
+  upiId?: string | null;
   /** Account-trusted ECDSA P-256 public keys (max 5). */
   publicKeys?: IPersonPublicKey[];
   /** Registered WebAuthn passkeys (max 10). */
@@ -34,6 +46,8 @@ export interface IPerson extends Document {
   /** Hashed one-time backup recovery codes (8 per set). */
   recoveryCodes?: IPersonRecoveryCode[];
   recoveryCodesGeneratedAt?: Date | null;
+  /** Privacy-safe Web Push subscriptions (max 5, select: false). */
+  pushSubscriptions?: IPushSubscription[];
 }
 
 const passkeySchema = new Schema<IPersonPasskey>({
@@ -53,6 +67,17 @@ const recoveryCodeSchema = new Schema<IPersonRecoveryCode>({
   usedAt: { type: Date, default: null },
 }, { _id: false });
 
+const pushSubscriptionSchema = new Schema<IPushSubscription>({
+  endpoint: { type: String, required: true },
+  keys: {
+    p256dh: { type: String, required: true },
+    auth: { type: String, required: true },
+  },
+  kid: { type: String, default: null },
+  deviceLabel: { type: String, trim: true, maxlength: 80 },
+  createdAt: { type: Date, default: Date.now },
+}, { _id: false });
+
 const personSchema = new Schema<IPerson>({
   email: {
     type: String,
@@ -66,6 +91,12 @@ const personSchema = new Schema<IPerson>({
     type: String,
     required: [true, 'Name is required.'],
     trim: true
+  },
+  upiId: {
+    type: String,
+    trim: true,
+    maxlength: 100,
+    default: null
   },
   publicKeys: {
     type: [Schema.Types.Mixed],
@@ -82,6 +113,11 @@ const personSchema = new Schema<IPerson>({
   recoveryCodesGeneratedAt: {
     type: Date,
     default: null
+  },
+  pushSubscriptions: {
+    type: [pushSubscriptionSchema],
+    default: [],
+    select: false
   }
 }, {
   timestamps: true

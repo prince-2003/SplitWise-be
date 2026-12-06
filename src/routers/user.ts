@@ -1,6 +1,14 @@
 import {
   createPersonHandler,
+  deleteMyAccountHandler,
+  exportMyDataHandler,
   getMyGroupsHandler,
+  getVapidKeyHandler,
+  listMyNudgesHandler,
+  markNudgeReadHandler,
+  subscribePushHandler,
+  unsubscribePushHandler,
+  updateMyUpiHandler,
 } from '@/controllers/user';
 import {
   completeAccountLinkHandler,
@@ -22,9 +30,13 @@ import {
 import {
   accountLinkCompleteSchema,
   createUserSchema,
+  deleteAccountSchema,
   deviceAuthRequestSchema,
+  pushSubscribeSchema,
+  pushUnsubscribeSchema,
   respondDeviceApprovalSchema,
   unlockInvitedSchema,
+  updateUpiSchema,
   validateBody,
   validateObjectIdParams,
 } from '@/middleware/validate';
@@ -39,6 +51,69 @@ userRouter.get(
   '/me/groups',
   authenticateAccountDevice,
   getMyGroupsHandler
+);
+
+userRouter.patch(
+  '/me/upi',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(updateUpiSchema),
+  enforceIdempotency,
+  updateMyUpiHandler
+);
+
+// In-App Nudge Inbox & VAPID Web Push
+userRouter.get(
+  '/me/nudges',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  listMyNudgesHandler
+);
+
+userRouter.patch(
+  '/me/nudges/:nudgeId/read',
+  validateObjectIdParams('nudgeId'),
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  enforceIdempotency,
+  markNudgeReadHandler
+);
+
+userRouter.get('/push/vapid-key', getVapidKeyHandler);
+
+userRouter.post(
+  '/me/push-subscribe',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(pushSubscribeSchema),
+  enforceIdempotency,
+  subscribePushHandler
+);
+
+userRouter.delete(
+  '/me/push-subscribe',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(pushUnsubscribeSchema),
+  enforceIdempotency,
+  unsubscribePushHandler
+);
+
+// GDPR Data Export & Account Anonymization Deletion
+userRouter.get(
+  '/me/export',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  exportMyDataHandler
+);
+
+userRouter.delete(
+  '/me',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(deleteAccountSchema),
+  enforceIdempotency,
+  deleteMyAccountHandler
 );
 
 // Account-level device sign-in approval & account-link completion

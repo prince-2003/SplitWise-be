@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Person } from '@/models/user';
 import { computeKid, sha256Hex, validatePublicKeyJwk, verifyEcdsaSignature } from '@/utils/crypto';
@@ -77,9 +78,12 @@ export function extractKidInfo(entry: any): { canonicalKid?: string; legacyKid?:
  */
 export async function upsertPersonPublicKey(
   personId: string,
-  entry: { kid: string; jwk: Record<string, any>; label: string; addedAt: Date | string }
+  entry: { kid: string; jwk: Record<string, any>; label: string; addedAt: Date | string },
+  session?: mongoose.ClientSession
 ): Promise<void> {
-  const person = await Person.findById(personId).select('publicKeys').lean();
+  const query = Person.findById(personId).select('publicKeys');
+  if (session) query.session(session);
+  const person = await query.lean();
   if (!person) return;
 
   const keys = Array.isArray(person.publicKeys) ? [...person.publicKeys] : [];
@@ -95,7 +99,11 @@ export async function upsertPersonPublicKey(
     }
   }
 
-  await Person.updateOne({ _id: personId }, { $set: { publicKeys: keys } });
+  await Person.updateOne(
+    { _id: personId },
+    { $set: { publicKeys: keys } },
+    session ? { session } : undefined
+  );
   deviceKeyLogger.debug('device_key.person_upserted', {
     personId,
     kid: entry.kid,
@@ -111,9 +119,12 @@ export async function upsertPersonPublicKey(
  */
 export async function removePersonPublicKey(
   personId: string,
-  kid: string
+  kid: string,
+  session?: mongoose.ClientSession
 ): Promise<Record<string, any> | null> {
-  const person = await Person.findById(personId).select('publicKeys').lean();
+  const query = Person.findById(personId).select('publicKeys');
+  if (session) query.session(session);
+  const person = await query.lean();
   if (!person || !Array.isArray(person.publicKeys) || person.publicKeys.length === 0) {
     return null;
   }
@@ -129,7 +140,11 @@ export async function removePersonPublicKey(
   });
 
   if (filtered.length !== person.publicKeys.length) {
-    await Person.updateOne({ _id: personId }, { $set: { publicKeys: filtered } });
+    await Person.updateOne(
+      { _id: personId },
+      { $set: { publicKeys: filtered } },
+      session ? { session } : undefined
+    );
     deviceKeyLogger.debug('device_key.person_removed', {
       personId,
       kid,
@@ -140,6 +155,77 @@ export async function removePersonPublicKey(
   return removedJwk;
 }
 
+export interface DeviceRevocationNotification {
+  kid: string;
+  requestId?: string;
+  hasRevocationRecord: boolean;
+  reason: string;
+}
+
+/**
+ * Records pending device revocation notices in the database (optionally within a transaction)
+ * and returns descriptors so callers can emit `device:revoked` strictly post-commit.
+ */
+export async function recordDeviceRevocations(
+  personId: string,
+  targets: DeviceRevocationTarget[],
+  session?: mongoose.ClientSession
+): Promise<DeviceRevocationNotification[]> {
+  const notifications: DeviceRevocationNotification[] = [];
+  for (const target of targets) {
+    let revJwk = target.jwk ?? null;
+    if (target.removeFromPerson) {
+      const removedPersonJwk = await removePersonPublicKey(personId, target.kid, session);
+      if (removedPersonJwk) {
+        revJwk = removedPersonJwk;
+      }
+    }
+
+    let requestId: string | undefined;
+    if (revJwk) {
+      const revData = {
+        person: personId,
+        kind: 'revocation',
+        kid: target.kid,
+        publicKeyJwk: revJwk,
+        status: 'pending',
+        expiresAt: new Date(Date.now() + REVOCATION_TTL_MS),
+      };
+      const [revDoc] = await DeviceAuthRequest.create(
+        [revData],
+        session ? { session } : undefined
+      );
+      requestId = (revDoc._id as any).toString();
+    }
+
+    notifications.push({
+      kid: target.kid,
+      requestId,
+      hasRevocationRecord: Boolean(requestId),
+      reason: target.reason || 'revoked',
+    });
+  }
+  return notifications;
+}
+
+/**
+ * Emits real-time `device:revoked` notifications via `@/ws/deviceAuthWs` after commit.
+ */
+export function emitDeviceRevocationNotifications(
+  personId: string,
+  notifications: DeviceRevocationNotification[]
+): void {
+  for (const n of notifications) {
+    deviceKeyLogger.warn('device_key.revoked', {
+      personId,
+      kid: n.kid,
+      hasRevocationRecord: n.hasRevocationRecord,
+      reason: n.reason,
+    });
+    notifyDeviceRevoked(personId, n.kid, n.requestId);
+  }
+}
+
 /**
  * Records pending device revocation notices (for offline WS reconnect delivery)
  * and emits real-time `device:revoked` notifications via `@/ws/deviceAuthWs`.
@@ -148,34 +234,6 @@ export async function recordDeviceRevocationsAndNotify(
   personId: string,
   targets: DeviceRevocationTarget[]
 ): Promise<void> {
-  for (const target of targets) {
-    let revJwk = target.jwk ?? null;
-    if (target.removeFromPerson) {
-      const removedPersonJwk = await removePersonPublicKey(personId, target.kid);
-      if (removedPersonJwk) {
-        revJwk = removedPersonJwk;
-      }
-    }
-
-    let requestId: string | undefined;
-    if (revJwk) {
-      const revDoc = await DeviceAuthRequest.create({
-        person: personId,
-        kind: 'revocation',
-        kid: target.kid,
-        publicKeyJwk: revJwk,
-        status: 'pending',
-        expiresAt: new Date(Date.now() + REVOCATION_TTL_MS),
-      });
-      requestId = (revDoc._id as any).toString();
-    }
-
-    deviceKeyLogger.warn('device_key.revoked', {
-      personId,
-      kid: target.kid,
-      hasRevocationRecord: Boolean(requestId),
-      reason: target.reason || 'revoked',
-    });
-    notifyDeviceRevoked(personId, target.kid, requestId);
-  }
+  const notifications = await recordDeviceRevocations(personId, targets);
+  emitDeviceRevocationNotifications(personId, notifications);
 }

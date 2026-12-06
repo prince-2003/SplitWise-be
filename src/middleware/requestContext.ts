@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto";
 import { NextFunction, Request, Response } from "express";
+import { hashIp } from "@/utils/crypto";
 import { sendErrorResponse } from "@/utils/errors";
 import { logger, runWithTraceContext, updateTraceContext } from "@/utils/logger";
 
@@ -59,7 +60,7 @@ export const requestContextMiddleware = (
         const meta: Record<string, unknown> = {
           statusCode: res.statusCode,
           durationMs: Math.round(durationMs * 100) / 100,
-          ip: req.ip,
+          ip: hashIp(req.ip),
         };
 
         if (cleanPath === "/health" && res.statusCode < 400) {
@@ -87,6 +88,9 @@ export const errorHandlerMiddleware = (
   res: Response,
   next: NextFunction
 ): void => {
+  if (typeof res.locals?.releaseIdempotencyLock === "function") {
+    void res.locals.releaseIdempotencyLock();
+  }
   if (res.headersSent) {
     next(error);
     return;

@@ -189,24 +189,21 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       assert.equal(initialGroups.status, 200);
       assert.deepEqual(initialGroups.json, []);
 
-      // 2. Alice creates "Goa Trip" with pre-invited Bob & Carol
-      const createRes = await fetch(`${baseUrl}/groups`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: 'Goa Trip',
-          category: 'trip',
-          members: [
-            { name: 'Alice', email: 'alice@splitr.app' },
-            { name: 'Bob', email: 'bob@splitr.app' },
-            { name: 'Carol', email: 'carol@splitr.app' },
-          ],
-        }),
+      // 2. Alice creates "Goa Trip" with pre-invited Bob & Carol (authenticated + idempotent; Alice key pre-registered)
+      const createRes = await signedFetch(baseUrl, 'POST', '/groups', alice, {
+        name: 'Goa Trip',
+        category: 'trip',
+        members: [
+          { name: 'Alice', email: 'alice@splitr.app' },
+          { name: 'Bob', email: 'bob@splitr.app' },
+          { name: 'Carol', email: 'carol@splitr.app' },
+        ],
       });
       assert.equal(createRes.status, 201);
-      const createdGroup: any = await createRes.json();
+      const createdGroup: any = createRes.json;
       const groupId = createdGroup.group._id;
       const groupSecret = createdGroup.groupSecret;
+      assert.equal(createdGroup.claimTokens[alice.personId], undefined);
       const bobId = createdGroup.group.members[1];
       const carolId = createdGroup.group.members[2];
 
@@ -231,19 +228,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       });
       assert.equal(attackerGroups.status, 403);
 
-      // Alice claims her creator balance slot in Goa Trip with her trusted account key
-      const aliceClaimRes = await fetch(`${baseUrl}/groups/${groupId}/claim`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-group-secret': groupSecret },
-        body: JSON.stringify({
-          claimToken: createdGroup.claimTokens[alice.personId],
-          publicKeyJwk: aliceKp.publicKeyJwk,
-          deviceLabel: 'Alice Phone',
-        }),
-      });
-      assert.equal(aliceClaimRes.status, 200);
-
-      // 4. Bob & Carol claim their personal claimTokens; Dave self-joins via shared invite link (/join)
+      // 4. Bob & Carol claim their personal claimTokens (group-only, trustedForAccount: false); Dave self-joins via shared invite link (/join)
       const bobKp = generateTestKeyPair();
       const bobClaimRes = await fetch(`${baseUrl}/groups/${groupId}/claim`, {
         method: 'POST',
@@ -257,7 +242,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       assert.equal(bobClaimRes.status, 200);
       const bobClaimJson: any = await bobClaimRes.json();
       assert.equal(bobClaimJson.person.email, 'bob@splitr.app');
-      assert.equal(bobClaimJson.trustedForAccount, true);
+      assert.equal(bobClaimJson.trustedForAccount, false);
       const bob: ActorClient = { name: 'Bob', email: 'bob@splitr.app', personId: bobId, keyPair: bobKp };
 
       const carolKp = generateTestKeyPair();
@@ -295,9 +280,9 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         keyPair: daveKp,
       };
 
-      // 5. Alice, Bob, and Dave connect live WebSockets (account-wide, NO groupId needed)
+      // 5. Alice & Dave connect account-wide WebSockets; Bob (claim-only) connects group-scoped WS
       const aliceWs = await openAuthenticatedWs(wsUrl, alice);
-      const bobWs = await openAuthenticatedWs(wsUrl, bob);
+      const bobWs = await openAuthenticatedWs(wsUrl, bob, { groupId, groupSecret });
       const daveWs = await openAuthenticatedWs(wsUrl, dave);
       assert.ok(aliceWs.messages.some((m) => m.type === 'auth_ok'));
       assert.ok(bobWs.messages.some((m) => m.type === 'auth_ok'));
@@ -428,19 +413,15 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         body: JSON.stringify({ name: 'Alice', email: 'alice2@splitr.app', publicKeyJwk: aliceKp.publicKeyJwk }),
       });
       const aliceId = ((await uRes.json()) as any)._id;
-      const gRes = await fetch(`${baseUrl}/groups`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: 'Offline Lab',
-          category: 'house',
-          members: [
-            { name: 'Alice', email: 'alice2@splitr.app' },
-            { name: 'Bob', email: 'bob2@splitr.app' },
-          ],
-        }),
+      const gRes = await signedFetch(baseUrl, 'POST', '/groups', { personId: aliceId, keyPair: aliceKp }, {
+        name: 'Offline Lab',
+        category: 'house',
+        members: [
+          { name: 'Alice', email: 'alice2@splitr.app' },
+          { name: 'Bob', email: 'bob2@splitr.app' },
+        ],
       });
-      const gJson: any = await gRes.json();
+      const gJson: any = gRes.json;
       const groupId = gJson.group._id;
       const bobId = gJson.group.members[1];
       await fetch(`${baseUrl}/groups/${groupId}/claim`, {
@@ -457,7 +438,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       });
       assert.equal(unlockAlice.status, 200);
       assert.ok(unlockAlice.json.groups.some((g: any) => g.groupId === groupId));
-      const bobWs = await openAuthenticatedWs(wsUrl, bob);
+      const bobWs = await openAuthenticatedWs(wsUrl, bob, { groupId, groupSecret: gJson.groupSecret });
 
       // 1. Bad split sum (400) -> transaction aborts, balances untouched, NO WS invalidation, lock released
       const badBody = {
@@ -593,26 +574,15 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       const aliceId = ((await uRes.json()) as any)._id;
       const alicePhone: ActorClient = { name: 'Alice', email: 'alice3@splitr.app', personId: aliceId, keyPair: phoneKp };
 
-      const gRes = await fetch(`${baseUrl}/groups`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: 'Devices Group',
-          category: 'office',
-          members: [{ name: 'Alice', email: 'alice3@splitr.app' }],
-        }),
+      const gRes = await signedFetch(baseUrl, 'POST', '/groups', alicePhone, {
+        name: 'Devices Group',
+        category: 'office',
+        members: [{ name: 'Alice', email: 'alice3@splitr.app' }],
       });
-      const gJson: any = await gRes.json();
+      assert.equal(gRes.status, 201);
+      const gJson: any = gRes.json;
       const groupId = gJson.group._id;
-      await fetch(`${baseUrl}/groups/${groupId}/claim`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-group-secret': gJson.groupSecret },
-        body: JSON.stringify({
-          claimToken: gJson.claimTokens[aliceId],
-          publicKeyJwk: phoneKp.publicKeyJwk,
-          deviceLabel: 'Device 1 Phone',
-        }),
-      });
+      assert.equal(gJson.claimTokens[aliceId], undefined);
 
       const phoneWs = await openAuthenticatedWs(wsUrl, alicePhone);
 
@@ -776,46 +746,46 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       const aliceId = ((await uAlice.json()) as any)._id;
       const alicePhone: ActorClient = { name: 'Alice', email: 'alice4@splitr.app', personId: aliceId, keyPair: phoneKp };
 
-      // Create Group 1 (Alice + Bob) and Group 2 (Alice)
-      const g1Res = await (
-        await fetch(`${baseUrl}/groups`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: 'Group One',
-            category: 'trip',
-            members: [
-              { name: 'Alice', email: 'alice4@splitr.app' },
-              { name: 'Bob', email: 'bob4@splitr.app' },
-            ],
-          }),
+      // Create Group 1 (Alice + Bob) and Group 2 (Dave + Alice so Alice receives a claimToken for Group 2)
+      const g1Res = (
+        await signedFetch(baseUrl, 'POST', '/groups', alicePhone, {
+          name: 'Group One',
+          category: 'trip',
+          members: [
+            { name: 'Alice', email: 'alice4@splitr.app' },
+            { name: 'Bob', email: 'bob4@splitr.app' },
+          ],
         })
-      ).json() as any;
+      ).json as any;
       const g1Id = g1Res.group._id;
       const bobId = g1Res.group.members[1];
 
       await fetch(`${baseUrl}/groups/${g1Id}/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-group-secret': g1Res.groupSecret },
-        body: JSON.stringify({ claimToken: g1Res.claimTokens[aliceId], publicKeyJwk: phoneKp.publicKeyJwk }),
-      });
-      await fetch(`${baseUrl}/groups/${g1Id}/claim`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-group-secret': g1Res.groupSecret },
         body: JSON.stringify({ claimToken: g1Res.claimTokens[bobId], publicKeyJwk: bobKp.publicKeyJwk }),
       });
 
-      const g2Res = await (
-        await fetch(`${baseUrl}/groups`, {
+      const daveKp4 = generateTestKeyPair();
+      const uDave4 = await (
+        await fetch(`${baseUrl}/users`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: 'Group Two',
-            category: 'food',
-            members: [{ name: 'Alice', email: 'alice4@splitr.app' }],
-          }),
+          body: JSON.stringify({ name: 'Dave', email: 'dave4@splitr.app', publicKeyJwk: daveKp4.publicKeyJwk }),
         })
       ).json() as any;
+      const dave4: ActorClient = { name: 'Dave', email: 'dave4@splitr.app', personId: uDave4._id, keyPair: daveKp4 };
+
+      const g2Res = (
+        await signedFetch(baseUrl, 'POST', '/groups', dave4, {
+          name: 'Group Two',
+          category: 'food',
+          members: [
+            { name: 'Dave', email: 'dave4@splitr.app' },
+            { name: 'Alice', email: 'alice4@splitr.app' },
+          ],
+        })
+      ).json as any;
       const g2Id = g2Res.group._id;
 
       // 1. Alice claims Group 2 on an untrusted Cafe Browser -> trustedForAccount: false
@@ -910,17 +880,21 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       const bobKp = generateTestKeyPair();
       const carolKp = generateTestKeyPair();
 
-      await fetch(`${baseUrl}/users`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'Alice', email: 'alice5@splitr.app', publicKeyJwk: aliceKp.publicKeyJwk }),
-      });
-
-      const gRes = await (
-        await fetch(`${baseUrl}/groups`, {
+      const uAlice5 = await (
+        await fetch(`${baseUrl}/users`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+          body: JSON.stringify({ name: 'Alice', email: 'alice5@splitr.app', publicKeyJwk: aliceKp.publicKeyJwk }),
+        })
+      ).json() as any;
+
+      const gRes = (
+        await signedFetch(
+          baseUrl,
+          'POST',
+          '/groups',
+          { personId: uAlice5._id, keyPair: aliceKp },
+          {
             name: 'Flatmates',
             category: 'apartment',
             members: [
@@ -928,19 +902,14 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
               { name: 'Bob', email: 'bob5@splitr.app' },
               { name: 'Carol', email: 'carol5@splitr.app' },
             ],
-          }),
-        })
-      ).json() as any;
+          }
+        )
+      ).json as any;
 
       const groupId = gRes.group._id;
       const oldSecret = gRes.groupSecret;
       const [aliceId, bobId, carolId] = gRes.group.members;
 
-      await fetch(`${baseUrl}/groups/${groupId}/claim`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-group-secret': oldSecret },
-        body: JSON.stringify({ claimToken: gRes.claimTokens[aliceId], publicKeyJwk: aliceKp.publicKeyJwk }),
-      });
       await fetch(`${baseUrl}/groups/${groupId}/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-group-secret': oldSecret },
@@ -956,8 +925,8 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       const bob: ActorClient = { name: 'Bob', email: 'bob5@splitr.app', personId: bobId, keyPair: bobKp };
       const carol: ActorClient = { name: 'Carol', email: 'carol5@splitr.app', personId: carolId, keyPair: carolKp };
 
-      const bobWs = await openAuthenticatedWs(wsUrl, bob);
-      const carolWs = await openAuthenticatedWs(wsUrl, carol);
+      const bobWs = await openAuthenticatedWs(wsUrl, bob, { groupId, groupSecret: oldSecret });
+      const carolWs = await openAuthenticatedWs(wsUrl, carol, { groupId, groupSecret: oldSecret });
 
       // 1. Alice rotates invite secret -> old secret fails on /join, Bob's ECDSA ops still work uninterrupted!
       const rotRes = await signedFetch(baseUrl, 'POST', `/groups/${groupId}/invite/rotate`, alice);
@@ -1001,9 +970,9 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       assert.ok(kickedMsg, 'Bob WS must receive group:kicked');
 
       assert.equal((await signedFetch(baseUrl, 'GET', `/groups/${groupId}/expenses`, bob)).status, 403);
+      // After kick, group-only Bob still cannot access account-wide routes (403)
       const bobGroupsAfterKick = await signedFetch(baseUrl, 'GET', '/users/me/groups', bob);
-      assert.equal(bobGroupsAfterKick.status, 200);
-      assert.equal(bobGroupsAfterKick.json.length, 0);
+      assert.equal(bobGroupsAfterKick.status, 403);
 
       // 3. Re-adding previously kicked Bob issues a fresh non-null claimToken and lets him rejoin!
       const inviteCheck = await signedFetch(baseUrl, 'GET', `/groups/${groupId}/invite`, alice);
@@ -1036,10 +1005,13 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       const renameInv = await carolWs.waitForMessage(
         (m) =>
           m.type === 'query:invalidate' &&
-          m.keys.some((k: string[]) => k[0] === 'group' && k[1] === groupId && k[2] === 'detail') &&
-          m.keys.some((k: string[]) => k[0] === 'user' && k[1] === carol.personId && k[2] === 'groups')
+          m.keys.some((k: string[]) => k[0] === 'group' && k[1] === groupId && k[2] === 'detail')
       );
       assert.ok(renameInv);
+      assert.equal(
+        renameInv.keys.some((k: string[]) => k[0] === 'user' && k[1] === carol.personId && k[2] === 'groups'),
+        false
+      );
 
       // 5. Settlement void & pagination & ownership transfer
       // Add an extra expense -> Bob pays 20 split 10/10, Alice records settlement $5 -> voids it -> balances revert!

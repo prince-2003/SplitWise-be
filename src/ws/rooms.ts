@@ -5,6 +5,7 @@ export type AuthedSocket = WebSocket & {
   connectionId?: string;
   traceId?: string;
   personId?: string;
+  groupId?: string;
   kid?: string;
   legacyKid?: string;
   trustedForAccount?: boolean;
@@ -12,10 +13,16 @@ export type AuthedSocket = WebSocket & {
   isAlive?: boolean;
   clientIp?: string;
   authTimer?: ReturnType<typeof setTimeout>;
+  watchTimer?: ReturnType<typeof setTimeout>;
 };
 
 export const userSockets = new Map<string, Set<AuthedSocket>>();
+export const groupUserSockets = new Map<string, Set<AuthedSocket>>();
 export const requestSockets = new Map<string, Set<AuthedSocket>>();
+
+export function groupRoomKey(groupId: string, personId: string): string {
+  return `${groupId}:${personId}`;
+}
 
 export function addToRoom(
   map: Map<string, Set<AuthedSocket>>,
@@ -37,6 +44,14 @@ export function removeFromRooms(ws: AuthedSocket): void {
       set.delete(ws);
       if (set.size === 0) userSockets.delete(ws.personId);
     }
+    if (ws.groupId) {
+      const gKey = groupRoomKey(ws.groupId, ws.personId);
+      const gSet = groupUserSockets.get(gKey);
+      if (gSet) {
+        gSet.delete(ws);
+        if (gSet.size === 0) groupUserSockets.delete(gKey);
+      }
+    }
   }
   if (ws.watchRequestId) {
     const set = requestSockets.get(ws.watchRequestId);
@@ -57,6 +72,13 @@ export function clearAuthTimer(ws: AuthedSocket): void {
   if (ws.authTimer) {
     clearTimeout(ws.authTimer);
     ws.authTimer = undefined;
+  }
+}
+
+export function clearWatchTimer(ws: AuthedSocket): void {
+  if (ws.watchTimer) {
+    clearTimeout(ws.watchTimer);
+    ws.watchTimer = undefined;
   }
 }
 

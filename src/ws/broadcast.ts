@@ -1,6 +1,13 @@
 import { WebSocket } from "ws";
 import { getCoordinationAdapter } from "@/utils/coordination";
-import { requestSockets, sendJson, userSockets } from "./rooms";
+import {
+  AuthedSocket,
+  groupRoomKey,
+  groupUserSockets,
+  requestSockets,
+  sendJson,
+  userSockets,
+} from "./rooms";
 
 export const WS_BROADCAST_CHANNEL = "splitr:ws:broadcast";
 
@@ -52,24 +59,36 @@ export function deliverDeviceRevokedLocal(
   kid: string,
   requestId?: string
 ): boolean {
-  const sockets = userSockets.get(personId);
-  if (!sockets || sockets.size === 0) return false;
-  let notified = false;
-  for (const ws of sockets) {
-    const matchesSocket = !ws.kid || ws.kid === kid || ws.legacyKid === kid;
-    if (matchesSocket) {
-      sendJson(ws, {
-        type: "device:revoked",
-        kid,
-        ...(requestId ? { requestId } : {}),
-      });
-      notified = true;
-      if (ws.kid === kid || ws.legacyKid === kid) {
-        setTimeout(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.close(4001, "Device revoked");
-          }
-        }, 3000);
+  const deliverToSet = (sockets: Set<AuthedSocket> | undefined): boolean => {
+    if (!sockets || sockets.size === 0) return false;
+    let hit = false;
+    for (const ws of sockets) {
+      const matchesSocket = !ws.kid || ws.kid === kid || ws.legacyKid === kid;
+      if (matchesSocket) {
+        sendJson(ws, {
+          type: "device:revoked",
+          kid,
+          ...(requestId ? { requestId } : {}),
+        });
+        hit = true;
+        if (ws.kid === kid || ws.legacyKid === kid) {
+          setTimeout(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.close(4001, "Device revoked");
+            }
+          }, 3000);
+        }
+      }
+    }
+    return hit;
+  };
+
+  let notified = deliverToSet(userSockets.get(personId));
+  const suffix = `:${personId}`;
+  for (const [roomKey, sockets] of groupUserSockets.entries()) {
+    if (roomKey.endsWith(suffix)) {
+      if (deliverToSet(sockets)) {
+        notified = true;
       }
     }
   }
@@ -77,15 +96,55 @@ export function deliverDeviceRevokedLocal(
 }
 
 export function deliverGroupKickedLocal(personId: string, groupId: string): boolean {
+  const payload = {
+    type: "group:kicked",
+    groupId,
+  };
+  let sent = false;
   const sockets = userSockets.get(personId);
-  if (!sockets || sockets.size === 0) return false;
-  for (const ws of sockets) {
-    sendJson(ws, {
-      type: "group:kicked",
-      groupId,
-    });
+  if (sockets && sockets.size > 0) {
+    for (const ws of sockets) {
+      sendJson(ws, payload);
+      sent = true;
+    }
   }
-  return true;
+  const groupSockets = groupUserSockets.get(groupRoomKey(groupId, personId));
+  if (groupSockets && groupSockets.size > 0) {
+    for (const ws of groupSockets) {
+      sendJson(ws, payload);
+      sent = true;
+    }
+  }
+  return sent;
+}
+
+export function deliverAccountDeletedLocal(personId: string): boolean {
+  const closeSet = (sockets: Set<AuthedSocket> | undefined): boolean => {
+    if (!sockets || sockets.size === 0) return false;
+    let closed = false;
+    for (const ws of sockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        sendJson(ws, {
+          type: "device:revoked",
+          reason: "account_deleted",
+        });
+        ws.close(4001, "Account deleted");
+        closed = true;
+      }
+    }
+    return closed;
+  };
+
+  let hit = closeSet(userSockets.get(personId));
+  const suffix = `:${personId}`;
+  for (const [roomKey, sockets] of groupUserSockets.entries()) {
+    if (roomKey.endsWith(suffix)) {
+      if (closeSet(sockets)) {
+        hit = true;
+      }
+    }
+  }
+  return hit;
 }
 
 export function deliverQueryInvalidationLocal(
@@ -112,6 +171,36 @@ export function deliverQueryInvalidationLocal(
       sent = true;
     }
   }
+
+  if (!trustedOnly) {
+    const keysByGroup = new Map<string, string[][]>();
+    for (const k of keys) {
+      if (Array.isArray(k) && k[0] === "group" && typeof k[1] === "string" && k[1]) {
+        let groupKeys = keysByGroup.get(k[1]);
+        if (!groupKeys) {
+          groupKeys = [];
+          keysByGroup.set(k[1], groupKeys);
+        }
+        groupKeys.push(k);
+      }
+    }
+    for (const [targetGroupId, groupKeys] of keysByGroup.entries()) {
+      const groupPayload = {
+        type: "query:invalidate",
+        keys: groupKeys,
+        ...(actor?.personId ? { actorPersonId: actor.personId } : {}),
+        ...(actor?.kid ? { actorKid: actor.kid } : {}),
+      };
+      for (const personId of uniqueIds) {
+        const groupSockets = groupUserSockets.get(groupRoomKey(targetGroupId, personId));
+        if (!groupSockets || groupSockets.size === 0) continue;
+        for (const ws of groupSockets) {
+          sendJson(ws, groupPayload);
+          sent = true;
+        }
+      }
+    }
+  }
   return sent;
 }
 
@@ -125,6 +214,8 @@ export function dispatchBroadcastEvent(event: any): void {
     deliverDeviceRevokedLocal(event.personId, event.kid, event.requestId);
   } else if (event.kind === "group_kicked") {
     deliverGroupKickedLocal(event.personId, event.groupId);
+  } else if (event.kind === "account_deleted") {
+    deliverAccountDeletedLocal(event.personId);
   } else if (event.kind === "query_invalidate") {
     deliverQueryInvalidationLocal(
       event.personIds,
@@ -181,6 +272,14 @@ export function notifyGroupKicked(personId: string, groupId: string): boolean {
     kind: "group_kicked",
     personId,
     groupId,
+  });
+  return true;
+}
+
+export function notifyAccountDeleted(personId: string): boolean {
+  void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
+    kind: "account_deleted",
+    personId,
   });
   return true;
 }

@@ -39,30 +39,14 @@ const webauthnChallengeSchema = new Schema<IWebAuthnChallenge>(
       default: () => new Date(Date.now() + WEBAUTHN_CHALLENGE_TTL_MS),
     },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    autoIndex: mongoose.connection.readyState !== 1 || Boolean(mongoose.connection.db),
+  }
 );
 
 webauthnChallengeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
-const conn = mongoose.connection;
-const shouldDeferOpen = conn.readyState === 1 && !conn.db;
-const origReadyStateDesc = shouldDeferOpen
-  ? Object.getOwnPropertyDescriptor(conn, 'readyState')
-  : undefined;
-
-if (shouldDeferOpen) {
-  Object.defineProperty(conn, 'readyState', { value: 0, configurable: true });
-}
-
-let WebAuthnChallengeModel: mongoose.Model<IWebAuthnChallenge>;
-try {
-  WebAuthnChallengeModel =
-    (mongoose.models.WebAuthnChallenge as mongoose.Model<IWebAuthnChallenge>) ||
-    model<IWebAuthnChallenge>('WebAuthnChallenge', webauthnChallengeSchema);
-} finally {
-  if (shouldDeferOpen && origReadyStateDesc) {
-    Object.defineProperty(conn, 'readyState', origReadyStateDesc);
-  }
-}
-
-export const WebAuthnChallenge = WebAuthnChallengeModel;
+export const WebAuthnChallenge =
+  (mongoose.models.WebAuthnChallenge as mongoose.Model<IWebAuthnChallenge>) ||
+  model<IWebAuthnChallenge>('WebAuthnChallenge', webauthnChallengeSchema);

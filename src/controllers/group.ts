@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import {
+  archiveGroup,
   createGroup,
   ensureDirectGroup,
   addMember,
@@ -14,22 +15,40 @@ import {
   revokeMyDevice,
   createMemberRecoveryToken,
   kickMember,
+  leaveGroup,
   transferOwnership,
+  updateGroup,
+  listGroupTemplates,
+  createGroupTemplate,
+  updateGroupTemplate,
+  deleteGroupTemplate,
 } from '@/services/group';
+import { createNudge } from '@/services/nudges';
 import { persistIdempotency } from '@/controllers/helpers';
 import { NotFoundError, sendErrorResponse } from '@/utils/errors';
 
 export const createGroupHandler = async (req: Request, res: Response) => {
   try {
+    const verifiedPersonId: string | undefined =
+      res.locals.auth?.personId ?? res.locals.verifiedPersonId;
+    const verifiedKeyKid: string | undefined =
+      res.locals.auth?.kid ?? res.locals.verifiedKeyKid;
     const { name, members, category } = req.body;
-    const result = await createGroup(name, members, category);
+    const caller = verifiedPersonId
+      ? { personId: verifiedPersonId, kid: verifiedKeyKid }
+      : undefined;
+    const result = await createGroup(name, members, category, caller);
 
-    return res.status(201).json({
+    const body = {
       group: result.group,
       groupSecret: result.groupSecret,
       claimTokens: result.claimTokens,
       message: "Share each member's one-time claimToken with them so they can claim their private rotating token.",
-    });
+    };
+    if (verifiedPersonId) {
+      await persistIdempotency(null, verifiedPersonId, res, 201, body);
+    }
+    return res.status(201).json(body);
   } catch (error) {
     return sendErrorResponse(res, error);
   }
@@ -41,12 +60,13 @@ export const ensureDirectGroupHandler = async (req: Request, res: Response) => {
       res.locals.auth?.personId ?? res.locals.verifiedPersonId;
     const verifiedKid: string | undefined =
       res.locals.auth?.kid ?? res.locals.verifiedKeyKid;
-    const { friendId } = req.body;
+    const { friendId, friendEmail } = req.body;
 
     const result = await ensureDirectGroup(
       verifiedPersonId,
       friendId,
-      verifiedKid ? { kid: verifiedKid } : undefined
+      verifiedKid ? { kid: verifiedKid } : undefined,
+      friendEmail
     );
     const statusCode = result.created ? 201 : 200;
     await persistIdempotency(null, verifiedPersonId, res, statusCode, result);
@@ -231,6 +251,131 @@ export const transferOwnershipHandler = async (req: Request, res: Response) => {
     });
     await persistIdempotency(groupId, verifiedPersonId, res, 200, updatedGroup);
     return res.status(200).json(updatedGroup);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const updateGroupHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const { name, category, kittyEnabled, kittyHolder } = req.body;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const updatedGroup = await updateGroup(
+      groupId,
+      verifiedPersonId,
+      { name, category, kittyEnabled, kittyHolder },
+      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid }
+    );
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updatedGroup);
+    return res.status(200).json(updatedGroup);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const leaveGroupHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    await leaveGroup(groupId, verifiedPersonId, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 204, null);
+    return res.status(204).send();
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const archiveGroupHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const { archived } = req.body;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const updatedGroup = await archiveGroup(
+      groupId,
+      verifiedPersonId,
+      archived,
+      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid }
+    );
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updatedGroup);
+    return res.status(200).json(updatedGroup);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const createNudgeHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const { to, message } = req.body;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const nudge = await createNudge(groupId, verifiedPersonId, to, message, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 201, nudge);
+    return res.status(201).json(nudge);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const listTemplatesHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const result = await listGroupTemplates(groupId);
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const createTemplateHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const template = await createGroupTemplate(groupId, verifiedPersonId, req.body, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 201, template);
+    return res.status(201).json(template);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const updateTemplateHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, templateId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const updated = await updateGroupTemplate(
+      groupId,
+      templateId,
+      verifiedPersonId,
+      req.body,
+      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid }
+    );
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updated);
+    return res.status(200).json(updated);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const deleteTemplateHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, templateId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    await deleteGroupTemplate(groupId, templateId, verifiedPersonId, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 204, null);
+    return res.status(204).send();
   } catch (error) {
     return sendErrorResponse(res, error);
   }

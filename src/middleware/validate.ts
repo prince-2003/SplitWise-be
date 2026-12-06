@@ -1,6 +1,17 @@
 import { Request, Response, NextFunction } from 'express';
 import { z, ZodSchema } from 'zod';
 import mongoose from 'mongoose';
+import {
+  EXPENSE_CATEGORIES,
+  EXPENSE_KINDS,
+  EXPENSE_SOURCES,
+} from '@/models/expenses';
+import { GROUP_CATEGORIES } from '@/models/group';
+import {
+  TEMPLATE_CADENCES,
+  TEMPLATE_SPLIT_METHODS,
+} from '@/models/recurringTemplate';
+import { parseExpenseDate } from '@/utils/dates';
 
 const isHexObjectId = (val: string) =>
   /^[a-fA-F0-9]{24}$/.test(val) && mongoose.Types.ObjectId.isValid(val);
@@ -56,12 +67,6 @@ export const createUserSchema = z.object({
   deviceLabel: z.string().trim().max(80).optional(),
 });
 
-const GROUP_CATEGORIES = [
-  'trip', 'travel', 'vacation', 'rent', 'apartment', 'house',
-  'food', 'restaurant', 'groceries', 'shopping', 'party',
-  'entertainment', 'utilities', 'office', 'default',
-] as const;
-
 export const createGroupSchema = z.object({
   name: z.string().trim().min(1, 'Group name is required.').max(100),
   category: z.enum(GROUP_CATEGORIES).default('default'),
@@ -107,6 +112,23 @@ export const expenseSchema = z.object({
     .max(10_000_000)
     .refine(hasAtMostTwoDecimals, { message: 'Amount must have at most 2 decimal places.' }),
   paid_by: objectIdSchema.optional(),
+  category: z.enum(EXPENSE_CATEGORIES).optional(),
+  kind: z.enum(EXPENSE_KINDS).optional(),
+  source: z.enum(EXPENSE_SOURCES).optional(),
+  expenseDate: z
+    .string()
+    .trim()
+    .regex(/^\d{4}-\d{2}-\d{2}/, 'Valid date required.')
+    .refine((val) => {
+      try {
+        parseExpenseDate(val);
+        return true;
+      } catch {
+        return false;
+      }
+    }, 'Expense date must be valid and cannot be more than 2 days in the future.')
+    .optional(),
+  notes: z.string().trim().max(500, 'Notes cannot exceed 500 characters.').optional(),
   expectedVersion: z.number().int().positive().optional(),
   split_details: z
     .array(
@@ -120,6 +142,46 @@ export const expenseSchema = z.object({
       })
     )
     .min(1, 'At least one split participant is required.'),
+});
+
+export const disputeExpenseSchema = z.preprocess(
+  (val) => val ?? {},
+  z.object({
+    reason: z.string().trim().max(200, 'Dispute reason cannot exceed 200 characters.').optional(),
+  })
+);
+
+export const updateGroupSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Group name is required.').max(100).optional(),
+    category: z.enum(GROUP_CATEGORIES).optional(),
+    kittyEnabled: z.boolean().optional(),
+    kittyHolder: objectIdSchema.nullable().optional(),
+  })
+  .refine(
+    (data) =>
+      data.name !== undefined ||
+      data.category !== undefined ||
+      data.kittyEnabled !== undefined ||
+      data.kittyHolder !== undefined,
+    {
+      message: 'At least one field (name, category, kittyEnabled, or kittyHolder) is required.',
+    }
+  );
+
+export const archiveGroupSchema = z.object({
+  archived: z.boolean(),
+});
+
+export const updateUpiSchema = z.object({
+  upiId: z
+    .union([z.string(), z.null()])
+    .transform((v) => (v === null ? '' : v.trim()))
+    .refine((v) => v.length <= 100, 'UPI ID cannot exceed 100 characters.')
+    .refine(
+      (v) => v === '' || /^[a-zA-Z0-9._-]{2,}@[a-zA-Z0-9.-]{2,}$/.test(v),
+      'Valid UPI ID required'
+    ),
 });
 
 export const settlementSchema = z.object({
@@ -169,4 +231,66 @@ export const transferOwnerSchema = z.object({
 
 export const directGroupSchema = z.object({
   friendId: objectIdSchema,
+  friendEmail: z.string().trim().toLowerCase().email('Valid email is required.').optional(),
+});
+
+export const createNudgeSchema = z.object({
+  to: objectIdSchema,
+  message: z.string().trim().max(200, 'Message cannot exceed 200 characters.').optional(),
+});
+
+export const pushSubscribeSchema = z.object({
+  endpoint: z
+    .string()
+    .trim()
+    .url('Valid push endpoint URL is required.')
+    .max(2048)
+    .refine((val) => val.startsWith('https://'), 'Push endpoint must use HTTPS.'),
+  keys: z.object({
+    p256dh: z.string().trim().min(16, 'Valid p256dh key is required.').max(512),
+    auth: z.string().trim().min(8, 'Valid auth key is required.').max(256),
+  }),
+  deviceLabel: z.string().trim().max(80).optional(),
+});
+
+export const pushUnsubscribeSchema = z.object({
+  endpoint: z.string().trim().url('Valid push endpoint URL is required.').max(2048),
+});
+
+export const createTemplateSchema = z.object({
+  title: z.string().trim().min(1, 'Title is required.').max(200),
+  amount: z
+    .number()
+    .min(0.01, 'Amount must be at least 0.01.')
+    .max(10_000_000)
+    .refine(hasAtMostTwoDecimals, { message: 'Amount must have at most 2 decimal places.' }),
+  category: z.enum(EXPENSE_CATEGORIES).optional(),
+  notes: z.string().trim().max(500, 'Notes cannot exceed 500 characters.').optional(),
+  splitMethod: z.enum(TEMPLATE_SPLIT_METHODS),
+  split_details: z
+    .array(
+      z.object({
+        id: objectIdSchema,
+        share: z
+          .number()
+          .nonnegative('Share cannot be negative.')
+          .max(10_000_000),
+      })
+    )
+    .min(1, 'At least one split participant is required.'),
+  cadence: z.enum(TEMPLATE_CADENCES),
+  dayOfMonth: z.number().int().min(1).max(28).default(1),
+  nextDueDate: z.string().trim().min(1).optional(),
+});
+
+export const updateTemplateSchema = z.object({
+  action: z.enum(['advance', 'pause', 'resume']),
+});
+
+export const deleteAccountSchema = z.object({
+  confirmEmail: z
+    .string()
+    .trim()
+    .min(1, 'Please enter your exact account email to confirm deletion.'),
+  confirmUnsettled: z.boolean().optional(),
 });

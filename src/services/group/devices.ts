@@ -1,11 +1,15 @@
+import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { Group } from "@/models/group";
 import { computeKid, generateToken } from "@/utils/crypto";
+import { runInTransaction } from "@/utils/db";
 import {
+  DeviceRevocationNotification,
+  emitDeviceRevocationNotifications,
   MAX_DEVICES,
   matchesKid,
   parsePublicKeyJwk,
-  recordDeviceRevocationsAndNotify,
+  recordDeviceRevocations,
   upsertPersonPublicKey,
 } from "@/utils/deviceKeys";
 import { ForbiddenError, NotFoundError } from "@/utils/errors";
@@ -15,14 +19,15 @@ import { groupLogger } from "./shared";
 async function isKidActiveInOtherGroups(
   personId: string,
   excludeGroupId: string,
-  kid: string
+  kid: string,
+  session?: mongoose.ClientSession
 ): Promise<boolean> {
-  const otherBalances = await Balance.find({
+  const query = Balance.find({
     person: personId,
     group: { $ne: excludeGroupId },
-  })
-    .select("publicKeys")
-    .lean();
+  }).select("publicKeys");
+  if (session) query.session(session);
+  const otherBalances = await query.lean();
   return otherBalances.some((b) => {
     const entries: any[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
     return entries.some((e: any) => matchesKid(kid, e?.jwk || e, e?.kid));
@@ -71,96 +76,116 @@ export const completeDeviceLink = async (
   trustedForAccount: boolean;
 }> => {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
-
-  const balance = await Balance.findOneAndUpdate(
-    {
-      group: groupId,
-      deviceLinkToken: linkToken,
-      deviceLinkExpiresAt: { $gt: new Date() },
-    },
-    {
-      $set: {
-        deviceLinkToken: null,
-        deviceLinkExpiresAt: null,
-        deviceLinkTrusted: false,
-        claimToken: null,
-      },
-    },
-    { new: false }
-  ).populate("person", "name email");
-
-  if (!balance) {
-    throw new ForbiddenError("Invalid or expired device link token.");
-  }
-
   const label = (deviceLabel || "Linked device").slice(0, 60);
   const addedAt = new Date().toISOString();
-  const trustedForAccount = Boolean(balance.deviceLinkTrusted);
-  const existingKeys = Array.isArray(balance.publicKeys)
-    ? [...balance.publicKeys]
-    : [];
-  const existingIdx = existingKeys.findIndex((k: any) => k.kid === kid);
-  const evictedDevices: { kid: string; jwk: Record<string, any> }[] = [];
 
-  if (existingIdx >= 0) {
-    existingKeys[existingIdx] = {
-      ...existingKeys[existingIdx],
-      kid,
-      label,
-      jwk: safeJwk,
-      trustedForAccount:
-        trustedForAccount || existingKeys[existingIdx].trustedForAccount === true,
-    };
-  } else {
-    existingKeys.push({
-      kid,
-      label,
-      addedAt,
-      trustedForAccount,
-      jwk: safeJwk,
-    });
-    while (existingKeys.length > MAX_DEVICES) {
-      const evicted = existingKeys.shift();
-      const evictedJwk = evicted?.jwk || evicted;
-      if (evictedJwk?.x && evictedJwk?.y) {
-        const evictedKid = evicted?.kid || computeKid(evictedJwk);
-        if (evictedKid !== kid) {
-          evictedDevices.push({ kid: evictedKid, jwk: evictedJwk });
+  const { personIdStr, personDoc, trustedForAccount, notifications } =
+    await runInTransaction(async (session) => {
+      const balance = await Balance.findOneAndUpdate(
+        {
+          group: groupId,
+          deviceLinkToken: linkToken,
+          deviceLinkExpiresAt: { $gt: new Date() },
+        },
+        {
+          $set: {
+            deviceLinkToken: null,
+            deviceLinkExpiresAt: null,
+            deviceLinkTrusted: false,
+            claimToken: null,
+          },
+        },
+        { new: false, session }
+      ).populate("person", "name email");
+
+      if (!balance) {
+        throw new ForbiddenError("Invalid or expired device link token.");
+      }
+
+      const trusted = Boolean(balance.deviceLinkTrusted);
+      const existingKeys = Array.isArray(balance.publicKeys)
+        ? [...balance.publicKeys]
+        : [];
+      const existingIdx = existingKeys.findIndex((k: any) => k.kid === kid);
+      const evictedDevices: { kid: string; jwk: Record<string, any> }[] = [];
+
+      if (existingIdx >= 0) {
+        existingKeys[existingIdx] = {
+          ...existingKeys[existingIdx],
+          kid,
+          label,
+          jwk: safeJwk,
+          trustedForAccount:
+            trusted || existingKeys[existingIdx].trustedForAccount === true,
+        };
+      } else {
+        existingKeys.push({
+          kid,
+          label,
+          addedAt,
+          trustedForAccount: trusted,
+          jwk: safeJwk,
+        });
+        while (existingKeys.length > MAX_DEVICES) {
+          const evicted = existingKeys.shift();
+          const evictedJwk = evicted?.jwk || evicted;
+          if (evictedJwk?.x && evictedJwk?.y) {
+            const evictedKid = evicted?.kid || computeKid(evictedJwk);
+            if (evictedKid !== kid) {
+              evictedDevices.push({ kid: evictedKid, jwk: evictedJwk });
+            }
+          }
         }
       }
-    }
-  }
 
-  await Balance.updateOne(
-    { _id: balance._id },
-    { $set: { publicKeys: existingKeys } }
-  );
+      await Balance.updateOne(
+        { _id: balance._id },
+        { $set: { publicKeys: existingKeys } },
+        { session }
+      );
 
-  const personDoc = balance.person as any;
-  const personIdStr = personDoc._id.toString();
+      const pDoc = balance.person as any;
+      const pIdStr = pDoc._id.toString();
 
-  if (trustedForAccount) {
-    await upsertPersonPublicKey(personIdStr, {
-      kid,
-      jwk: safeJwk,
-      label,
-      addedAt,
+      if (trusted) {
+        await upsertPersonPublicKey(
+          pIdStr,
+          {
+            kid,
+            jwk: safeJwk,
+            label,
+            addedAt,
+          },
+          session
+        );
+      }
+
+      const revocationsToEmit = [];
+      for (const ev of evictedDevices) {
+        if (!(await isKidActiveInOtherGroups(pIdStr, groupId, ev.kid, session))) {
+          revocationsToEmit.push({
+            kid: ev.kid,
+            jwk: ev.jwk,
+            removeFromPerson: true,
+            reason: "max_devices_evicted",
+          });
+        }
+      }
+      const txNotifications: DeviceRevocationNotification[] =
+        revocationsToEmit.length > 0
+          ? await recordDeviceRevocations(pIdStr, revocationsToEmit, session)
+          : [];
+
+      return {
+        personIdStr: pIdStr,
+        personDoc: pDoc,
+        trustedForAccount: trusted,
+        notifications: txNotifications,
+      };
     });
-  }
 
-  const revocationsToEmit = [];
-  for (const ev of evictedDevices) {
-    if (!(await isKidActiveInOtherGroups(personIdStr, groupId, ev.kid))) {
-      revocationsToEmit.push({
-        kid: ev.kid,
-        jwk: ev.jwk,
-        removeFromPerson: true,
-        reason: "max_devices_evicted",
-      });
-    }
-  }
-  if (revocationsToEmit.length > 0) {
-    await recordDeviceRevocationsAndNotify(personIdStr, revocationsToEmit);
+  if (notifications.length > 0) {
+    emitDeviceRevocationNotifications(personIdStr, notifications);
   }
 
   notifyQueryInvalidation(
@@ -177,7 +202,7 @@ export const completeDeviceLink = async (
     personId: personIdStr,
     kid,
     trustedForAccount,
-    evictedCount: revocationsToEmit.length,
+    evictedCount: notifications.length,
   });
 
   return {
@@ -217,43 +242,64 @@ export const revokeMyDevice = async (
   kid: string,
   actor?: QueryInvalidationActor
 ) => {
-  const balance = await Balance.findOne({ group: groupId, person: personId });
-  if (!balance) throw new NotFoundError("Member balance record not found.");
+  const { stillActiveElsewhere, notifications } = await runInTransaction(
+    async (session) => {
+      const balance = await Balance.findOne({
+        group: groupId,
+        person: personId,
+      }).session(session);
+      if (!balance) throw new NotFoundError("Member balance record not found.");
 
-  const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
-  let removedBalanceJwk: Record<string, any> | null = null;
-  const filtered = existing.filter((e: any) => {
-    const jwk = e.jwk || e;
-    const match = matchesKid(kid, jwk, e.kid);
-    if (match && !removedBalanceJwk && jwk?.x && jwk?.y) {
-      removedBalanceJwk = jwk;
-    }
-    return !match;
-  });
+      const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
+      let removedBalanceJwk: Record<string, any> | null = null;
+      const filtered = existing.filter((e: any) => {
+        const jwk = e.jwk || e;
+        const match = matchesKid(kid, jwk, e.kid);
+        if (match && !removedBalanceJwk && jwk?.x && jwk?.y) {
+          removedBalanceJwk = jwk;
+        }
+        return !match;
+      });
 
-  if (filtered.length === existing.length) {
-    throw new NotFoundError("Device not found.");
-  }
+      if (filtered.length === existing.length) {
+        throw new NotFoundError("Device not found.");
+      }
 
-  balance.publicKeys = filtered;
-  balance.markModified("publicKeys");
-  await balance.save();
+      balance.publicKeys = filtered;
+      balance.markModified("publicKeys");
+      await balance.save({ session });
 
-  // Only kill the user's account-wide WS session & remove from Person.publicKeys if inactive in all other groups
-  const stillActiveElsewhere = await isKidActiveInOtherGroups(
-    personId,
-    groupId,
-    kid
-  );
-  if (!stillActiveElsewhere) {
-    await recordDeviceRevocationsAndNotify(personId, [
-      {
+      // Only kill the user's account-wide WS session & remove from Person.publicKeys if inactive in all other groups
+      const activeElsewhere = await isKidActiveInOtherGroups(
+        personId,
+        groupId,
         kid,
-        jwk: removedBalanceJwk,
-        removeFromPerson: true,
-        reason: "group_device_revoked",
-      },
-    ]);
+        session
+      );
+      const txNotifications: DeviceRevocationNotification[] = !activeElsewhere
+        ? await recordDeviceRevocations(
+            personId,
+            [
+              {
+                kid,
+                jwk: removedBalanceJwk,
+                removeFromPerson: true,
+                reason: "group_device_revoked",
+              },
+            ],
+            session
+          )
+        : [];
+
+      return {
+        stillActiveElsewhere: activeElsewhere,
+        notifications: txNotifications,
+      };
+    }
+  );
+
+  if (notifications.length > 0) {
+    emitDeviceRevocationNotifications(personId, notifications);
   }
 
   notifyQueryInvalidation(

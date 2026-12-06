@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
 import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
-import { Group } from "@/models/group";
+import { Group, GROUP_CATEGORIES } from "@/models/group";
 import { Person, IPerson } from "@/models/user";
 import { generateToken } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
@@ -12,6 +12,7 @@ import {
   NotFoundError,
 } from "@/utils/errors";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
+import { resolveCallerDirectDeviceEntries } from "./directGroup";
 import {
   emitGroupAndMembersInvalidation,
   findOrCreatePerson,
@@ -22,7 +23,8 @@ import {
 export const createGroup = async (
   name: string,
   members: IPerson[],
-  category: string
+  category: string,
+  caller?: { personId: string; kid?: string }
 ) => {
   if (!Array.isArray(members) || members.length === 0) {
     throw new BadRequestError("At least one member is required.");
@@ -44,9 +46,33 @@ export const createGroup = async (
     seenInputNames.add(memberName);
   }
 
-  const memberDocs = await Promise.all(
+  let callerPerson: any = null;
+  let callerDeviceEntries: any[] = [];
+  if (caller?.personId) {
+    callerPerson = await Person.findById(caller.personId)
+      .select("name email publicKeys")
+      .lean();
+    if (!callerPerson) {
+      throw new NotFoundError("Authenticated account not found.");
+    }
+    callerDeviceEntries = await resolveCallerDirectDeviceEntries(
+      caller.personId.toString(),
+      Array.isArray(callerPerson.publicKeys) ? callerPerson.publicKeys : [],
+      caller.kid ? { kid: caller.kid } : undefined
+    );
+  }
+
+  const resolvedMembers = await Promise.all(
     members.map((member) => findOrCreatePerson(member))
   );
+
+  const callerIdStr = callerPerson?._id?.toString();
+  const memberDocs =
+    callerPerson &&
+    callerIdStr &&
+    !resolvedMembers.some((doc) => doc._id!.toString() === callerIdStr)
+      ? [callerPerson as IPerson, ...resolvedMembers]
+      : resolvedMembers;
 
   // Also check resolved Person.name collisions in case existing accounts share a display name
   const seenResolvedNames = new Set<string>();
@@ -61,6 +87,7 @@ export const createGroup = async (
   }
 
   const memberIds = memberDocs.map((doc) => doc._id);
+  const ownerId = callerPerson ? callerPerson._id : memberIds[0];
 
   const txResult = await runInTransaction(async (session) => {
     const [newGroup] = await Group.create(
@@ -68,7 +95,7 @@ export const createGroup = async (
         {
           name,
           members: memberIds,
-          owner: memberIds[0],
+          owner: ownerId,
           category,
         },
       ],
@@ -77,12 +104,28 @@ export const createGroup = async (
 
     const claimTokens: Record<string, string> = {};
     const balanceDocs = memberDocs.map((doc) => {
+      const docIdStr = doc._id!.toString();
+      if (
+        callerIdStr &&
+        docIdStr === callerIdStr &&
+        callerDeviceEntries.length > 0
+      ) {
+        return {
+          person: doc._id,
+          group: newGroup._id,
+          amount: 0,
+          amountPaise: 0,
+          claimToken: null,
+          publicKeys: callerDeviceEntries,
+        };
+      }
       const ct = generateToken();
-      claimTokens[doc._id!.toString()] = ct;
+      claimTokens[docIdStr] = ct;
       return {
         person: doc._id,
         group: newGroup._id,
         amount: 0,
+        amountPaise: 0,
         claimToken: ct,
         publicKeys: [],
       };
@@ -98,22 +141,25 @@ export const createGroup = async (
 
   emitGroupAndMembersInvalidation(
     memberIds.map((mId) => mId!.toString()),
-    null
+    null,
+    [],
+    caller ? { personId: caller.personId, kid: caller.kid } : undefined
   );
 
   groupLogger.info("group.created", {
     groupId: txResult.group._id?.toString(),
     memberCount: memberIds.length,
     category,
+    ...(callerIdStr ? { ownerId: callerIdStr } : {}),
   });
 
   return txResult;
 };
 
 export const getGroupById = async (groupId: string) => {
-  // Only expose _id, name, category, owner, members: [{ _id, name }], createdAt — never expose email or groupSecret
+  // Only expose _id, name, category, owner, members: [{ _id, name, upiId? }], archivedAt, createdAt — never expose email or groupSecret
   const group = await Group.findById(groupId)
-    .populate("members", "name")
+    .populate("members", "name upiId")
     .lean();
 
   if (!group) return null;
@@ -214,7 +260,7 @@ export const transferOwnership = async (
 
     const populated = await Group.findById(groupId)
       .select("-groupSecret")
-      .populate("members", "name _id")
+      .populate("members", "name _id upiId")
       .session(session)
       .lean();
     const resolved = populated ?? group;
@@ -230,6 +276,142 @@ export const transferOwnership = async (
     groupId,
     fromPersonId: ownerPersonId,
     toPersonId: newOwnerId,
+  });
+
+  return safeGroup;
+};
+
+const mutateNonDirectGroupByOwner = async (
+  groupId: string,
+  ownerPersonId: string,
+  forbiddenMessage: string,
+  directMessage: string,
+  applyMutation: (group: any) => void,
+  actor?: QueryInvalidationActor
+) => {
+  const { safeGroup, memberIds } = await runInTransaction(async (session) => {
+    const group = await Group.findById(groupId).session(session);
+    if (!group) throw new NotFoundError("Group not found.");
+
+    const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
+    if (effectiveOwner !== ownerPersonId) {
+      throw new ForbiddenError(forbiddenMessage);
+    }
+
+    if (group.directPairKey) {
+      throw new BadRequestError(directMessage);
+    }
+
+    applyMutation(group);
+    await group.save({ session });
+
+    const populated = await Group.findById(groupId)
+      .select("-groupSecret")
+      .populate("members", "name _id upiId")
+      .session(session)
+      .lean();
+    const resolved = populated ?? group;
+    return {
+      safeGroup: formatSafeGroup(resolved),
+      memberIds: (resolved.members ?? []).map((m: any) => (m._id ?? m).toString()),
+    };
+  });
+
+  emitGroupAndMembersInvalidation(memberIds, groupId, [], actor);
+  return safeGroup;
+};
+
+/**
+ * Updates a group's name and/or category (owner-only; disallowed on direct 1-on-1 groups).
+ */
+export const updateGroup = async (
+  groupId: string,
+  ownerPersonId: string,
+  updates: {
+    name?: string;
+    category?: (typeof GROUP_CATEGORIES)[number];
+    kittyEnabled?: boolean;
+    kittyHolder?: string | null;
+  },
+  actor?: QueryInvalidationActor
+) => {
+  const safeGroup = await mutateNonDirectGroupByOwner(
+    groupId,
+    ownerPersonId,
+    "Only the group owner can edit this group.",
+    "Direct friend groups cannot be edited.",
+    (group) => {
+      if (group.archivedAt) {
+        throw new BadRequestError(
+          "This group is archived and read-only. Unarchive it before editing settings."
+        );
+      }
+      if (updates.name !== undefined) {
+        group.name = updates.name.trim();
+      }
+      if (updates.category !== undefined) {
+        group.category = updates.category;
+      }
+      if (updates.kittyEnabled !== undefined) {
+        group.kittyEnabled = Boolean(updates.kittyEnabled);
+      }
+      if (updates.kittyHolder !== undefined) {
+        if (updates.kittyHolder === null) {
+          group.kittyHolder = null;
+        } else {
+          const isMember = group.members.some(
+            (m: any) => m.toString() === updates.kittyHolder
+          );
+          if (!isMember) {
+            throw new BadRequestError("Kitty holder must be a member of this group.");
+          }
+          group.kittyHolder = new mongoose.Types.ObjectId(updates.kittyHolder) as any;
+        }
+      }
+    },
+    actor
+  );
+
+  groupLogger.info("group.updated", {
+    groupId,
+    ownerPersonId,
+    updatedFields: Object.keys(updates).filter(
+      (k) => (updates as Record<string, unknown>)[k] !== undefined
+    ),
+  });
+
+  return safeGroup;
+};
+
+/**
+ * Archives or unarchives a group (owner-only; disallowed on direct 1-on-1 groups).
+ */
+export const archiveGroup = async (
+  groupId: string,
+  ownerPersonId: string,
+  archived: boolean,
+  actor?: QueryInvalidationActor
+) => {
+  const safeGroup = await mutateNonDirectGroupByOwner(
+    groupId,
+    ownerPersonId,
+    "Only the group owner can archive or unarchive this group.",
+    "Direct friend groups cannot be archived.",
+    (group) => {
+      if (archived) {
+        group.archivedAt = group.archivedAt ?? new Date();
+        group.archivedBy = new mongoose.Types.ObjectId(ownerPersonId) as any;
+      } else {
+        group.archivedAt = null;
+        group.archivedBy = null;
+      }
+    },
+    actor
+  );
+
+  groupLogger.info(archived ? "group.archived" : "group.unarchived", {
+    groupId,
+    ownerPersonId,
   });
 
   return safeGroup;

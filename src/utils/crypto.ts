@@ -19,6 +19,12 @@ export function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
+/** Computes SHA-256 hex digest of a client IP for privacy-preserving logs. */
+export function hashIp(ip: string | undefined): string {
+  if (!ip) return 'unknown';
+  return sha256Hex(ip);
+}
+
 /** Computes canonical 16-char hex kid for an ECDSA P-256 JWK. */
 export function computeKid(jwk: Record<string, any>): string {
   return sha256Hex(`${jwk.x}:${jwk.y}`).slice(0, 16);

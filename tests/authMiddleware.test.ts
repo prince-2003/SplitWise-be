@@ -16,6 +16,7 @@ import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
 import { Person } from '@/models/user';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
+import { persistIdempotency } from '@/controllers/helpers';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { sha256Hex } from '@/utils/crypto';
 import {
@@ -407,7 +408,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     });
     t.mock.method(IdempotencyRecord, 'deleteOne', async () => ({ deletedCount: 1 }));
     let persistedFilter: any;
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async (filter: any) => {
+    t.mock.method(IdempotencyRecord, 'updateOne', async (filter: any) => {
       persistedFilter = filter;
       return {};
     });
@@ -507,7 +508,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     assert.equal(resMis.statusCode, 409);
   });
 
-  it('releases in-flight lock on 4xx/5xx error finish or premature close', async (t) => {
+  it('releases in-flight lock on 4xx/5xx error finish or releaseIdempotencyLock, preserves lock on premature close, and flushes persistIdempotency synchronously', async (t) => {
     const groupId = newObjectId();
     const personId = newObjectId();
     const kp = generateTestKeyPair();
@@ -524,6 +525,11 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     t.mock.method(IdempotencyRecord, 'deleteOne', async (filter: any) => {
       deleteCalls.push(filter);
       return { deletedCount: 1 };
+    });
+    let updateCalls = 0;
+    t.mock.method(IdempotencyRecord, 'updateOne', async () => {
+      updateCalls += 1;
+      return { matchedCount: 1, modifiedCount: 1 };
     });
 
     const req1 = createMockReq({
@@ -548,11 +554,28 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
       statusCode: 0,
     });
 
+    // Premature socket close while handler is in-flight must NOT delete active lock
     const res2 = createMockRes();
     await authenticateGroupDevice(req1, res2 as any, () => {});
     await enforceIdempotency(req1, res2 as any, () => {
       res2.emit('close');
     });
+    assert.equal(deleteCalls.length, 1);
+
+    // Explicit releaseIdempotencyLock callback (uncaught error path) DOES release the lock
+    await res2.locals.releaseIdempotencyLock();
+    assert.equal(deleteCalls.length, 2);
+
+    // persistIdempotency flushes synchronously before res.json and prevents duplicate updateOne
+    const res3 = createMockRes();
+    await authenticateGroupDevice(req1, res3 as any, () => {});
+    await enforceIdempotency(req1, res3 as any, async () => {
+      await persistIdempotency(groupId, personId, res3 as any, 201, { id: 'sync-1' });
+      assert.equal(updateCalls, 1);
+      assert.equal(res3.locals.idempotencyPersisted, true);
+      res3.status(201).json({ id: 'sync-1' });
+    });
+    assert.equal(updateCalls, 1);
     assert.equal(deleteCalls.length, 2);
   });
 
@@ -581,7 +604,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     const kp = generateTestKeyPair();
 
     const calls: any[] = [];
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async (filter: any, update: any, opts: any) => {
+    t.mock.method(IdempotencyRecord, 'updateOne', async (filter: any, update: any, opts: any) => {
       calls.push({ filter, update, opts });
       return {};
     });
@@ -735,7 +758,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
       createdLock = doc;
       return doc;
     });
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async (_f: any, upd: any) => {
+    t.mock.method(IdempotencyRecord, 'updateOne', async (_f: any, upd: any) => {
       savedPayload = upd.$set;
       return {};
     });

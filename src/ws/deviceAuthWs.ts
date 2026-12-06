@@ -1,5 +1,6 @@
 import { replayPendingApprovalsToSocket as _replayPendingApprovalsToSocket } from "./auth";
 import {
+  notifyAccountDeleted as _notifyAccountDeleted,
   notifyApprovalResolved as _notifyApprovalResolved,
   notifyDeviceRevoked as _notifyDeviceRevoked,
   notifyGroupKicked as _notifyGroupKicked,
@@ -19,6 +20,7 @@ const notifyNewApprovalRequest = _notifyNewApprovalRequest;
 const notifyApprovalResolved = _notifyApprovalResolved;
 const notifyDeviceRevoked = _notifyDeviceRevoked;
 const notifyGroupKicked = _notifyGroupKicked;
+const notifyAccountDeleted = _notifyAccountDeleted;
 const notifyQueryInvalidation = _notifyQueryInvalidation;
 const notifyTrustedQueryInvalidation = _notifyTrustedQueryInvalidation;
 const initDeviceAuthWs = _initDeviceAuthWs;
@@ -30,6 +32,7 @@ export {
   notifyApprovalResolved,
   notifyDeviceRevoked,
   notifyGroupKicked,
+  notifyAccountDeleted,
   notifyQueryInvalidation,
   notifyTrustedQueryInvalidation,
   initDeviceAuthWs,

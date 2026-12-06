@@ -14,6 +14,7 @@ import {
   verifyPasskeyLogin,
   verifyPasskeyRegistration,
 } from '@/services/passkey';
+import { persistIdempotency } from '@/controllers/helpers';
 import { getAuthenticatedActor, getAuthenticatedPersonId } from '@/routers/helpers';
 import { sendErrorResponse } from '@/utils/errors';
 
@@ -95,6 +96,7 @@ passkeyRouter.post(
       const originHeader =
         typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
       const result = await createPasskeyRegistrationOptions(personId, originHeader);
+      await persistIdempotency(null, personId, res, 200, result);
       return res.status(200).json(result);
     } catch (error) {
       return sendErrorResponse(res, error);
@@ -119,6 +121,7 @@ passkeyRouter.post(
         originHeader,
         getAuthenticatedActor(res)
       );
+      await persistIdempotency(null, personId, res, 200, result);
       return res.status(200).json(result);
     } catch (error) {
       return sendErrorResponse(res, error);
@@ -139,6 +142,7 @@ passkeyRouter.delete(
         req.params.credentialId,
         getAuthenticatedActor(res)
       );
+      await persistIdempotency(null, personId, res, 200, result);
       return res.status(200).json(result);
     } catch (error) {
       return sendErrorResponse(res, error);

@@ -14,6 +14,7 @@ import {
   errorHandlerMiddleware,
   requestContextMiddleware,
 } from '@/middleware/requestContext';
+import { hashIp } from '@/utils/crypto';
 import { sendErrorResponse } from '@/utils/errors';
 import { initDeviceAuthWs } from '@/ws/deviceAuthWs';
 import { createMockRes, waitFor } from './helpers/testUtils';
@@ -22,6 +23,7 @@ describe('utils/logger & trace correlation', () => {
   it('redactSensitive masks tokens, secrets, signatures, recovery codes, and private jwk.d', () => {
     const sample = {
       personId: '507f1f77bcf86cd799439011',
+      email: 'alice@example.com',
       amount: 42.5,
       hasSignature: false,
       groupSecret: 'secret-123',
@@ -36,6 +38,7 @@ describe('utils/logger & trace correlation', () => {
 
     const redacted = redactSensitive(sample) as Record<string, any>;
     assert.equal(redacted.personId, '507f1f77bcf86cd799439011');
+    assert.equal(redacted.email, '[REDACTED]');
     assert.equal(redacted.amount, 42.5);
     assert.equal(redacted.hasSignature, false);
     assert.equal(redacted.groupSecret, '[REDACTED]');
@@ -197,6 +200,9 @@ describe('utils/logger & trace correlation', () => {
       assert.ok(openEvt);
       assert.equal(openEvt.traceId, 'ws-client-trace-77');
       assert.ok(typeof openEvt.connectionId === 'string' && openEvt.connectionId.length >= 16);
+      assert.match(openEvt.ip, /^[a-f0-9]{64}$/);
+      assert.notEqual(openEvt.ip, '127.0.0.1');
+      assert.equal(openEvt.ip, hashIp(openEvt.ip) ? openEvt.ip : '');
     } finally {
       if (prevLevel === undefined) delete process.env.LOG_LEVEL;
       else process.env.LOG_LEVEL = prevLevel;

@@ -75,7 +75,7 @@ export async function createPasskeyRegistrationOptions(
     attestationType: 'none',
     excludeCredentials: existingPasskeys.map(buildCredentialDescriptor),
     authenticatorSelection: {
-      residentKey: 'preferred',
+      residentKey: 'required',
       userVerification: 'required',
     },
   });

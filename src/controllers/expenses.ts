@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import {
   addExpenseToGroup,
+  clearExpenseDispute,
+  disputeExpense,
   getExpensesForGroup,
   getBalances,
   getSettlements,
@@ -20,7 +22,7 @@ const handleError = (res: Response, error: unknown) => {
 export const addExpenseHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const { description, amount, split_details } = req.body;
+    const { description, amount, paid_by, split_details, category, kind, source, expenseDate, notes } = req.body;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
 
     const transformedSplitDetails = split_details.map((split: any) => ({
@@ -31,8 +33,14 @@ export const addExpenseHandler = async (req: Request, res: Response) => {
     const expenseData = {
       description,
       amount,
-      paid_by: verifiedPersonId as any,
+      paid_by: (paid_by ?? verifiedPersonId) as any,
+      created_by: verifiedPersonId as any,
       split_details: transformedSplitDetails,
+      category,
+      kind,
+      source,
+      expenseDate,
+      notes,
     };
 
     const newExpense = await addExpenseToGroup(groupId, expenseData, {
@@ -93,14 +101,30 @@ export const getGroupSettlementsHandler = async (req: Request, res: Response) =>
 export const updateExpenseHandler = async (req: Request, res: Response) => {
   try {
     const { groupId, expenseId } = req.params;
-    const { description, amount, split_details, expectedVersion } = req.body;
+    const {
+      description,
+      amount,
+      paid_by,
+      split_details,
+      expectedVersion,
+      category,
+      kind,
+      source,
+      expenseDate,
+      notes,
+    } = req.body;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
 
     const expenseData = {
       description,
       amount,
-      paid_by: verifiedPersonId as any,
+      ...(paid_by !== undefined ? { paid_by } : {}),
       split_details,
+      category,
+      kind,
+      source,
+      expenseDate,
+      notes,
     };
     const updatedExpense = await updateExpenseInGroup(
       groupId,
@@ -177,6 +201,39 @@ export const getSettlementHistoryHandler = async (req: Request, res: Response) =
     const { groupId } = req.params;
     const history = await getSettlementHistory(groupId, parsePaginationQuery(req));
     return res.status(200).json(history);
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
+export const disputeExpenseHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, expenseId } = req.params;
+    const { reason } = req.body ?? {};
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+
+    const updated = await disputeExpense(groupId, expenseId, verifiedPersonId, reason, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updated);
+    return res.status(200).json(updated);
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
+export const clearExpenseDisputeHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, expenseId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+
+    const updated = await clearExpenseDispute(groupId, expenseId, verifiedPersonId, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updated);
+    return res.status(200).json(updated);
   } catch (error) {
     return handleError(res, error);
   }

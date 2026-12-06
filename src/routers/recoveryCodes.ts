@@ -12,6 +12,7 @@ import {
   getRecoveryCodesStatus,
   recoverWithCode,
 } from '@/services/recoveryCodes';
+import { persistIdempotency } from '@/controllers/helpers';
 import { getAuthenticatedActor, getAuthenticatedPersonId } from '@/routers/helpers';
 import { getCoordinationAdapter } from '@/utils/coordination';
 import { sendErrorResponse, TooManyRequestsError } from '@/utils/errors';
@@ -64,6 +65,7 @@ recoveryCodesRouter.post(
         personId,
         getAuthenticatedActor(res)
       );
+      await persistIdempotency(null, personId, res, 200, result);
       return res.status(200).json(result);
     } catch (error) {
       return sendErrorResponse(res, error);

@@ -1,10 +1,19 @@
-import { Expense, IExpense, ISplitDetail } from "@/models/expenses";
+import {
+  EXPENSE_CATEGORIES,
+  EXPENSE_KINDS,
+  EXPENSE_SOURCES,
+  Expense,
+  IExpense,
+  ISplitDetail,
+} from "@/models/expenses";
 import { Group } from "@/models/group";
 import { Balance } from "@/models/balance";
 import { Settlement } from "@/models/settlement";
 import mongoose from "mongoose";
+import { parseExpenseDate } from "@/utils/dates";
 import { runInTransaction } from "@/utils/db";
 import { logger } from "@/utils/logger";
+import { fromPaise, readPaise, toPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 
 import {
@@ -18,25 +27,22 @@ export { ConflictError, runInTransaction };
 
 const expensesLogger = logger.child({ component: "expenses" });
 
-const toCents = (amount: number): number => Math.round(amount * 100);
-const fromCents = (cents: number): number => cents / 100;
-
-const addDeltaCents = (
+const addDeltaPaise = (
   map: Map<string, number>,
   personId: string | mongoose.Types.ObjectId,
-  deltaCents: number
+  deltaPaise: number
 ) => {
-  if (deltaCents === 0) return;
+  if (deltaPaise === 0) return;
   const key = personId.toString();
-  map.set(key, (map.get(key) ?? 0) + deltaCents);
+  map.set(key, (map.get(key) ?? 0) + deltaPaise);
 };
 
 const applyBalanceDeltas = async (
   groupId: string | mongoose.Types.ObjectId,
-  deltasCents: Map<string, number>,
+  deltasPaise: Map<string, number>,
   session: mongoose.ClientSession
 ) => {
-  const nonZero = Array.from(deltasCents.entries()).filter(([, delta]) => delta !== 0);
+  const nonZero = Array.from(deltasPaise.entries()).filter(([, delta]) => delta !== 0);
   if (nonZero.length === 0) return;
 
   const personIds = nonZero.map(([id]) => id);
@@ -44,23 +50,26 @@ const applyBalanceDeltas = async (
     group: groupId,
     person: { $in: personIds },
   })
-    .select("person amount")
+    .select("person amount amountPaise")
     .session(session)
     .lean();
 
   const existingByPerson = new Map<string, number>();
   for (const doc of existingDocs) {
-    existingByPerson.set(doc.person.toString(), toCents(doc.amount || 0));
+    existingByPerson.set(doc.person.toString(), readPaise(doc));
   }
 
-  const ops = nonZero.map(([personId, deltaCents]) => {
-    const currentCents = existingByPerson.get(personId) ?? 0;
-    const nextAmount = fromCents(currentCents + deltaCents);
+  const ops = nonZero.map(([personId, deltaPaise]) => {
+    const currentPaise = existingByPerson.get(personId) ?? 0;
+    const nextPaise = currentPaise + deltaPaise;
     return {
       updateOne: {
         filter: { person: personId, group: groupId },
         update: {
-          $set: { amount: nextAmount },
+          $set: {
+            amountPaise: nextPaise,
+            amount: fromPaise(nextPaise),
+          },
           $setOnInsert: { publicKeys: [], claimToken: null },
         },
         upsert: true,
@@ -71,20 +80,76 @@ const applyBalanceDeltas = async (
   await Balance.bulkWrite(ops, { session });
 };
 
+export type ExpenseMutationInput = Partial<Omit<IExpense, "expenseDate">> & {
+  expenseDate?: Date | string | null;
+};
+
+const formatExpenseRow = (expense: any) => ({
+  ...expense,
+  amount: fromPaise(readPaise(expense)),
+  kind: expense.kind ?? "standard",
+  source: expense.source ?? "personal",
+  split_details: (expense.split_details || []).map((split: any) => ({
+    id: split.id?._id ?? split.id,
+    name: split.id?.name ?? "Former member",
+    share: fromPaise(readPaise(split)),
+  })),
+});
+
 export const addExpenseToGroup = async (
   groupId: string,
-  expenseData: Partial<IExpense>,
+  expenseData: ExpenseMutationInput,
   actor?: QueryInvalidationActor
 ): Promise<IExpense> => {
-  const { description, amount, paid_by, split_details } = expenseData;
+  const {
+    description,
+    amount,
+    paid_by,
+    created_by,
+    split_details,
+    category,
+    kind,
+    source,
+    expenseDate,
+    notes,
+  } = expenseData;
+
+  const effectivePaidBy = paid_by ?? actor?.personId;
+  if (!effectivePaidBy) {
+    throw new BadRequestError("paid_by is required.");
+  }
+  const effectiveCreator = actor?.personId ?? created_by ?? effectivePaidBy;
+
+  if (category !== undefined && !EXPENSE_CATEGORIES.includes(category)) {
+    throw new BadRequestError("Invalid expense category.");
+  }
+  if (kind !== undefined && !EXPENSE_KINDS.includes(kind)) {
+    throw new BadRequestError("Invalid expense kind.");
+  }
+  if (source !== undefined && !EXPENSE_SOURCES.includes(source)) {
+    throw new BadRequestError("Invalid expense source.");
+  }
+  const parsedExpenseDate =
+    expenseDate !== undefined && expenseDate !== null && expenseDate !== ""
+      ? parseExpenseDate(expenseDate)
+      : undefined;
+  const trimmedNotes = typeof notes === "string" ? notes.trim() : undefined;
 
   const { newExpense, memberIds } = await runInTransaction(async (session) => {
-    const amountCents = toCents(amount!);
-    const totalSplitCents = split_details!.reduce(
-      (sum: number, split: ISplitDetail) => sum + toCents(split.share),
+    const amountPaise = toPaise(amount!);
+    const normalizedSplits = split_details!.map((split: ISplitDetail) => {
+      const sharePaise = toPaise(split.share);
+      return {
+        id: split.id,
+        share: fromPaise(sharePaise),
+        sharePaise,
+      };
+    });
+    const totalSplitPaise = normalizedSplits.reduce(
+      (sum: number, split) => sum + split.sharePaise,
       0
     );
-    if (totalSplitCents !== amountCents) {
+    if (totalSplitPaise !== amountPaise) {
       throw new BadRequestError("The sum of splits must equal the total expense amount.");
     }
 
@@ -92,11 +157,14 @@ export const addExpenseToGroup = async (
     if (!group) {
       throw new NotFoundError("Group not found.");
     }
+    if (group.archivedAt) {
+      throw new BadRequestError("This group is archived.");
+    }
 
     const memberIdsSet = new Set(group.members.map((id) => id.toString()));
     const allInvolvedIds = [
-      paid_by,
-      ...split_details!.map((s: ISplitDetail) => s.id),
+      effectivePaidBy,
+      ...normalizedSplits.map((s) => s.id),
     ];
     for (const personId of allInvolvedIds) {
       if (!memberIdsSet.has(personId!.toString())) {
@@ -106,17 +174,34 @@ export const addExpenseToGroup = async (
       }
     }
 
+    const now = new Date();
     const [created] = await Expense.create(
-      [{ description, amount: fromCents(amountCents), paid_by, group: groupId, split_details }],
+      [
+        {
+          description,
+          amount: fromPaise(amountPaise),
+          amountPaise,
+          paid_by: effectivePaidBy,
+          created_by: effectiveCreator,
+          category: category ?? "other",
+          kind: kind ?? "standard",
+          source: source ?? "personal",
+          expenseDate: parsedExpenseDate ?? now,
+          ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+          disputes: [],
+          group: groupId,
+          split_details: normalizedSplits,
+        },
+      ],
       { session }
     );
 
-    const deltasCents = new Map<string, number>();
-    addDeltaCents(deltasCents, paid_by!, amountCents);
-    for (const split of split_details!) {
-      addDeltaCents(deltasCents, split.id, -toCents(split.share));
+    const deltasPaise = new Map<string, number>();
+    addDeltaPaise(deltasPaise, effectivePaidBy, amountPaise);
+    for (const split of normalizedSplits) {
+      addDeltaPaise(deltasPaise, split.id, -split.sharePaise);
     }
-    await applyBalanceDeltas(groupId, deltasCents, session);
+    await applyBalanceDeltas(groupId, deltasPaise, session);
 
     return { newExpense: created, memberIds: Array.from(memberIdsSet) };
   });
@@ -134,7 +219,8 @@ export const addExpenseToGroup = async (
   expensesLogger.info("expense.created", {
     groupId,
     expenseId: newExpense._id?.toString(),
-    paidBy: paid_by?.toString(),
+    paidBy: effectivePaidBy?.toString(),
+    createdBy: effectiveCreator?.toString(),
     amount: newExpense.amount,
     splitCount: split_details?.length ?? 0,
   });
@@ -163,6 +249,9 @@ export const getExpensesForGroup = async (
   const query = Expense.find(filter)
     .sort({ createdAt: -1, _id: -1 })
     .populate("paid_by", "name")
+    .populate("created_by", "name")
+    .populate("last_edited_by", "name")
+    .populate("disputes.person", "name")
     .populate("split_details.id", "name");
 
   if (opts?.paginated || opts?.limit !== undefined || opts?.before !== undefined) {
@@ -172,22 +261,14 @@ export const getExpensesForGroup = async (
   }
 
   const rawExpenses = await query.lean();
-  const mapRow = (expense: any) => ({
-    ...expense,
-    split_details: expense.split_details.map((split: any) => ({
-      id: split.id?._id ?? split.id,
-      name: split.id?.name ?? "Former member",
-      share: split.share,
-    })),
-  });
 
   if (!opts?.paginated && opts?.limit === undefined && opts?.before === undefined) {
-    return rawExpenses.map(mapRow);
+    return rawExpenses.map(formatExpenseRow);
   }
 
   const hasMore = rawExpenses.length > pageSize;
   const sliced = hasMore ? rawExpenses.slice(0, pageSize) : rawExpenses;
-  const items = sliced.map(mapRow);
+  const items = sliced.map(formatExpenseRow);
   const nextCursor = hasMore && items.length > 0 ? String(items[items.length - 1]._id) : null;
   return { items, nextCursor, hasMore };
 };
@@ -205,8 +286,9 @@ export const deleteExpenseFromGroup = async (
       throw new NotFoundError("Expense not found.");
     }
 
-    if (expense.paid_by.toString() !== verifiedPersonId) {
-      throw new ForbiddenError("Only the person who paid this expense can delete it.");
+    const effectiveCreator = (expense.created_by ?? expense.paid_by).toString();
+    if (effectiveCreator !== verifiedPersonId) {
+      throw new ForbiddenError("Only the person who added this expense can edit/delete it.");
     }
 
     if (expense.deletedAt) {
@@ -243,13 +325,24 @@ export const deleteExpenseFromGroup = async (
       );
     }
 
-    const { group, amount, paid_by, split_details } = expense;
-    const deltasCents = new Map<string, number>();
-    addDeltaCents(deltasCents, paid_by, -toCents(amount));
-    for (const split of split_details) {
-      addDeltaCents(deltasCents, split.id, toCents(split.share));
+    const groupDoc = await Group.findById(groupId)
+      .select("members archivedAt")
+      .session(session)
+      .lean();
+    if (!groupDoc) {
+      throw new NotFoundError("Group not found.");
     }
-    await applyBalanceDeltas(group, deltasCents, session);
+    if (groupDoc.archivedAt) {
+      throw new BadRequestError("This group is archived.");
+    }
+
+    const { group, paid_by, split_details } = expense;
+    const deltasPaise = new Map<string, number>();
+    addDeltaPaise(deltasPaise, paid_by, -readPaise(expense));
+    for (const split of split_details) {
+      addDeltaPaise(deltasPaise, split.id, readPaise(split));
+    }
+    await applyBalanceDeltas(group, deltasPaise, session);
 
     // Soft delete (tombstone) so offline edits receive a 409 Conflict instead of a blind 404
     await Expense.findByIdAndUpdate(
@@ -258,8 +351,7 @@ export const deleteExpenseFromGroup = async (
       { session }
     );
 
-    const groupDoc = await Group.findById(groupId).select("members").session(session).lean();
-    return (groupDoc?.members || []).map((id: any) => id.toString());
+    return (groupDoc.members || []).map((id: any) => id.toString());
   });
 
   if (memberIds.length > 0) {
@@ -285,19 +377,46 @@ export const deleteExpenseFromGroup = async (
 export const updateExpenseInGroup = async (
   groupId: string,
   expenseId: string,
-  newExpenseData: Partial<IExpense>,
+  newExpenseData: ExpenseMutationInput,
   verifiedPersonId: string,
   expectedVersion?: number,
   actor?: QueryInvalidationActor
 ): Promise<IExpense> => {
+  const {
+    description,
+    amount,
+    paid_by,
+    split_details,
+    category,
+    kind,
+    source,
+    expenseDate,
+    notes,
+  } = newExpenseData;
+
+  if (category !== undefined && !EXPENSE_CATEGORIES.includes(category)) {
+    throw new BadRequestError("Invalid expense category.");
+  }
+  if (kind !== undefined && !EXPENSE_KINDS.includes(kind)) {
+    throw new BadRequestError("Invalid expense kind.");
+  }
+  if (source !== undefined && !EXPENSE_SOURCES.includes(source)) {
+    throw new BadRequestError("Invalid expense source.");
+  }
+  const parsedExpenseDate =
+    expenseDate !== undefined && expenseDate !== null && expenseDate !== ""
+      ? parseExpenseDate(expenseDate)
+      : undefined;
+
   const { updatedExpense, memberIds } = await runInTransaction(async (session) => {
     const oldExpense = await Expense.findOne({ _id: expenseId, group: groupId }).session(session);
     if (!oldExpense) {
       throw new NotFoundError("Expense not found to update.");
     }
 
-    if (oldExpense.paid_by.toString() !== verifiedPersonId) {
-      throw new ForbiddenError("Only the person who paid this expense can update it.");
+    const effectiveCreator = (oldExpense.created_by ?? oldExpense.paid_by).toString();
+    if (effectiveCreator !== verifiedPersonId) {
+      throw new ForbiddenError("Only the person who added this expense can edit/delete it.");
     }
 
     if (oldExpense.deletedAt) {
@@ -331,28 +450,37 @@ export const updateExpenseInGroup = async (
       );
     }
 
-    const { description, amount, paid_by, split_details } = newExpenseData;
+    const nextPaidBy = paid_by ?? oldExpense.paid_by;
 
-    if (!split_details || !amount || !paid_by) {
+    if (!split_details || !amount || !nextPaidBy) {
       throw new BadRequestError("Missing required expense data.");
     }
 
-    // Validate new splits (exact integer-cent equality) before mutating balances
-    const newAmountCents = toCents(amount);
-    const totalSplitCents = split_details.reduce(
-      (sum, split) => sum + toCents(split.share),
+    // Validate new splits (exact integer-paise equality) before mutating balances
+    const newAmountPaise = toPaise(amount);
+    const normalizedSplits = split_details.map((split) => {
+      const sharePaise = toPaise(split.share);
+      return {
+        id: split.id,
+        share: fromPaise(sharePaise),
+        sharePaise,
+      };
+    });
+    const totalSplitPaise = normalizedSplits.reduce(
+      (sum, split) => sum + split.sharePaise,
       0
     );
-    if (totalSplitCents !== newAmountCents) {
+    if (totalSplitPaise !== newAmountPaise) {
       throw new BadRequestError("The sum of new splits must equal the new total amount.");
     }
 
-    // Validate all people in the new split are still group members
+    // Validate all people in the new split are still group members and group is not archived
     const group = await Group.findById(oldExpense.group).session(session);
     if (!group) throw new NotFoundError("Group not found.");
+    if (group.archivedAt) throw new BadRequestError("This group is archived.");
 
     const memberIdsSet = new Set(group.members.map((id) => id.toString()));
-    const allInvolvedIds = [paid_by, ...split_details.map((s) => s.id)];
+    const allInvolvedIds = [nextPaidBy, ...normalizedSplits.map((s) => s.id)];
     for (const personId of allInvolvedIds) {
       if (!memberIdsSet.has(personId!.toString())) {
         throw new BadRequestError(`Person with ID ${personId} is not a member of this group.`);
@@ -360,26 +488,46 @@ export const updateExpenseInGroup = async (
     }
 
     // Compute combined net balance delta (reverse old + apply new) in a single bulkWrite
-    const deltasCents = new Map<string, number>();
-    addDeltaCents(deltasCents, oldExpense.paid_by, -toCents(oldExpense.amount));
+    const deltasPaise = new Map<string, number>();
+    addDeltaPaise(deltasPaise, oldExpense.paid_by, -readPaise(oldExpense));
     for (const split of oldExpense.split_details) {
-      addDeltaCents(deltasCents, split.id, toCents(split.share));
+      addDeltaPaise(deltasPaise, split.id, readPaise(split));
     }
-    addDeltaCents(deltasCents, paid_by, newAmountCents);
-    for (const split of split_details) {
-      addDeltaCents(deltasCents, split.id, -toCents(split.share));
+    addDeltaPaise(deltasPaise, nextPaidBy, newAmountPaise);
+    for (const split of normalizedSplits) {
+      addDeltaPaise(deltasPaise, split.id, -split.sharePaise);
     }
-    await applyBalanceDeltas(oldExpense.group, deltasCents, session);
+    await applyBalanceDeltas(oldExpense.group, deltasPaise, session);
+
+    const updatePayload: Record<string, any> = {
+      description,
+      amount: fromPaise(newAmountPaise),
+      amountPaise: newAmountPaise,
+      paid_by: nextPaidBy,
+      split_details: normalizedSplits,
+      last_edited_by: verifiedPersonId,
+      last_edited_at: new Date(),
+      version: (oldExpense.version ?? 1) + 1,
+    };
+    if (category !== undefined) {
+      updatePayload.category = category;
+    }
+    if (kind !== undefined) {
+      updatePayload.kind = kind;
+    }
+    if (source !== undefined) {
+      updatePayload.source = source;
+    }
+    if (parsedExpenseDate !== undefined) {
+      updatePayload.expenseDate = parsedExpenseDate;
+    }
+    if (notes !== undefined) {
+      updatePayload.notes = typeof notes === "string" ? notes.trim() : "";
+    }
 
     const updated = await Expense.findByIdAndUpdate(
       expenseId,
-      {
-        description,
-        amount: fromCents(newAmountCents),
-        paid_by,
-        split_details,
-        version: (oldExpense.version ?? 1) + 1,
-      },
+      updatePayload,
       { new: true, session }
     );
 
@@ -420,7 +568,7 @@ export const getBalances = async (groupId: string) => {
 
   return balances.map((b) => ({
     person: b.person,
-    balance: fromCents(toCents(b.amount || 0)),
+    balance: fromPaise(readPaise(b)),
   }));
 };
 
@@ -431,15 +579,15 @@ export const getSettlements = async (groupId: string) => {
   }
   const rawBalances = await rawBalancesQuery.lean();
 
-  const debtors: { person: any; cents: number }[] = [];
-  const creditors: { person: any; cents: number }[] = [];
+  const debtors: { person: any; paise: number }[] = [];
+  const creditors: { person: any; paise: number }[] = [];
 
   for (const b of rawBalances) {
-    const cents = toCents(b.amount || 0);
-    if (cents < 0) {
-      debtors.push({ person: b.person, cents: -cents });
-    } else if (cents > 0) {
-      creditors.push({ person: b.person, cents });
+    const paise = readPaise(b);
+    if (paise < 0) {
+      debtors.push({ person: b.person, paise: -paise });
+    } else if (paise > 0) {
+      creditors.push({ person: b.person, paise });
     }
   }
 
@@ -448,30 +596,30 @@ export const getSettlements = async (groupId: string) => {
   while (debtors.length > 0 && creditors.length > 0) {
     let maxDebtorIdx = 0;
     for (let i = 1; i < debtors.length; i++) {
-      if (debtors[i].cents > debtors[maxDebtorIdx].cents) maxDebtorIdx = i;
+      if (debtors[i].paise > debtors[maxDebtorIdx].paise) maxDebtorIdx = i;
     }
     let maxCreditorIdx = 0;
     for (let i = 1; i < creditors.length; i++) {
-      if (creditors[i].cents > creditors[maxCreditorIdx].cents) maxCreditorIdx = i;
+      if (creditors[i].paise > creditors[maxCreditorIdx].paise) maxCreditorIdx = i;
     }
 
     const debtor = debtors[maxDebtorIdx];
     const creditor = creditors[maxCreditorIdx];
-    const transferCents = Math.min(debtor.cents, creditor.cents);
+    const transferPaise = Math.min(debtor.paise, creditor.paise);
 
-    if (transferCents > 0) {
+    if (transferPaise > 0) {
       transactions.push({
         from: debtor.person,
         to: creditor.person,
-        amount: fromCents(transferCents),
+        amount: fromPaise(transferPaise),
       });
     }
 
-    debtor.cents -= transferCents;
-    creditor.cents -= transferCents;
+    debtor.paise -= transferPaise;
+    creditor.paise -= transferPaise;
 
-    if (debtor.cents === 0) debtors.splice(maxDebtorIdx, 1);
-    if (creditor.cents === 0) creditors.splice(maxCreditorIdx, 1);
+    if (debtor.paise === 0) debtors.splice(maxDebtorIdx, 1);
+    if (creditor.paise === 0) creditors.splice(maxCreditorIdx, 1);
   }
   return transactions;
 };
@@ -488,6 +636,7 @@ export const recordSettlement = async (
   const { settlement, memberIds } = await runInTransaction(async (session) => {
     const group = await Group.findById(groupId).session(session);
     if (!group) throw new NotFoundError("Group not found.");
+    if (group.archivedAt) throw new BadRequestError("This group is archived.");
 
     const memberIdsSet = new Set(group.members.map((id) => id.toString()));
     if (!memberIdsSet.has(fromPersonId) || !memberIdsSet.has(toPersonId)) {
@@ -498,39 +647,40 @@ export const recordSettlement = async (
       throw new BadRequestError("You cannot record a settlement with yourself.");
     }
 
-    const amountCents = toCents(amount);
-    if (amountCents <= 0) throw new BadRequestError("Settlement amount must be greater than zero.");
+    const amountPaise = toPaise(amount);
+    if (amountPaise <= 0) throw new BadRequestError("Settlement amount must be greater than zero.");
 
     const fromBalDoc = await Balance.findOne({ person: fromPersonId, group: groupId }).session(session);
-    const fromCentsVal = fromBalDoc ? toCents(fromBalDoc.amount || 0) : 0;
-    if (fromCentsVal >= 0) {
+    const fromPaiseVal = fromBalDoc ? readPaise(fromBalDoc) : 0;
+    if (fromPaiseVal >= 0) {
       throw new BadRequestError("You do not have an outstanding debt to settle in this group.");
     }
-    if (amountCents > Math.abs(fromCentsVal)) {
+    if (amountPaise > Math.abs(fromPaiseVal)) {
       throw new BadRequestError("Settlement amount cannot exceed your outstanding debt.");
     }
 
     const toBalDoc = await Balance.findOne({ person: toPersonId, group: groupId }).session(session);
-    const toCentsVal = toBalDoc ? toCents(toBalDoc.amount || 0) : 0;
-    if (toCentsVal <= 0) {
+    const toPaiseVal = toBalDoc ? readPaise(toBalDoc) : 0;
+    if (toPaiseVal <= 0) {
       throw new BadRequestError("Recipient does not have a positive creditor balance in this group.");
     }
-    if (amountCents > toCentsVal) {
+    if (amountPaise > toPaiseVal) {
       throw new BadRequestError("Settlement amount cannot exceed recipient's owed balance.");
     }
 
     // from pays to → from balance goes up (less owed), to balance goes down
-    const deltasCents = new Map<string, number>();
-    addDeltaCents(deltasCents, fromPersonId, amountCents);
-    addDeltaCents(deltasCents, toPersonId, -amountCents);
-    await applyBalanceDeltas(groupId, deltasCents, session);
+    const deltasPaise = new Map<string, number>();
+    addDeltaPaise(deltasPaise, fromPersonId, amountPaise);
+    addDeltaPaise(deltasPaise, toPersonId, -amountPaise);
+    await applyBalanceDeltas(groupId, deltasPaise, session);
 
     const created = await Settlement.create(
       [{
         group: groupId,
         from: fromPersonId,
         to: toPersonId,
-        amount: fromCents(amountCents),
+        amount: fromPaise(amountPaise),
+        amountPaise,
         note,
       }],
       { session }
@@ -574,6 +724,7 @@ export const voidSettlement = async (
     ]);
     if (!settlement) throw new NotFoundError("Settlement not found.");
     if (!group) throw new NotFoundError("Group not found.");
+    if (group.archivedAt) throw new BadRequestError("This group is archived.");
 
     const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
     const isAllowed =
@@ -584,11 +735,11 @@ export const voidSettlement = async (
       throw new ForbiddenError("Only settlement participants or the group owner can void a settlement.");
     }
 
-    const amountCents = toCents(settlement.amount || 0);
-    const deltasCents = new Map<string, number>();
-    addDeltaCents(deltasCents, settlement.from, -amountCents);
-    addDeltaCents(deltasCents, settlement.to, amountCents);
-    await applyBalanceDeltas(groupId, deltasCents, session);
+    const amountPaise = readPaise(settlement);
+    const deltasPaise = new Map<string, number>();
+    addDeltaPaise(deltasPaise, settlement.from, -amountPaise);
+    addDeltaPaise(deltasPaise, settlement.to, amountPaise);
+    await applyBalanceDeltas(groupId, deltasPaise, session);
 
     await Settlement.deleteOne({ _id: settlementId, group: groupId }, { session });
 
@@ -638,7 +789,10 @@ export const getSettlementHistory = async (
     query.limit(200);
   }
 
-  const rows = await query.lean();
+  const rows = (await query.lean()).map((row: any) => ({
+    ...row,
+    amount: fromPaise(readPaise(row)),
+  }));
   if (!opts?.paginated && opts?.limit === undefined && opts?.before === undefined) {
     return rows;
   }
@@ -648,3 +802,118 @@ export const getSettlementHistory = async (
   const nextCursor = hasMore && items.length > 0 ? String((items[items.length - 1] as any)._id) : null;
   return { items, nextCursor, hasMore };
 };
+
+const mutateExpenseDisputes = async (
+  groupId: string,
+  expenseId: string,
+  verifiedPersonId: string,
+  computeDisputes: (expense: IExpense) => any[],
+  logEvent: string,
+  actor?: QueryInvalidationActor
+) => {
+  const { updatedExpense, memberIds } = await runInTransaction(async (session) => {
+    const [expense, group] = await Promise.all([
+      Expense.findOne({ _id: expenseId, group: groupId }).session(session),
+      Group.findById(groupId).select("members archivedAt").session(session).lean(),
+    ]);
+    if (!group) throw new NotFoundError("Group not found.");
+    if (group.archivedAt) throw new BadRequestError("This group is archived.");
+
+    const memberIdsList = (group.members || []).map((m: any) => m.toString());
+    if (!memberIdsList.includes(verifiedPersonId)) {
+      throw new ForbiddenError("You are not a member of this group.");
+    }
+    if (!expense || expense.deletedAt) {
+      throw new NotFoundError("Expense not found.");
+    }
+
+    const nextDisputes = computeDisputes(expense);
+    const updated = await Expense.findByIdAndUpdate(
+      expenseId,
+      { $set: { disputes: nextDisputes } },
+      { new: true, session }
+    )
+      .populate("paid_by", "name")
+      .populate("created_by", "name")
+      .populate("last_edited_by", "name")
+      .populate("disputes.person", "name")
+      .populate("split_details.id", "name")
+      .lean();
+
+    return {
+      updatedExpense: formatExpenseRow(updated),
+      memberIds: memberIdsList,
+    };
+  });
+
+  notifyQueryInvalidation(memberIds, [["group", groupId, "expenses"]], actor);
+
+  expensesLogger.info(logEvent, {
+    groupId,
+    expenseId,
+    personId: verifiedPersonId,
+  });
+
+  return updatedExpense;
+};
+
+export const disputeExpense = async (
+  groupId: string,
+  expenseId: string,
+  verifiedPersonId: string,
+  reason?: string,
+  actor?: QueryInvalidationActor
+) =>
+  mutateExpenseDisputes(
+    groupId,
+    expenseId,
+    verifiedPersonId,
+    (expense) => {
+      const effectiveCreator = (expense.created_by ?? expense.paid_by).toString();
+      if (effectiveCreator === verifiedPersonId) {
+        throw new BadRequestError("You cannot dispute an expense you added.");
+      }
+
+      const existingDisputes = Array.isArray(expense.disputes) ? [...expense.disputes] : [];
+      const trimmedReason = typeof reason === "string" ? reason.trim() : "";
+      const nextEntry = {
+        person: new mongoose.Types.ObjectId(verifiedPersonId),
+        ...(trimmedReason ? { reason: trimmedReason } : {}),
+        createdAt: new Date(),
+      };
+      const existingIdx = existingDisputes.findIndex(
+        (d: any) => (d.person?._id ?? d.person).toString() === verifiedPersonId
+      );
+      if (existingIdx >= 0) {
+        existingDisputes[existingIdx] = nextEntry;
+      } else {
+        existingDisputes.push(nextEntry);
+      }
+      return existingDisputes;
+    },
+    "expense.disputed",
+    actor
+  );
+
+export const clearExpenseDispute = async (
+  groupId: string,
+  expenseId: string,
+  verifiedPersonId: string,
+  actor?: QueryInvalidationActor
+) =>
+  mutateExpenseDisputes(
+    groupId,
+    expenseId,
+    verifiedPersonId,
+    (expense) => {
+      const effectiveCreator = (expense.created_by ?? expense.paid_by).toString();
+      const existingDisputes = Array.isArray(expense.disputes) ? expense.disputes : [];
+      return effectiveCreator === verifiedPersonId
+        ? []
+        : existingDisputes.filter(
+            (d: any) => (d.person?._id ?? d.person).toString() !== verifiedPersonId
+          );
+    },
+    "expense.dispute_cleared",
+    actor
+  );

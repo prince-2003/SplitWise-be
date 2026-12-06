@@ -4,7 +4,7 @@ import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Person } from "@/models/user";
 import { getCoordinationAdapter } from "@/utils/coordination";
-import { generateToken, sha256Hex } from "@/utils/crypto";
+import { generateToken, safeStringEqual, sha256Hex } from "@/utils/crypto";
 import { parsePublicKeyJwk } from "@/utils/deviceKeys";
 import {
   BadRequestError,
@@ -112,14 +112,63 @@ export async function completeTrustedDeviceRecovery(
   return { kid, secrets };
 }
 
+const MAX_SYNTHETIC_APPROVALS = 10_000;
+const syntheticApprovals = new Map<string, { pollTokenHash: string; expiresAt: number }>();
+
+function pruneSyntheticApprovals(now = Date.now()): void {
+  for (const [id, entry] of syntheticApprovals) {
+    if (entry.expiresAt <= now) {
+      syntheticApprovals.delete(id);
+    }
+  }
+  while (syntheticApprovals.size >= MAX_SYNTHETIC_APPROVALS) {
+    const oldestKey = syntheticApprovals.keys().next().value;
+    if (!oldestKey) break;
+    syntheticApprovals.delete(oldestKey);
+  }
+}
+
+export function getSyntheticApproval(
+  requestId: string
+): { pollTokenHash: string; expiresAt: number } | null {
+  const entry = syntheticApprovals.get(requestId);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    syntheticApprovals.delete(requestId);
+    return null;
+  }
+  return entry;
+}
+
+function createSyntheticApprovalResponse() {
+  const now = Date.now();
+  pruneSyntheticApprovals(now);
+  const requestId = new mongoose.Types.ObjectId().toString();
+  const code = String(randomInt(100000, 1000000));
+  const pollToken = generateToken();
+  syntheticApprovals.set(requestId, {
+    pollTokenHash: sha256Hex(pollToken),
+    expiresAt: now + TTL_MS,
+  });
+  return {
+    requiresApproval: true as const,
+    hasRegisteredDevices: true as const,
+    requestId,
+    code,
+    pollToken,
+  };
+}
+
 export const requestDeviceApproval = async (
   email: string,
   publicKeyJwk: Record<string, any>,
   deviceLabel?: string
 ) => {
+  const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
+
   const person = await Person.findOne({ email: email.trim().toLowerCase() }).lean();
   if (!person) {
-    return { requiresApproval: false, hasRegisteredDevices: false };
+    return createSyntheticApprovalResponse();
   }
 
   const personId = person._id.toString();
@@ -134,10 +183,8 @@ export const requestDeviceApproval = async (
       })
     );
   if (!hasPersonDevice && !hasBalanceDevice) {
-    return { requiresApproval: false, hasRegisteredDevices: false };
+    return createSyntheticApprovalResponse();
   }
-
-  const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
 
   // Per-email flood limit across all source IPs (prevents approval-popup DoS against known emails)
   const reqCount = await getCoordinationAdapter().incrementWindow(
@@ -270,7 +317,21 @@ export const getDeviceApprovalStatus = async (
   prefetchedDoc?: any
 ) => {
   const doc = prefetchedDoc ?? (await DeviceAuthRequest.findById(requestId).lean());
-  if (!doc || doc.kind !== "approval" || doc.expiresAt < new Date()) {
+  if (!doc) {
+    const synthetic = getSyntheticApproval(requestId);
+    if (!synthetic) {
+      return { status: "expired" as const };
+    }
+    const providedHash = pollToken ? sha256Hex(pollToken.trim()) : "";
+    if (!pollToken || !safeStringEqual(providedHash, synthetic.pollTokenHash)) {
+      deviceAuthLogger.warn("device_auth.approval_poll_unauthorized", {
+        requestId,
+      });
+      throw new ForbiddenError("Unauthorized device approval poll.");
+    }
+    return { status: "pending" as const };
+  }
+  if (doc.kind !== "approval" || doc.expiresAt < new Date()) {
     return { status: "expired" as const };
   }
   if (doc.pollTokenHash) {

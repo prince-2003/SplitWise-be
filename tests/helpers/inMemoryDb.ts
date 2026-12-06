@@ -7,6 +7,9 @@ import { Expense } from '@/models/expenses';
 import { Settlement } from '@/models/settlement';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { IdempotencyRecord } from '@/models/idempotency';
+import { WebAuthnChallenge } from '@/models/webauthnChallenge';
+import { Nudge } from '@/models/nudge';
+import { RecurringTemplate } from '@/models/recurringTemplate';
 
 type CollectionName =
   | 'persons'
@@ -15,7 +18,10 @@ type CollectionName =
   | 'expenses'
   | 'settlements'
   | 'deviceAuthRequests'
-  | 'idempotencyRecords';
+  | 'idempotencyRecords'
+  | 'webauthnChallenges'
+  | 'nudges'
+  | 'recurringTemplates';
 
 function cloneValue<T>(val: T): T {
   if (val === null || val === undefined) return val;
@@ -94,13 +100,30 @@ function matchesCondition(docVal: any, cond: any): boolean {
           const a = docVal instanceof Date ? docVal.getTime() : docVal;
           const b = expected instanceof Date ? expected.getTime() : expected;
           if (!(a > b)) return false;
+        } else if (op === '$gte') {
+          const a = docVal instanceof Date ? docVal.getTime() : docVal;
+          const b = expected instanceof Date ? expected.getTime() : expected;
+          if (!(a >= b)) return false;
         } else if (op === '$lt') {
           const a = docVal instanceof Date ? docVal.getTime() : docVal;
           const b = expected instanceof Date ? expected.getTime() : expected;
           if (!(a < b)) return false;
+        } else if (op === '$lte') {
+          const a = docVal instanceof Date ? docVal.getTime() : docVal;
+          const b = expected instanceof Date ? expected.getTime() : expected;
+          if (!(a <= b)) return false;
         } else if (op === '$exists') {
           const exists = docVal !== undefined;
           if (Boolean(expected) !== exists) return false;
+        } else if (op === '$all') {
+          const reqList = Array.isArray(expected) ? expected : [];
+          if (!Array.isArray(docVal) || !reqList.every((e) => docVal.some((item) => valuesEqual(item, e)))) {
+            return false;
+          }
+        } else if (op === '$size') {
+          if (!Array.isArray(docVal) || docVal.length !== Number(expected)) {
+            return false;
+          }
         }
       }
       return true;
@@ -154,6 +177,9 @@ export class InMemoryMongoStore {
     settlements: [],
     deviceAuthRequests: [],
     idempotencyRecords: [],
+    webauthnChallenges: [],
+    nudges: [],
+    recurringTemplates: [],
   };
 
   private snapshots = new Map<any, Record<CollectionName, any[]>>();
@@ -185,6 +211,12 @@ export class InMemoryMongoStore {
         if (seen.has(k)) throw makeDuplicateKeyError(`Duplicate IdempotencyRecord ${k}`);
         seen.add(k);
       }
+    } else if (col === 'webauthnChallenges') {
+      const seen = new Set<string>();
+      for (const c of this.collections.webauthnChallenges) {
+        if (seen.has(c.challengeId)) throw makeDuplicateKeyError(`Duplicate WebAuthnChallenge ${c.challengeId}`);
+        seen.add(c.challengeId);
+      }
     }
   }
 
@@ -197,6 +229,7 @@ export class InMemoryMongoStore {
       if (typeof doc.email === 'string') doc.email = doc.email.trim().toLowerCase();
       if (typeof doc.name === 'string') doc.name = doc.name.trim();
       if (!Array.isArray(doc.publicKeys)) doc.publicKeys = [];
+      if (!Array.isArray(doc.pushSubscriptions)) doc.pushSubscriptions = [];
       if (isInsert) {
         doc.createdAt = doc.createdAt ?? now;
         doc.updatedAt = doc.updatedAt ?? now;
@@ -208,6 +241,11 @@ export class InMemoryMongoStore {
       if (doc.owner) doc.owner = normalizeId(doc.owner);
       if (!doc.category) doc.category = 'default';
       if (!doc.groupSecret) doc.groupSecret = randomUUID();
+      if (doc.archivedAt === undefined) doc.archivedAt = null;
+      if (doc.archivedBy === undefined) doc.archivedBy = null;
+      if (doc.kittyEnabled === undefined) doc.kittyEnabled = false;
+      if (doc.kittyHolder === undefined) doc.kittyHolder = null;
+      else if (doc.kittyHolder !== null) doc.kittyHolder = normalizeId(doc.kittyHolder);
       if (isInsert) {
         doc.createdAt = doc.createdAt ?? now;
         doc.updatedAt = doc.updatedAt ?? now;
@@ -224,12 +262,23 @@ export class InMemoryMongoStore {
     } else if (col === 'expenses') {
       doc.group = normalizeId(doc.group);
       doc.paid_by = normalizeId(doc.paid_by);
+      if (doc.created_by) doc.created_by = normalizeId(doc.created_by);
+      if (doc.last_edited_by) doc.last_edited_by = normalizeId(doc.last_edited_by);
+      if (Array.isArray(doc.disputes)) {
+        doc.disputes = doc.disputes.map((d: any) => ({
+          ...d,
+          person: normalizeId(d.person),
+        }));
+      }
       if (Array.isArray(doc.split_details)) {
         doc.split_details = doc.split_details.map((s: any) => ({
           id: normalizeId(s.id),
           share: s.share,
+          ...(s.sharePaise !== undefined ? { sharePaise: s.sharePaise } : {}),
         }));
       }
+      if (!doc.kind) doc.kind = 'standard';
+      if (!doc.source) doc.source = 'personal';
       if (doc.version === undefined) doc.version = 1;
       if (doc.deletedAt === undefined) doc.deletedAt = null;
       if (doc.deletedBy === undefined) doc.deletedBy = null;
@@ -260,6 +309,37 @@ export class InMemoryMongoStore {
       doc.group = doc.group === undefined ? null : normalizeId(doc.group);
       if (doc.responseBody === undefined) doc.responseBody = null;
       if (!doc.createdAt) doc.createdAt = now;
+    } else if (col === 'webauthnChallenges') {
+      doc.person = doc.person === undefined || doc.person === null ? null : normalizeId(doc.person);
+      if (!doc.expiresAt) doc.expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+      if (isInsert) {
+        doc.createdAt = doc.createdAt ?? now;
+        doc.updatedAt = doc.updatedAt ?? now;
+      }
+    } else if (col === 'nudges') {
+      doc.group = normalizeId(doc.group);
+      doc.from = normalizeId(doc.from);
+      doc.to = normalizeId(doc.to);
+      if (doc.readAt === undefined) doc.readAt = null;
+      if (!doc.createdAt) doc.createdAt = now;
+    } else if (col === 'recurringTemplates') {
+      doc.group = normalizeId(doc.group);
+      doc.createdBy = normalizeId(doc.createdBy);
+      if (typeof doc.title === 'string') doc.title = doc.title.trim();
+      if (!doc.category) doc.category = 'other';
+      if (doc.dayOfMonth === undefined) doc.dayOfMonth = 1;
+      if (doc.paused === undefined) doc.paused = false;
+      if (Array.isArray(doc.split_details)) {
+        doc.split_details = doc.split_details.map((s: any) => ({
+          id: normalizeId(s.id),
+          share: s.share,
+          ...(s.sharePaise !== undefined ? { sharePaise: s.sharePaise } : {}),
+        }));
+      }
+      if (isInsert) {
+        doc.createdAt = doc.createdAt ?? now;
+        doc.updatedAt = doc.updatedAt ?? now;
+      }
     }
     return doc;
   }
@@ -313,6 +393,28 @@ export class InMemoryMongoStore {
           setByPath(next, k, arr);
         }
       }
+      if (update.$pull) {
+        for (const [k, cond] of Object.entries(update.$pull)) {
+          const arr = Array.isArray(getByPath(next, k)) ? [...getByPath(next, k)] : [];
+          const filtered = arr.filter((item) => {
+            if (
+              cond &&
+              typeof cond === 'object' &&
+              !(cond instanceof Date) &&
+              !(cond instanceof mongoose.Types.ObjectId) &&
+              !Array.isArray(cond)
+            ) {
+              const condKeys = Object.keys(cond);
+              if (condKeys.some((ck) => ck.startsWith('$'))) {
+                return !matchesCondition(item, cond);
+              }
+              return !(item && typeof item === 'object' && matchesFilter(item, cond));
+            }
+            return !valuesEqual(item, cond);
+          });
+          setByPath(next, k, filtered);
+        }
+      }
     }
     next.updatedAt = new Date();
     return next;
@@ -323,6 +425,8 @@ export class InMemoryMongoStore {
     if (!selectSpec) {
       if (col === 'groups') {
         delete out.groupSecret;
+      } else if (col === 'persons') {
+        delete out.pushSubscriptions;
       }
       return out;
     }
@@ -342,6 +446,9 @@ export class InMemoryMongoStore {
     if (col === 'groups' && !plusFields.includes('groupSecret')) {
       delete out.groupSecret;
     }
+    if (col === 'persons' && !plusFields.includes('pushSubscriptions')) {
+      delete out.pushSubscriptions;
+    }
     for (const f of excludes) {
       delete out[f];
     }
@@ -352,26 +459,33 @@ export class InMemoryMongoStore {
     const out = cloneValue(doc);
     for (const { path, select } of pops) {
       const fields = select ? select.split(/\s+/).filter(Boolean) : null;
-      const pickPerson = (idVal: any) => {
-        const p = this.collections.persons.find((x) => valuesEqual(x._id, idVal));
-        if (!p) return null;
-        if (!fields) return cloneValue(p);
-        const res: Record<string, any> = { _id: p._id };
+      const pickFrom = (colName: CollectionName, idVal: any) => {
+        const docFound = this.collections[colName].find((x) => valuesEqual(x._id, idVal));
+        if (!docFound) return null;
+        if (!fields) return cloneValue(docFound);
+        const res: Record<string, any> = { _id: docFound._id };
         for (const f of fields) {
-          if (f in p) res[f] = p[f];
+          if (f in docFound) res[f] = docFound[f];
         }
         return res;
       };
 
       if (path === 'members' && Array.isArray(out.members)) {
-        out.members = out.members.map(pickPerson).filter(Boolean);
+        out.members = out.members.map((id: any) => pickFrom('persons', id)).filter(Boolean);
       } else if (path === 'split_details.id' && Array.isArray(out.split_details)) {
         out.split_details = out.split_details.map((s: any) => ({
           ...s,
-          id: pickPerson(s.id),
+          id: pickFrom('persons', s.id),
         }));
+      } else if (path === 'disputes.person' && Array.isArray(out.disputes)) {
+        out.disputes = out.disputes.map((d: any) => ({
+          ...d,
+          person: pickFrom('persons', d.person),
+        }));
+      } else if (path === 'group' && out.group !== undefined) {
+        out.group = pickFrom('groups', out.group);
       } else if (out[path] !== undefined) {
-        out[path] = pickPerson(out[path]);
+        out[path] = pickFrom('persons', out[path]);
       }
     }
     return out;
@@ -472,6 +586,25 @@ export class InMemoryMongoStore {
     return query;
   }
 
+  private makeScalarQuery<T>(resolver: () => T): any {
+    const execute = async (): Promise<T> => resolver();
+    const query: any = {
+      session() {
+        return query;
+      },
+      lean() {
+        return query;
+      },
+      then(onFulfilled: any, onRejected: any) {
+        return execute().then(onFulfilled, onRejected);
+      },
+      catch(onRejected: any) {
+        return execute().catch(onRejected);
+      },
+    };
+    return query;
+  }
+
   private attachModel(t: any, Model: any, col: CollectionName) {
     const store = this;
 
@@ -495,14 +628,18 @@ export class InMemoryMongoStore {
       })
     );
 
-    t.mock.method(Model, 'exists', async (filter: Record<string, any> = {}) => {
-      const found = store.collections[col].find((d) => matchesFilter(d, filter));
-      return found ? { _id: found._id } : null;
-    });
+    t.mock.method(Model, 'exists', (filter: Record<string, any> = {}) =>
+      store.makeScalarQuery(() => {
+        const found = store.collections[col].find((d) => matchesFilter(d, filter));
+        return found ? { _id: found._id } : null;
+      })
+    );
 
-    t.mock.method(Model, 'countDocuments', async (filter: Record<string, any> = {}) => {
-      return store.collections[col].filter((d) => matchesFilter(d, filter)).length;
-    });
+    t.mock.method(Model, 'countDocuments', (filter: Record<string, any> = {}) =>
+      store.makeScalarQuery(
+        () => store.collections[col].filter((d) => matchesFilter(d, filter)).length
+      )
+    );
 
     t.mock.method(Model, 'create', async (input: any) => {
       const isArr = Array.isArray(input);
@@ -617,6 +754,12 @@ export class InMemoryMongoStore {
       return { deletedCount: 1 };
     });
 
+    t.mock.method(Model, 'deleteMany', async (filter: Record<string, any> = {}) => {
+      const beforeLen = store.collections[col].length;
+      store.collections[col] = store.collections[col].filter((d) => !matchesFilter(d, filter));
+      return { deletedCount: beforeLen - store.collections[col].length };
+    });
+
     t.mock.method(Model, 'bulkWrite', async (ops: any[]) => {
       for (const op of ops) {
         if (op.updateOne) {
@@ -654,6 +797,9 @@ export class InMemoryMongoStore {
     this.attachModel(t, Settlement, 'settlements');
     this.attachModel(t, DeviceAuthRequest, 'deviceAuthRequests');
     this.attachModel(t, IdempotencyRecord, 'idempotencyRecords');
+    this.attachModel(t, WebAuthnChallenge, 'webauthnChallenges');
+    this.attachModel(t, Nudge, 'nudges');
+    this.attachModel(t, RecurringTemplate, 'recurringTemplates');
 
     t.mock.method(mongoose, 'startSession', async () => {
       let inTx = false;

@@ -14,7 +14,6 @@ import {
 } from '@/utils/errors';
 import { serializeError } from '@/utils/logger';
 import {
-  buildCredentialDescriptor,
   getWebAuthnConfig,
   passkeyLogger,
   toPublicKeyBytes,
@@ -22,9 +21,9 @@ import {
 } from './config';
 
 /**
- * Generates WebAuthn login options. Uses empty allowCredentials when email is omitted
- * or unmatched to avoid leaking account existence, while preserving stored transports
- * (including "hybrid") for matched accounts with passkeys.
+ * Generates WebAuthn login options. Always uses empty allowCredentials to avoid
+ * leaking account existence or stored credential IDs, while preserving target
+ * person matching when an email is provided.
  */
 export async function createPasskeyLoginOptions(
   email?: string,
@@ -50,9 +49,7 @@ export async function createPasskeyLoginOptions(
   }
 
   const { rpId } = getWebAuthnConfig(originHeader);
-  const allowCredentials = matchedPerson?.passkeys
-    ? matchedPerson.passkeys.map(buildCredentialDescriptor)
-    : [];
+  const allowCredentials: any[] = [];
 
   const options = await webauthnAdapter.generateAuthenticationOptions({
     rpID: rpId,
@@ -71,7 +68,7 @@ export async function createPasskeyLoginOptions(
 
   passkeyLogger.debug('passkey.login_options_created', {
     rpId,
-    hasAllowCredentials: allowCredentials.length > 0,
+    hasEmail: Boolean(normalizedEmail),
   });
 
   return { challengeId, options };

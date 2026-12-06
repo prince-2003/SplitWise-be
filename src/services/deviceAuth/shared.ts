@@ -1,10 +1,13 @@
 import { Balance } from "@/models/balance";
 import { Group } from "@/models/group";
 import { computeKid } from "@/utils/crypto";
+import { runInTransaction } from "@/utils/db";
 import {
+  DeviceRevocationNotification,
+  emitDeviceRevocationNotifications,
   MAX_DEVICES,
   parsePublicKeyJwk,
-  recordDeviceRevocationsAndNotify,
+  recordDeviceRevocations,
   upsertPersonPublicKey,
 } from "@/utils/deviceKeys";
 import { logger } from "@/utils/logger";
@@ -51,120 +54,136 @@ export async function authorizeKeyAcrossAllGroups(
   const label = (deviceLabel || "Browser device").slice(0, 60);
   const now = new Date();
 
-  await upsertPersonPublicKey(personId, {
-    kid,
-    jwk: safeJwk,
-    label,
-    addedAt: now.toISOString(),
-  });
-
-  const groups = await Group.find({ members: personId }).select("+groupSecret").lean();
-  if (groups.length === 0) {
-    deviceAuthLogger.info("device_auth.key_authorized_across_groups", {
+  const { secrets, revocations } = await runInTransaction(async (session) => {
+    await upsertPersonPublicKey(
       personId,
-      kid,
-      groupCount: 0,
-      evictedCount: 0,
-    });
-    return { kid, secrets: [] };
-  }
-
-  const groupIds = groups.map((g) => g._id);
-  const existingBalances = await Balance.find({
-    person: personId,
-    group: { $in: groupIds },
-  }).lean();
-  const balanceByGroup = new Map<string, any>();
-  for (const b of existingBalances) {
-    balanceByGroup.set(b.group.toString(), b);
-  }
-
-  const evictedDevices = new Map<string, Record<string, any>>();
-  const bulkOps: any[] = [];
-  const secrets: { groupId: string; groupSecret: string }[] = [];
-
-  for (const g of groups) {
-    const gid = g._id.toString();
-    const balanceDoc = balanceByGroup.get(gid);
-    const keys: any[] = Array.isArray(balanceDoc?.publicKeys)
-      ? [...balanceDoc.publicKeys]
-      : [];
-
-    const existingIdx = keys.findIndex((k: any) => k.kid === kid);
-    if (existingIdx >= 0) {
-      keys[existingIdx] = {
-        ...keys[existingIdx],
+      {
+        kid,
         jwk: safeJwk,
         label,
-        trustedForAccount: true,
+        addedAt: now.toISOString(),
+      },
+      session
+    );
+
+    const groups = await Group.find({ members: personId })
+      .select("+groupSecret")
+      .session(session)
+      .lean();
+    if (groups.length === 0) {
+      return {
+        secrets: [] as { groupId: string; groupSecret: string }[],
+        revocations: [] as DeviceRevocationNotification[],
       };
-    } else {
-      while (keys.length >= MAX_DEVICES) {
-        const evicted = keys.shift();
-        const evictedJwk = evicted?.jwk || evicted;
-        if (evictedJwk?.x && evictedJwk?.y) {
-          const evictedKid = evicted?.kid || computeKid(evictedJwk);
-          if (evictedKid !== kid && !evictedDevices.has(evictedKid)) {
-            evictedDevices.set(evictedKid, evictedJwk);
+    }
+
+    const groupIds = groups.map((g) => g._id);
+    const existingBalances = await Balance.find({
+      person: personId,
+      group: { $in: groupIds },
+    })
+      .session(session)
+      .lean();
+    const balanceByGroup = new Map<string, any>();
+    for (const b of existingBalances) {
+      balanceByGroup.set(b.group.toString(), b);
+    }
+
+    const evictedDevices = new Map<string, Record<string, any>>();
+    const bulkOps: any[] = [];
+    const groupSecrets: { groupId: string; groupSecret: string }[] = [];
+
+    for (const g of groups) {
+      const gid = g._id.toString();
+      const balanceDoc = balanceByGroup.get(gid);
+      const keys: any[] = Array.isArray(balanceDoc?.publicKeys)
+        ? [...balanceDoc.publicKeys]
+        : [];
+
+      const existingIdx = keys.findIndex((k: any) => k.kid === kid);
+      if (existingIdx >= 0) {
+        keys[existingIdx] = {
+          ...keys[existingIdx],
+          jwk: safeJwk,
+          label,
+          trustedForAccount: true,
+        };
+      } else {
+        while (keys.length >= MAX_DEVICES) {
+          const evicted = keys.shift();
+          const evictedJwk = evicted?.jwk || evicted;
+          if (evictedJwk?.x && evictedJwk?.y) {
+            const evictedKid = evicted?.kid || computeKid(evictedJwk);
+            if (evictedKid !== kid && !evictedDevices.has(evictedKid)) {
+              evictedDevices.set(evictedKid, evictedJwk);
+            }
           }
         }
+        keys.push({ kid, jwk: safeJwk, label, trustedForAccount: true, addedAt: now });
       }
-      keys.push({ kid, jwk: safeJwk, label, trustedForAccount: true, addedAt: now });
-    }
 
-    if (balanceDoc) {
-      bulkOps.push({
-        updateOne: {
-          filter: { _id: balanceDoc._id },
-          update: { $set: { publicKeys: keys, claimToken: null } },
-        },
-      });
-    } else {
-      bulkOps.push({
-        updateOne: {
-          filter: { person: personId, group: g._id },
-          update: {
-            $set: { publicKeys: keys, claimToken: null },
-            $setOnInsert: { amount: 0 },
+      if (balanceDoc) {
+        bulkOps.push({
+          updateOne: {
+            filter: { _id: balanceDoc._id },
+            update: { $set: { publicKeys: keys, claimToken: null } },
           },
-          upsert: true,
-        },
-      });
+        });
+      } else {
+        bulkOps.push({
+          updateOne: {
+            filter: { person: personId, group: g._id },
+            update: {
+              $set: { publicKeys: keys, claimToken: null },
+              $setOnInsert: { amount: 0, amountPaise: 0 },
+            },
+            upsert: true,
+          },
+        });
+      }
+      groupSecrets.push({ groupId: gid, groupSecret: g.groupSecret });
     }
-    secrets.push({ groupId: gid, groupSecret: g.groupSecret });
-  }
 
-  if (bulkOps.length > 0) {
-    await Balance.bulkWrite(bulkOps);
-  }
-
-  // Notify any devices evicted due to MAX_DEVICES cap
-  const revocationsToEmit = [];
-  for (const [evictedKid, evictedJwk] of evictedDevices.entries()) {
-    const stillPresent = bulkOps.some((op) =>
-      (op.updateOne.update.$set.publicKeys || []).some(
-        (k: any) =>
-          (k.kid || (k.jwk?.x && k.jwk?.y ? computeKid(k.jwk) : "")) === evictedKid
-      )
-    );
-    if (!stillPresent) {
-      revocationsToEmit.push({
-        kid: evictedKid,
-        jwk: evictedJwk,
-        removeFromPerson: true,
-        reason: "max_devices_evicted",
-      });
+    if (bulkOps.length > 0) {
+      await Balance.bulkWrite(bulkOps, { session });
     }
-  }
-  if (revocationsToEmit.length > 0) {
-    await recordDeviceRevocationsAndNotify(personId, revocationsToEmit);
+
+    const revocationsToEmit = [];
+    for (const [evictedKid, evictedJwk] of evictedDevices.entries()) {
+      const stillPresent = bulkOps.some((op) =>
+        (op.updateOne.update.$set.publicKeys || []).some(
+          (k: any) =>
+            (k.kid || (k.jwk?.x && k.jwk?.y ? computeKid(k.jwk) : "")) === evictedKid
+        )
+      );
+      if (!stillPresent) {
+        revocationsToEmit.push({
+          kid: evictedKid,
+          jwk: evictedJwk,
+          removeFromPerson: true,
+          reason: "max_devices_evicted",
+        });
+      }
+    }
+
+    const txRevocations =
+      revocationsToEmit.length > 0
+        ? await recordDeviceRevocations(personId, revocationsToEmit, session)
+        : [];
+
+    return { secrets: groupSecrets, revocations: txRevocations };
+  });
+
+  // Notify any devices evicted due to MAX_DEVICES cap strictly after commit
+  if (revocations.length > 0) {
+    emitDeviceRevocationNotifications(personId, revocations);
   }
 
   deviceAuthLogger.info("device_auth.key_authorized_across_groups", {
     personId,
     kid,
     groupCount: secrets.length,
-    evictedCount: revocationsToEmit.length,
+    evictedCount: revocations.length,
   });
 
   return { kid, secrets };

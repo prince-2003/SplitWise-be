@@ -34,6 +34,7 @@ import {
 import { sha256Hex } from '@/utils/crypto';
 import { BadRequestError, ConflictError, NotFoundError, UnauthorizedError } from '@/utils/errors';
 import {
+  createMockSession,
   createQueryMock,
   generateTestKeyPair,
   newObjectId,
@@ -267,6 +268,7 @@ describe('services/recoveryCodes', () => {
     assert.equal(storedCodes[0].usedAt, null);
 
     // 3. Valid recovery code (with messy casing/spaces) succeeds and authorizes device key
+    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
     t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [] }));
     t.mock.method(Person, 'updateOne', async () => ({ modifiedCount: 1 }));
     t.mock.method(Group, 'find', () =>
@@ -434,7 +436,7 @@ describe('models & services/passkey', () => {
     assert.ok(regOpts.challengeId);
     assert.equal(regOpts.options.rp.id, 'localhost');
     assert.equal(regOpts.options.user.name, 'alice@example.com');
-    assert.equal(regOpts.options.authenticatorSelection?.residentKey, 'preferred');
+    assert.equal(regOpts.options.authenticatorSelection?.residentKey, 'required');
     assert.equal(regOpts.options.authenticatorSelection?.userVerification, 'required');
     assert.deepEqual(regOpts.options.excludeCredentials, [
       { id: 'existing-cred', type: 'public-key', transports: ['hybrid', 'internal'] },
@@ -610,7 +612,7 @@ describe('models & services/passkey', () => {
     assert.deepEqual(discOpts.options.allowCredentials, []);
     assert.equal(savedChallenges[discOpts.challengeId].person, null);
 
-    // 2. Email-targeted login -> includes hybrid transport in allowCredentials
+    // 2. Email-targeted login -> empty allowCredentials (anti-enumeration) while challenge binds personId
     t.mock.method(Person, 'findOne', () =>
       createQueryMock({
         _id: personId,
@@ -618,9 +620,7 @@ describe('models & services/passkey', () => {
       })
     );
     const targetedOpts = await createPasskeyLoginOptions('alice@example.com', 'http://localhost:5173');
-    assert.deepEqual(targetedOpts.options.allowCredentials, [
-      { id: credentialId, type: 'public-key', transports: ['hybrid', 'internal'] },
-    ]);
+    assert.deepEqual(targetedOpts.options.allowCredentials, []);
     assert.equal(savedChallenges[targetedOpts.challengeId].person, personId);
 
     // 3. Build a REAL WebAuthn assertion signed with an ECDSA P-256 key
@@ -657,6 +657,7 @@ describe('models & services/passkey', () => {
     assert.equal(deleteCalls, 0, 'Invalid JWK must not consume login challenge');
 
     // Valid assertion + BSON Binary (.lean() return shape on real MongoDB) + valid JWK
+    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
     const bsonBinaryPk = new mongoose.mongo.BSON.Binary(cosePublicKey);
     assert.deepEqual(toPublicKeyBytes(bsonBinaryPk), new Uint8Array(cosePublicKey));
     t.mock.method(Person, 'findOne', () =>
@@ -861,6 +862,7 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
     });
 
     t.mock.method(mongoose, 'connect', async () => mongoose);
+    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
 
     const indexPath = require.resolve('@/index');
     delete require.cache[indexPath];
@@ -896,7 +898,7 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
       t.mock.method(IdempotencyRecord, 'findOne', () => createQueryMock(null));
       t.mock.method(IdempotencyRecord, 'create', async (doc: any) => doc);
       t.mock.method(IdempotencyRecord, 'deleteOne', async () => ({ deletedCount: 1 }));
-      t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+      t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
       // 1. Unauthenticated protected route -> 401
       const unauthPasskeys = await fetch(`${baseUrl}/users/passkeys`);
@@ -1088,9 +1090,7 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
       });
       assert.equal(loginOptsRes.status, 200);
       const loginOptsBody: any = await loginOptsRes.json();
-      assert.deepEqual(loginOptsBody.options.allowCredentials, [
-        { id: credId, type: 'public-key', transports: ['hybrid'] },
-      ]);
+      assert.deepEqual(loginOptsBody.options.allowCredentials, []);
 
       const { cosePublicKey, assertion } = buildRealSignedAssertion({
         credentialId: credId,
@@ -1164,7 +1164,7 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
         idempStore.delete(keyOf(filter));
         return { deletedCount: 1 };
       });
-      t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async (filter: any, update: any) => {
+      t.mock.method(IdempotencyRecord, 'updateOne', async (filter: any, update: any) => {
         const k = keyOf(filter);
         const existing = idempStore.get(k) || { ...filter };
         idempStore.set(k, { ...existing, ...(update.$set || {}) });

@@ -170,7 +170,22 @@ describe('services/user & controllers/user', () => {
     }));
 
     const pRace = await createPerson({ email: 'alice@example.com', name: 'Alice' });
-    assert.equal(pRace.name, 'Existing Alice');
+    assert.equal(pRace.name, 'Alice');
+
+    // Existing account with keyAttached === false masks stored name to input name
+    t.mock.method(Balance, 'exists', async () => ({ _id: newObjectId() }));
+    t.mock.method(Person, 'findOneAndUpdate', async () => ({
+      _id: personId,
+      email: 'alice@example.com',
+      name: 'Secret Stored Name',
+      publicKeys: [],
+    }));
+    const pMasked = await createPerson({
+      email: 'alice@example.com',
+      name: 'Probe Name',
+      publicKeyJwk: kp2.publicKeyJwk,
+    });
+    assert.equal(pMasked.name, 'Probe Name');
 
     // Controller maps ValidationError to 400
     t.mock.method(Person, 'findOneAndUpdate', async () => {
@@ -243,7 +258,7 @@ describe('services/user & controllers/user', () => {
       };
       return chain;
     });
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
     const groups = await getMyGroups(personId);
     assert.deepEqual(groups, []);
@@ -294,7 +309,7 @@ describe('services/user & controllers/user', () => {
       name: update.name,
       email: 'alice@example.com',
     }));
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
     const reqOk = createMockReq({ params: { groupId }, body: { name: '  Alice Cooper  ' } });
     const resOk = createMockRes();
@@ -454,7 +469,7 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
         return doc;
       });
       t.mock.method(IdempotencyRecord, 'deleteOne', async () => ({ deletedCount: 1 }));
-      t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+      t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
       const nMe = `nme-${newObjectId()}`;
       const tsMe = String(Date.now());
@@ -542,6 +557,113 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
       const expJson: any = await expRes.json();
       assert.equal(expJson.description, 'Pizza');
       assert.equal(expJson.amount, 20);
+
+      // 7. PATCH /users/me/upi: enforces trusted device, validates UPI VPA, clears on "", emits invalidations, and surfaces in getMyGroups
+      const kpUntrusted = generateTestKeyPair();
+      t.mock.method(Person, 'findById', () =>
+        createQueryMock({
+          _id: alice,
+          name: 'Alice',
+          publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Laptop' }],
+        })
+      );
+      t.mock.method(Group, 'find', () => createQueryMock([{ _id: gid, members: [{ _id: alice, name: 'Alice', upiId: 'alice@okaxis' }] }]));
+      t.mock.method(Balance, 'find', () =>
+        createQueryMock([
+          { publicKeys: [{ kid: kpUntrusted.kid, jwk: kpUntrusted.publicKeyJwk, trustedForAccount: false }] },
+        ])
+      );
+
+      const upiBody = JSON.stringify({ upiId: 'alice@okaxis' });
+      const nUntrustedUpi = `nuu-${newObjectId()}`;
+      const tsUntrustedUpi = String(Date.now());
+      const resUntrustedUpi = await fetch(`${baseUrl}/users/me/upi`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': alice,
+          'x-nonce': nUntrustedUpi,
+          'x-timestamp': tsUntrustedUpi,
+          'x-signature': kpUntrusted.signHttp('PATCH', '/users/me/upi', nUntrustedUpi, upiBody, tsUntrustedUpi),
+        },
+        body: upiBody,
+      });
+      assert.equal(resUntrustedUpi.status, 403);
+
+      // Invalid UPI format -> 400
+      const badUpiBody = JSON.stringify({ upiId: 'not-a-upi' });
+      const nBadUpi = `nbu-${newObjectId()}`;
+      const tsBadUpi = String(Date.now());
+      const resBadUpi = await fetch(`${baseUrl}/users/me/upi`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': alice,
+          'x-nonce': nBadUpi,
+          'x-timestamp': tsBadUpi,
+          'x-signature': kp.signHttp('PATCH', '/users/me/upi', nBadUpi, badUpiBody, tsBadUpi),
+        },
+        body: badUpiBody,
+      });
+      assert.equal(resBadUpi.status, 400);
+
+      // Valid UPI update -> 200 and emits query:invalidate
+      const invUpiEvents: any[] = [];
+      t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][], actor?: any) => {
+        invUpiEvents.push({ ids, keys, actor });
+        return true;
+      });
+      t.mock.method(Person, 'findByIdAndUpdate', async (_id: string, update: any) => ({
+        _id: alice,
+        name: 'Alice',
+        upiId: update.upiId,
+      }));
+      t.mock.method(Group, 'find', () =>
+        createQueryMock([{ _id: gid, members: [alice, bob] }])
+      );
+
+      const nUpiOk = `nuo-${newObjectId()}`;
+      const tsUpiOk = String(Date.now());
+      const resUpiOk = await fetch(`${baseUrl}/users/me/upi`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': alice,
+          'x-nonce': nUpiOk,
+          'x-timestamp': tsUpiOk,
+          'x-signature': kp.signHttp('PATCH', '/users/me/upi', nUpiOk, upiBody, tsUpiOk),
+        },
+        body: upiBody,
+      });
+      assert.equal(resUpiOk.status, 200);
+      assert.deepEqual(await resUpiOk.json(), { upiId: 'alice@okaxis' });
+      assert.equal(invUpiEvents.length, 2);
+      assert.deepEqual(invUpiEvents[1], {
+        ids: [bob],
+        keys: [
+          ['group', gid, 'detail'],
+          ['user', bob, 'groups'],
+        ],
+        actor: { personId: alice, kid: kp.kid },
+      });
+
+      // Empty string clears upiId to null
+      const clearUpiBody = JSON.stringify({ upiId: '' });
+      const nUpiClr = `nuc-${newObjectId()}`;
+      const tsUpiClr = String(Date.now());
+      const resUpiClr = await fetch(`${baseUrl}/users/me/upi`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': alice,
+          'x-nonce': nUpiClr,
+          'x-timestamp': tsUpiClr,
+          'x-signature': kp.signHttp('PATCH', '/users/me/upi', nUpiClr, clearUpiBody, tsUpiClr),
+        },
+        body: clearUpiBody,
+      });
+      assert.equal(resUpiClr.status, 200);
+      assert.deepEqual(await resUpiClr.json(), { upiId: null });
     } finally {
       if (prevPort === undefined) delete process.env.PORT;
       else process.env.PORT = prevPort;

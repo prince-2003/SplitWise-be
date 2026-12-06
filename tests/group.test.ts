@@ -7,6 +7,7 @@ import WebSocket from 'ws';
 import groupRouter from '@/routers/group';
 import {
   addMember,
+  archiveGroup,
   claimMemberToken,
   completeDeviceLink,
   createDeviceLinkToken,
@@ -16,10 +17,12 @@ import {
   getGroupById,
   joinGroup,
   kickMember,
+  leaveGroup,
   listMyDevices,
   revokeMyDevice,
   rotateGroupInviteSecret,
   transferOwnership,
+  updateGroup,
 } from '@/services/group';
 import {
   addMemberToGroupHandler,
@@ -40,6 +43,7 @@ import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Person } from '@/models/user';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { initDeviceAuthWs } from '@/ws/deviceAuthWs';
+import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import {
   createMockReq,
   createMockRes,
@@ -193,6 +197,37 @@ describe('services/group & controllers/group', () => {
     assert.ok(result.claimTokens[id1]);
     assert.ok(result.claimTokens[id2]);
     assert.notEqual(result.claimTokens[id1], result.claimTokens[id2]);
+
+    // Authenticated caller createGroup: auto-adds caller as owner, registers caller key on Balance, omits caller claimToken
+    const callerId = newObjectId();
+    const callerKp = generateTestKeyPair();
+    t.mock.method(Person, 'findById', () =>
+      createQueryMock({
+        _id: callerId,
+        name: 'Caller',
+        email: 'caller@example.com',
+        publicKeys: [{ kid: callerKp.kid, jwk: callerKp.publicKeyJwk, label: 'Mac' }],
+      })
+    );
+    t.mock.method(Person, 'findOneAndUpdate', async (_f: any, update: any) => ({
+      _id: id2,
+      email: update.$setOnInsert.email,
+      name: update.$setOnInsert.name,
+    }));
+    const callerRes = await createGroup(
+      'Caller Trip',
+      [{ name: 'Bob', email: 'b1@example.com' } as any],
+      'trip',
+      { personId: callerId, kid: callerKp.kid }
+    );
+    assert.equal(createdGroupDoc.owner, callerId);
+    assert.equal(createdGroupDoc.members.length, 2);
+    assert.equal(createdGroupDoc.members[0], callerId);
+    assert.equal(callerRes.claimTokens[callerId], undefined);
+    assert.ok(callerRes.claimTokens[id2]);
+    const callerBal = insertedBalances.find((b) => b.person === callerId);
+    assert.equal(callerBal.claimToken, null);
+    assert.equal(callerBal.publicKeys[0].kid, callerKp.kid);
   });
 
   it('getGroupById strips groupSecret and returns null if missing', async (t) => {
@@ -214,6 +249,7 @@ describe('services/group & controllers/group', () => {
     const aliceId = newObjectId();
     const bobId = newObjectId();
 
+    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
     t.mock.method(Group, 'findById', () =>
       createQueryMock({
         _id: groupId,
@@ -251,25 +287,27 @@ describe('services/group & controllers/group', () => {
         savedClaimToken = this.claimToken;
       },
     };
-    t.mock.method(Balance, 'findOne', async () => kickedBalanceDoc);
+    t.mock.method(Balance, 'findOne', () => createQueryMock(kickedBalanceDoc));
 
     const readded = await addMember(groupId, { name: 'Bob', email: 'bob@example.com' } as any);
     assert.ok(readded.claimToken);
     assert.equal(readded.claimToken, savedClaimToken);
 
     // If Balance already has a registered key, issueOneTimeClaimToken returns null
-    t.mock.method(Balance, 'findOne', async () => ({
-      person: bobId,
-      group: groupId,
-      publicKeys: [{ kid: 'abc', jwk: {} }],
-      publicKeyJwk: null,
-      claimToken: null,
-    }));
+    t.mock.method(Balance, 'findOne', () =>
+      createQueryMock({
+        person: bobId,
+        group: groupId,
+        publicKeys: [{ kid: 'abc', jwk: {} }],
+        publicKeyJwk: null,
+        claimToken: null,
+      })
+    );
     const alreadyKeyed = await addMember(groupId, { name: 'Bob', email: 'bob@example.com' } as any);
     assert.equal(alreadyKeyed.claimToken, null);
   });
 
-  it('claimMemberToken sets trustedForAccount=true & syncs Person.publicKeys for first device, and false if user has device elsewhere', async (t) => {
+  it('claimMemberToken always sets trustedForAccount=false (group-only) and never touches Person.publicKeys', async (t) => {
     const groupId = newObjectId();
     const personId = newObjectId();
     const kp = generateTestKeyPair();
@@ -280,17 +318,16 @@ describe('services/group & controllers/group', () => {
       return true;
     });
 
-    // 1. First device anywhere -> trustedForAccount: true & synced to Person.publicKeys
+    // 1. Even for a user with 0 existing devices, claimMemberToken grants strictly group-only access (trustedForAccount: false)
     t.mock.method(Balance, 'findOne', () => createQueryMock({ person: personId }));
     t.mock.method(Person, 'findById', () =>
       createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', publicKeys: [] })
     );
-    let personKeysSaved: any[] | null = null;
-    t.mock.method(Person, 'updateOne', async (_f: any, u: any) => {
-      personKeysSaved = u.$set.publicKeys;
+    let personUpdated = false;
+    t.mock.method(Person, 'updateOne', async () => {
+      personUpdated = true;
       return {};
     });
-    t.mock.method(Balance, 'exists', async () => null);
     let pushedEntry1: any;
     t.mock.method(Balance, 'findOneAndUpdate', async (_filter: any, update: any) => {
       pushedEntry1 = update.$push.publicKeys.$each[0];
@@ -299,31 +336,17 @@ describe('services/group & controllers/group', () => {
 
     const res1 = await claimMemberToken(groupId, claimToken, kp.publicKeyJwk, 'Laptop');
     assert.equal(res1.personId, personId);
-    assert.equal(res1.trustedForAccount, true);
+    assert.equal(res1.trustedForAccount, false);
     assert.equal(res1.person.email, 'alice@example.com');
-    assert.equal(pushedEntry1.trustedForAccount, true);
+    assert.equal(pushedEntry1.trustedForAccount, false);
     assert.equal(pushedEntry1.kid, kp.kid);
-    assert.equal(personKeysSaved!.length, 1);
-    assert.equal(personKeysSaved![0].kid, kp.kid);
+    assert.equal(personUpdated, false);
     assert.deepEqual(invEvents[0].keys, [
       ['group', groupId, 'devices'],
       ['account', 'devices'],
     ]);
 
-    // 2. Existing verified device in another group -> trustedForAccount: false, Person.publicKeys untouched
-    personKeysSaved = null;
-    t.mock.method(Balance, 'exists', async () => ({ _id: newObjectId() }));
-    let pushedEntry2: any;
-    t.mock.method(Balance, 'findOneAndUpdate', async (_filter: any, update: any) => {
-      pushedEntry2 = update.$push.publicKeys.$each[0];
-      return { person: personId };
-    });
-
-    await claimMemberToken(groupId, claimToken, kp.publicKeyJwk, 'Phone');
-    assert.equal(pushedEntry2.trustedForAccount, false);
-    assert.equal(personKeysSaved, null);
-
-    // 3. Already claimed / invalid token -> 403 in handler
+    // 2. Already claimed / invalid token -> 403 in handler
     t.mock.method(Balance, 'findOne', () => createQueryMock(null));
     const reqBad = createMockReq({
       params: { groupId },
@@ -376,13 +399,13 @@ describe('services/group & controllers/group', () => {
     assert.equal(resDupName.statusCode, 409);
 
     // Valid join as first device anywhere
+    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
     t.mock.method(Person, 'findOneAndUpdate', async () => ({
       _id: joinerId,
       name: 'Bob',
       email: 'bob@example.com',
       publicKeys: [],
     }));
-    t.mock.method(Balance, 'exists', async () => null);
     t.mock.method(Group, 'findByIdAndUpdate', () =>
       createQueryMock({
         _id: groupId,
@@ -398,9 +421,10 @@ describe('services/group & controllers/group', () => {
     );
     t.mock.method(Balance, 'findOne', () => createQueryMock(null));
     let createdBal: any;
-    t.mock.method(Balance, 'create', async (doc: any) => {
-      createdBal = doc;
-      return doc;
+    t.mock.method(Balance, 'create', async (docOrDocs: any) => {
+      const items = Array.isArray(docOrDocs) ? docOrDocs : [docOrDocs];
+      createdBal = items[0];
+      return Array.isArray(docOrDocs) ? items : items[0];
     });
     t.mock.method(Person, 'findById', () => createQueryMock({ _id: joinerId, publicKeys: [] }));
     let personKeysUpdated: any[] | null = null;
@@ -435,7 +459,9 @@ describe('services/group & controllers/group', () => {
     // Joining second group from another device sets trustedForAccount=false
     const kpOther = generateTestKeyPair();
     personKeysUpdated = null;
-    t.mock.method(Balance, 'exists', async () => ({ _id: newObjectId() }));
+    t.mock.method(Balance, 'findOne', (filter: any) =>
+      createQueryMock(filter?.['publicKeys.0'] ? { _id: newObjectId() } : null)
+    );
     await joinGroup(groupId, {
       name: 'Bob',
       email: 'bob@example.com',
@@ -449,6 +475,8 @@ describe('services/group & controllers/group', () => {
     const groupId = newObjectId();
     const ownerId = newObjectId();
     const memberId = newObjectId();
+
+    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
 
     // Non-owner cannot issue recovery token (403 in handler)
     t.mock.method(Group, 'findById', () =>
@@ -523,9 +551,11 @@ describe('services/group & controllers/group', () => {
     );
     t.mock.method(Balance, 'find', () => createQueryMock([]));
     const revCreated: any[] = [];
-    t.mock.method(DeviceAuthRequest, 'create', async (doc: any) => {
-      revCreated.push(doc);
-      return { _id: newObjectId(), ...doc };
+    t.mock.method(DeviceAuthRequest, 'create', async (docOrDocs: any) => {
+      const items = Array.isArray(docOrDocs) ? docOrDocs : [docOrDocs];
+      revCreated.push(...items);
+      const created = items.map((d) => ({ _id: newObjectId(), ...d }));
+      return Array.isArray(docOrDocs) ? created : created[0];
     });
     await completeDeviceLink(groupId, 'valid-link-token-1234', kp6.publicKeyJwk, 'Sixth Device');
     assert.equal(savedKeys.length, 5);
@@ -572,6 +602,7 @@ describe('services/group & controllers/group', () => {
 
     const { messages, cleanup } = await connectAuthedWs(t, personId, group1, 'sec-1', kp, [entry]);
     try {
+      t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
       // Case A: Key is still active in group2 -> WS session should NOT receive device:revoked, Person.publicKeys untouched
       const balDoc1: any = {
         person: personId,
@@ -580,7 +611,7 @@ describe('services/group & controllers/group', () => {
         markModified() {},
         async save() {},
       };
-      t.mock.method(Balance, 'findOne', async () => balDoc1);
+      t.mock.method(Balance, 'findOne', () => createQueryMock(balDoc1));
       t.mock.method(Balance, 'find', () =>
         createQueryMock([{ group: group2, publicKeys: [entry] }])
       );
@@ -604,13 +635,15 @@ describe('services/group & controllers/group', () => {
         markModified() {},
         async save() {},
       };
-      t.mock.method(Balance, 'findOne', async () => balDoc2);
+      t.mock.method(Balance, 'findOne', () => createQueryMock(balDoc2));
       t.mock.method(Balance, 'find', () => createQueryMock([]));
       t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [entry] }));
       let revocationRequestCreated = false;
-      t.mock.method(DeviceAuthRequest, 'create', async (doc: any) => {
-        if (doc?.kind === 'revocation') revocationRequestCreated = true;
-        return { _id: newObjectId(), ...doc };
+      t.mock.method(DeviceAuthRequest, 'create', async (docOrDocs: any) => {
+        const items = Array.isArray(docOrDocs) ? docOrDocs : [docOrDocs];
+        if (items.some((d) => d?.kind === 'revocation')) revocationRequestCreated = true;
+        const created = items.map((d) => ({ _id: newObjectId(), ...d }));
+        return Array.isArray(docOrDocs) ? created : created[0];
       });
 
       await revokeMyDevice(group1, personId, kp.kid);
@@ -686,7 +719,7 @@ describe('services/group & controllers/group', () => {
       };
       t.mock.method(Group, 'findById', () => createQueryMock(groupDoc));
       t.mock.method(Balance, 'findOne', () => createQueryMock(balDoc));
-      t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+      t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
       const reqKick = createMockReq({ params: { groupId, personId: targetId } });
       const resKick = createMockRes();
@@ -707,13 +740,14 @@ describe('services/group & controllers/group', () => {
         messages.some((m) => m.type === 'group:kicked' && m.groupId === groupId),
         true
       );
+      // Group-scoped socket must NOT receive user-wide invalidations like ['user', targetId, 'groups']
       assert.equal(
         messages.some(
           (m) =>
             m.type === 'query:invalidate' &&
             m.keys.some((k: string[]) => k[0] === 'user' && k[1] === targetId && k[2] === 'groups')
         ),
-        true
+        false
       );
     } finally {
       await cleanup();
@@ -829,7 +863,7 @@ describe('services/group & controllers/group', () => {
     assert.equal(invEvents.length, 2);
   });
 
-  it('ensureDirectGroup creates a single 2-member direct group without friend email, reuses it on repeat / legacy match, and handles 11000 race', async (t) => {
+  it('ensureDirectGroup enforces shared-group or friendEmail confirmation, reuses existing/legacy match, and handles 11000 race', async (t) => {
     const meId = newObjectId();
     const friendId = newObjectId();
     const kp = generateTestKeyPair();
@@ -845,7 +879,7 @@ describe('services/group & controllers/group', () => {
     t.mock.method(Person, 'findById', (id: string) =>
       createQueryMock(
         id === meId
-          ? { _id: meId, name: 'Alice', publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Phone' }] }
+          ? { _id: meId, name: 'Alice', email: 'alice@example.com', publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Phone' }] }
           : null
       )
     );
@@ -854,14 +888,25 @@ describe('services/group & controllers/group', () => {
       /Friend not found/i
     );
 
-    // 3. Creates single 2-member direct group without friend email, pre-authorizes caller key, emits invalidation
+    // 3. Rejects direct creation when users do NOT share a group and friendEmail is missing or mismatched (403)
     t.mock.method(Person, 'findById', (id: string) =>
       createQueryMock(
         id === meId
-          ? { _id: meId, name: 'Alice', publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Phone' }] }
-          : { _id: friendId, name: 'Bob', publicKeys: [] }
+          ? { _id: meId, name: 'Alice', email: 'alice@example.com', publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Phone' }] }
+          : { _id: friendId, name: 'Bob', email: 'bob@example.com', publicKeys: [] }
       )
     );
+    t.mock.method(Group, 'exists', async () => null);
+    await assert.rejects(
+      () => ensureDirectGroup(meId, friendId, { kid: kp.kid }),
+      /confirm your friend's email/i
+    );
+    await assert.rejects(
+      () => ensureDirectGroup(meId, friendId, { kid: kp.kid }, 'wrong@example.com'),
+      /confirm your friend's email/i
+    );
+
+    // 4. Creates single 2-member direct group when friendEmail matches (even without a shared group), pre-authorizes caller key, emits invalidation
     const invEvents: any[] = [];
     t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][]) => {
       invEvents.push({ ids, keys });
@@ -888,7 +933,7 @@ describe('services/group & controllers/group', () => {
       return docs;
     });
 
-    const createdRes = await ensureDirectGroup(meId, friendId, { kid: kp.kid });
+    const createdRes = await ensureDirectGroup(meId, friendId, { kid: kp.kid }, 'BOB@example.com');
     assert.equal(createdRes.created, true);
     assert.equal(createdRes.groupSecret, 'direct-secret-1');
     assert.ok(createdRes.claimToken);
@@ -958,6 +1003,8 @@ describe('services/group & controllers/group', () => {
       return { modifiedCount: 1 };
     });
 
+    // 5. When users share a group, friendEmail is not required
+    t.mock.method(Group, 'exists', async () => ({ _id: newObjectId() }));
     const reusedRes = await ensureDirectGroup(meId, friendId, { kid: kp.kid });
     assert.equal(reusedRes.created, false);
     assert.equal(reusedRes.group._id, groupId);
@@ -1120,7 +1167,7 @@ describe('services/group & controllers/group', () => {
         idempStore.set(k, { ...doc });
         return doc;
       });
-      t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async (filter: any, update: any) => {
+      t.mock.method(IdempotencyRecord, 'updateOne', async (filter: any, update: any) => {
         const k = `${filter.person}:${filter.group}:${filter.key}`;
         const prev = idempStore.get(k) ?? {};
         const next = { ...prev, ...filter, ...(update?.$set ?? {}) };
@@ -1134,6 +1181,14 @@ describe('services/group & controllers/group', () => {
       t.mock.method(wsMod, 'notifyQueryInvalidation', () => true);
 
       let groupCreateCount = 0;
+      t.mock.method(Group, 'exists', async () => null);
+      t.mock.method(Person, 'findById', (id: string) =>
+        createQueryMock(
+          id === meId
+            ? { _id: meId, name: 'Alice', email: 'alice@example.com', publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Laptop' }] }
+            : { _id: friendId, name: 'Bob', email: 'bob@example.com', publicKeys: [] }
+        )
+      );
       t.mock.method(Group, 'findOne', () => createQueryMock(null));
       t.mock.method(Group, 'create', async (docs: any[]) => {
         groupCreateCount += 1;
@@ -1141,7 +1196,25 @@ describe('services/group & controllers/group', () => {
       });
       t.mock.method(Balance, 'insertMany', async (docs: any[]) => docs);
 
-      const okBody = JSON.stringify({ friendId });
+      // Missing friendEmail when not sharing a group -> 403 (and lock released!)
+      const noEmailBody = JSON.stringify({ friendId });
+      const nNoEmail = `nne-${newObjectId()}`;
+      const tsNoEmail = String(Date.now());
+      const sigNoEmail = kp.signHttp('POST', '/groups/direct', nNoEmail, noEmailBody, tsNoEmail);
+      const noEmailRes = await fetch(`${baseUrl}/groups/direct`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': meId,
+          'x-nonce': nNoEmail,
+          'x-timestamp': tsNoEmail,
+          'x-signature': sigNoEmail,
+        },
+        body: noEmailBody,
+      });
+      assert.equal(noEmailRes.status, 403);
+
+      const okBody = JSON.stringify({ friendId, friendEmail: 'bob@example.com' });
       const nOk = `nok-${newObjectId()}`;
       const tsOk = String(Date.now());
       const sigOk = kp.signHttp('POST', '/groups/direct', nOk, okBody, tsOk);
@@ -1199,6 +1272,410 @@ describe('services/group & controllers/group', () => {
         body: diffBody,
       });
       assert.equal(diffRes.status, 409);
+
+      // 5. HTTP POST /groups requires account auth, trusted device, and idempotency
+      const unauthGroupRes = await fetch(`${baseUrl}/groups`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Trip', members: [{ name: 'Bob', email: 'bob@example.com' }] }),
+      });
+      assert.equal(unauthGroupRes.status, 401);
+
+      t.mock.method(Person, 'findById', () =>
+        createQueryMock({ _id: meId, name: 'Alice', email: 'alice@example.com', publicKeys: [] })
+      );
+      t.mock.method(Group, 'find', () => createQueryMock([{ _id: newObjectId() }]));
+      t.mock.method(Balance, 'find', () =>
+        createQueryMock([
+          { publicKeys: [{ kid: untrustedKp.kid, jwk: untrustedKp.publicKeyJwk, trustedForAccount: false }] },
+        ])
+      );
+      const grpBody = JSON.stringify({ name: 'Trip', category: 'trip', members: [{ name: 'Bob', email: 'bob@example.com' }] });
+      const nGrpUntrusted = `ngu-${newObjectId()}`;
+      const tsGrpUntrusted = String(Date.now());
+      const sigGrpUntrusted = untrustedKp.signHttp('POST', '/groups', nGrpUntrusted, grpBody, tsGrpUntrusted);
+      const untrustedGrpRes = await fetch(`${baseUrl}/groups`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': meId,
+          'x-nonce': nGrpUntrusted,
+          'x-timestamp': tsGrpUntrusted,
+          'x-signature': sigGrpUntrusted,
+        },
+        body: grpBody,
+      });
+      assert.equal(untrustedGrpRes.status, 403);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('addMember, joinGroup, completeDeviceLink, and revokeMyDevice roll back and suppress WS events on tx abort', async (t) => {
+    const db = new InMemoryMongoStore();
+    db.install(t);
+
+    const groupId = newObjectId();
+    const ownerId = newObjectId();
+    const linkMemberId = newObjectId();
+    const kpOwner = generateTestKeyPair();
+    const kpLink = generateTestKeyPair();
+    const kpJoin = generateTestKeyPair();
+
+    db.collections.persons.push(
+      { _id: ownerId, name: 'Owner', email: 'owner@tx.test', publicKeys: [{ kid: kpOwner.kid, jwk: kpOwner.publicKeyJwk, label: 'Owner' }] },
+      { _id: linkMemberId, name: 'Linker', email: 'linker@tx.test', publicKeys: [] }
+    );
+    db.collections.groups.push({
+      _id: groupId,
+      name: 'Rollback Group',
+      owner: ownerId,
+      members: [ownerId, linkMemberId],
+      groupSecret: 'sec-rb',
+    });
+    db.collections.balances.push(
+      {
+        _id: newObjectId(),
+        person: ownerId,
+        group: groupId,
+        amount: 0,
+        amountPaise: 0,
+        publicKeys: [{ kid: kpOwner.kid, jwk: kpOwner.publicKeyJwk, label: 'Owner', trustedForAccount: true }],
+      },
+      {
+        _id: newObjectId(),
+        person: linkMemberId,
+        group: groupId,
+        amount: 0,
+        amountPaise: 0,
+        deviceLinkToken: 'link-tok-rb-123456',
+        deviceLinkExpiresAt: new Date(Date.now() + 60_000),
+        deviceLinkTrusted: true,
+        publicKeys: [],
+      }
+    );
+
+    const revokedEvents: any[] = [];
+    const invEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyDeviceRevoked', (pid: string, kid: string, reqId?: string) => {
+      revokedEvents.push({ pid, kid, reqId });
+      return true;
+    });
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][]) => {
+      invEvents.push({ ids, keys });
+      return true;
+    });
+
+    // 1. addMember fails at Balance.create -> Group.members rolled back & zero WS events
+    let failBalanceCreate = true;
+    const origBalCreate = Balance.create;
+    t.mock.method(Balance, 'create', async (...args: any[]) => {
+      if (failBalanceCreate) throw new Error('Simulated Balance.create failure');
+      return (origBalCreate as any).apply(Balance, args);
+    });
+    await assert.rejects(
+      () => addMember(groupId, { name: 'Newbie', email: 'newbie@tx.test' } as any),
+      /Simulated Balance\.create failure/
+    );
+    assert.equal(db.collections.groups[0].members.length, 2);
+    assert.equal(invEvents.length, 0);
+
+    // 2. joinGroup fails at Balance.create -> Group.members rolled back & zero WS events
+    await assert.rejects(
+      () => joinGroup(groupId, { name: 'Joiner', email: 'joiner@tx.test', publicKeyJwk: kpJoin.publicKeyJwk }),
+      /Simulated Balance\.create failure/
+    );
+    assert.equal(db.collections.groups[0].members.length, 2);
+    assert.equal(invEvents.length, 0);
+    failBalanceCreate = false;
+
+    // 3. completeDeviceLink fails at Person.updateOne -> Balance.deviceLinkToken & publicKeys rolled back
+    let failPersonUpdateOne = true;
+    const origPersonUpdateOne = Person.updateOne;
+    t.mock.method(Person, 'updateOne', async (...args: any[]) => {
+      if (failPersonUpdateOne) throw new Error('Simulated Person.updateOne failure');
+      return (origPersonUpdateOne as any).apply(Person, args);
+    });
+    await assert.rejects(
+      () => completeDeviceLink(groupId, 'link-tok-rb-123456', kpLink.publicKeyJwk, 'Phone'),
+      /Simulated Person\.updateOne failure/
+    );
+    const linkBal = db.collections.balances.find((b) => b.person === linkMemberId);
+    assert.equal(linkBal.deviceLinkToken, 'link-tok-rb-123456');
+    assert.equal(linkBal.publicKeys.length, 0);
+    assert.equal(invEvents.length, 0);
+
+    // 4. revokeMyDevice fails at Person.updateOne -> Balance.publicKeys rolled back & zero WS events
+    await assert.rejects(
+      () => revokeMyDevice(groupId, ownerId, kpOwner.kid),
+      /Simulated Person\.updateOne failure/
+    );
+    failPersonUpdateOne = false;
+    const ownerBal = db.collections.balances.find((b) => b.person === ownerId);
+    assert.equal(ownerBal.publicKeys.length, 1);
+    assert.equal(db.collections.deviceAuthRequests.length, 0);
+    assert.equal(revokedEvents.length, 0);
+    assert.equal(invEvents.length, 0);
+  });
+
+  it('Wave C: HTTP PATCH /groups/:id, POST /groups/:id/leave, and PATCH /groups/:id/archive enforce guards, secret rotation, and read-only archiving', async (t) => {
+    const db = new InMemoryMongoStore();
+    db.install(t);
+
+    const invEvents: any[] = [];
+    const kickedEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][], actor?: any) => {
+      invEvents.push({ ids, keys, actor });
+      return true;
+    });
+    t.mock.method(wsMod, 'notifyGroupKicked', (pid: string, gid: string) => {
+      kickedEvents.push({ pid, gid });
+      return true;
+    });
+
+    const ownerId = newObjectId();
+    const bobId = newObjectId();
+    const carolId = newObjectId();
+    const groupId = newObjectId();
+    const directGroupId = newObjectId();
+
+    const kpOwner = generateTestKeyPair();
+    const kpBob = generateTestKeyPair();
+
+    db.collections.persons.push(
+      { _id: ownerId, name: 'Alice', email: 'alice@grp.test', upiId: 'alice@okicici', publicKeys: [{ kid: kpOwner.kid, jwk: kpOwner.publicKeyJwk }] },
+      { _id: bobId, name: 'Bob', email: 'bob@grp.test', publicKeys: [{ kid: kpBob.kid, jwk: kpBob.publicKeyJwk }] },
+      { _id: carolId, name: 'Carol', email: 'carol@grp.test', publicKeys: [] }
+    );
+    db.collections.groups.push(
+      {
+        _id: groupId,
+        name: 'Old Name',
+        category: 'trip',
+        owner: ownerId,
+        members: [ownerId, bobId, carolId],
+        groupSecret: 'orig-secret-1',
+        archivedAt: null,
+        archivedBy: null,
+      },
+      {
+        _id: directGroupId,
+        name: 'Alice & Bob',
+        category: 'default',
+        owner: ownerId,
+        members: [ownerId, bobId],
+        directPairKey: [ownerId, bobId].sort().join(':'),
+        groupSecret: 'direct-sec-1',
+      }
+    );
+    db.collections.balances.push(
+      {
+        _id: newObjectId(),
+        person: ownerId,
+        group: groupId,
+        amount: 10,
+        amountPaise: 1000,
+        publicKeys: [{ kid: kpOwner.kid, jwk: kpOwner.publicKeyJwk, trustedForAccount: true }],
+      },
+      {
+        _id: newObjectId(),
+        person: bobId,
+        group: groupId,
+        amount: -10,
+        amountPaise: -1000,
+        publicKeys: [{ kid: kpBob.kid, jwk: kpBob.publicKeyJwk, trustedForAccount: true }],
+      },
+      {
+        _id: newObjectId(),
+        person: carolId,
+        group: groupId,
+        amount: 0,
+        amountPaise: 0,
+        publicKeys: [],
+      },
+      {
+        _id: newObjectId(),
+        person: ownerId,
+        group: directGroupId,
+        amount: 0,
+        amountPaise: 0,
+        publicKeys: [{ kid: kpOwner.kid, jwk: kpOwner.publicKeyJwk, trustedForAccount: true }],
+      },
+      {
+        _id: newObjectId(),
+        person: bobId,
+        group: directGroupId,
+        amount: 0,
+        amountPaise: 0,
+        publicKeys: [{ kid: kpBob.kid, jwk: kpBob.publicKeyJwk, trustedForAccount: true }],
+      }
+    );
+
+    const app = express();
+    app.use(
+      express.json({
+        verify: (req: any, _res, buf) => {
+          req.rawBody = buf;
+        },
+      })
+    );
+    app.use('/groups', groupRouter);
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. PATCH /groups/:id: non-owner gets 403, empty payload gets 400, direct group gets 400, owner succeeds (200)
+      const editBody = JSON.stringify({ name: 'New Trip Name', category: 'vacation' });
+      const nBobEdit = `nbe-${newObjectId()}`;
+      const tsBobEdit = String(Date.now());
+      const resBobEdit = await fetch(`${baseUrl}/groups/${groupId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': bobId,
+          'x-nonce': nBobEdit,
+          'x-timestamp': tsBobEdit,
+          'x-signature': kpBob.signHttp('PATCH', `/groups/${groupId}`, nBobEdit, editBody, tsBobEdit),
+        },
+        body: editBody,
+      });
+      assert.equal(resBobEdit.status, 403);
+
+      const emptyEditBody = JSON.stringify({});
+      const nEmpty = `ne-${newObjectId()}`;
+      const tsEmpty = String(Date.now());
+      const resEmpty = await fetch(`${baseUrl}/groups/${groupId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': ownerId,
+          'x-nonce': nEmpty,
+          'x-timestamp': tsEmpty,
+          'x-signature': kpOwner.signHttp('PATCH', `/groups/${groupId}`, nEmpty, emptyEditBody, tsEmpty),
+        },
+        body: emptyEditBody,
+      });
+      assert.equal(resEmpty.status, 400);
+
+      await assert.rejects(
+        () => updateGroup(directGroupId, ownerId, { name: 'Rename Direct' }),
+        /Direct friend groups/
+      );
+
+      const nOwnerEdit = `noe-${newObjectId()}`;
+      const tsOwnerEdit = String(Date.now());
+      const resOwnerEdit = await fetch(`${baseUrl}/groups/${groupId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': ownerId,
+          'x-nonce': nOwnerEdit,
+          'x-timestamp': tsOwnerEdit,
+          'x-signature': kpOwner.signHttp('PATCH', `/groups/${groupId}`, nOwnerEdit, editBody, tsOwnerEdit),
+        },
+        body: editBody,
+      });
+      assert.equal(resOwnerEdit.status, 200);
+      const editedJson: any = await resOwnerEdit.json();
+      assert.equal(editedJson.name, 'New Trip Name');
+      assert.equal(editedJson.category, 'vacation');
+      assert.equal(editedJson.members[0].upiId, 'alice@okicici');
+      assert.equal(editedJson.archivedAt, null);
+
+      // 2. POST /groups/:id/leave: owner rejected (400), direct rejected (400), unsettled Bob rejected (400), settled Bob succeeds (204)
+      const nOwnerLeave = `nol-${newObjectId()}`;
+      const tsOwnerLeave = String(Date.now());
+      const resOwnerLeave = await fetch(`${baseUrl}/groups/${groupId}/leave`, {
+        method: 'POST',
+        headers: {
+          'x-person-id': ownerId,
+          'x-nonce': nOwnerLeave,
+          'x-timestamp': tsOwnerLeave,
+          'x-signature': kpOwner.signHttp('POST', `/groups/${groupId}/leave`, nOwnerLeave, '', tsOwnerLeave),
+        },
+      });
+      assert.equal(resOwnerLeave.status, 400);
+      const ownerLeaveJson: any = await resOwnerLeave.json();
+      assert.match(ownerLeaveJson.message, /Transfer ownership before leaving, or archive the group/);
+
+      await assert.rejects(() => leaveGroup(directGroupId, bobId), /Direct friend groups/);
+
+      const nBobLeaveFail = `nblf-${newObjectId()}`;
+      const tsBobLeaveFail = String(Date.now());
+      const resBobLeaveFail = await fetch(`${baseUrl}/groups/${groupId}/leave`, {
+        method: 'POST',
+        headers: {
+          'x-person-id': bobId,
+          'x-nonce': nBobLeaveFail,
+          'x-timestamp': tsBobLeaveFail,
+          'x-signature': kpBob.signHttp('POST', `/groups/${groupId}/leave`, nBobLeaveFail, '', tsBobLeaveFail),
+        },
+      });
+      assert.equal(resBobLeaveFail.status, 400);
+
+      // Settle Bob's balance -> leave succeeds, groupSecret rotated, keys cleared
+      db.collections.balances[1].amount = 0;
+      db.collections.balances[1].amountPaise = 0;
+      const nBobLeaveOk = `nblo-${newObjectId()}`;
+      const tsBobLeaveOk = String(Date.now());
+      const resBobLeaveOk = await fetch(`${baseUrl}/groups/${groupId}/leave`, {
+        method: 'POST',
+        headers: {
+          'x-person-id': bobId,
+          'x-nonce': nBobLeaveOk,
+          'x-timestamp': tsBobLeaveOk,
+          'x-signature': kpBob.signHttp('POST', `/groups/${groupId}/leave`, nBobLeaveOk, '', tsBobLeaveOk),
+        },
+      });
+      assert.equal(resBobLeaveOk.status, 204);
+      const grpAfterLeave = db.collections.groups.find((g) => g._id === groupId);
+      assert.equal(grpAfterLeave.members.includes(bobId), false);
+      assert.notEqual(grpAfterLeave.groupSecret, 'orig-secret-1');
+      const bobBalAfterLeave = db.collections.balances.find((b) => b.person === bobId && b.group === groupId);
+      assert.deepEqual(bobBalAfterLeave.publicKeys, []);
+      assert.equal(kickedEvents.some((e) => e.pid === bobId && e.gid === groupId), true);
+
+      // 3. PATCH /groups/:id/archive: owner toggles archive, read-only enforcement on addMember & joinGroup
+      await assert.rejects(() => archiveGroup(directGroupId, ownerId, true), /Direct friend groups/);
+
+      const archiveBody = JSON.stringify({ archived: true });
+      const nArch = `na-${newObjectId()}`;
+      const tsArch = String(Date.now());
+      const resArch = await fetch(`${baseUrl}/groups/${groupId}/archive`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': ownerId,
+          'x-nonce': nArch,
+          'x-timestamp': tsArch,
+          'x-signature': kpOwner.signHttp('PATCH', `/groups/${groupId}/archive`, nArch, archiveBody, tsArch),
+        },
+        body: archiveBody,
+      });
+      assert.equal(resArch.status, 200);
+      const archJson: any = await resArch.json();
+      assert.ok(archJson.archivedAt);
+
+      await assert.rejects(
+        () => addMember(groupId, { name: 'Dave', email: 'dave@grp.test' } as any),
+        /archived/i
+      );
+      await assert.rejects(
+        () =>
+          joinGroup(groupId, {
+            name: 'Dave',
+            email: 'dave@grp.test',
+            publicKeyJwk: generateTestKeyPair().publicKeyJwk,
+          }),
+        /archived/i
+      );
+
+      // Unarchive restores write capability
+      const unarchived = await archiveGroup(groupId, ownerId, false);
+      assert.equal(unarchived.archivedAt, null);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

@@ -51,6 +51,9 @@ export class TooManyRequestsError extends AppError {
 }
 
 export const sendErrorResponse = (res: Response, error: unknown): Response => {
+  if (typeof res.locals?.releaseIdempotencyLock === 'function') {
+    void res.locals.releaseIdempotencyLock();
+  }
   if (error instanceof AppError) {
     logger.warn('http.app_error', {
       statusCode: error.statusCode,

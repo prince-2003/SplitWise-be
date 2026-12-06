@@ -2,8 +2,9 @@ import { randomUUID } from "crypto";
 import http from "http";
 import { WebSocket, WebSocketServer } from "ws";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
+import { getSyntheticApproval } from "@/services/deviceAuth/approvals";
 import { getCoordinationAdapter } from "@/utils/coordination";
-import { sha256Hex } from "@/utils/crypto";
+import { hashIp, safeStringEqual, sha256Hex } from "@/utils/crypto";
 import { isOriginAllowed } from "@/utils/env";
 import {
   logger,
@@ -21,7 +22,10 @@ import {
   addToRoom,
   AuthedSocket,
   clearAuthTimer,
+  clearWatchTimer,
   extractWsClientIp,
+  groupRoomKey,
+  groupUserSockets,
   removeFromRooms,
   requestSockets,
   sendJson,
@@ -30,6 +34,11 @@ import {
 
 const DEFAULT_WS_AUTH_TIMEOUT_MS = Number(process.env.WS_AUTH_TIMEOUT_MS) || 10_000;
 const DEFAULT_WS_MAX_CONNS_PER_IP = Number(process.env.WS_MAX_CONNS_PER_IP) || 50;
+const WS_BUCKET_MAX_TOKENS = 20;
+const WS_BUCKET_REFILL_PER_SEC = 5;
+const WS_BUCKET_MAX_VIOLATIONS = 3;
+const MAX_WATCH_TIMER_MS = 10 * 60_000;
+const WATCH_TIMER_GRACE_MS = 15_000;
 const SAFE_TRACE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 const wsLogger = logger.child({ component: "ws" });
@@ -89,7 +98,7 @@ export function initDeviceAuthWs(
           statusCode: 403,
           reason: "origin_not_allowed",
           origin: info.origin,
-          ip,
+          ip: hashIp(ip),
           traceId,
         });
         cb(false, 403, "Origin not allowed");
@@ -101,7 +110,7 @@ export function initDeviceAuthWs(
           wsLogger.warn("ws.connection.rejected", {
             statusCode: 429,
             reason: "max_connections_per_ip",
-            ip,
+            ip: hashIp(ip),
             activeCount,
             maxConnectionsPerIp,
             traceId,
@@ -130,7 +139,7 @@ export function initDeviceAuthWs(
       wsLogger.warn("ws.connection.rejected", {
         statusCode: 4029,
         reason: "max_connections_per_ip",
-        ip: clientIp,
+        ip: hashIp(clientIp),
         connectionId,
         traceId,
       });
@@ -142,21 +151,26 @@ export function initDeviceAuthWs(
     addToRoom(ipSockets, clientIp, ws);
     ws.isAlive = true;
 
+    let bucketTokens = WS_BUCKET_MAX_TOKENS;
+    let bucketLastRefill = Date.now();
+    let rateViolations = 0;
+
     runWithTraceContext({ connectionId, traceId }, () => {
-      wsLogger.info("ws.connection.opened", { ip: clientIp });
+      wsLogger.info("ws.connection.opened", { ip: hashIp(clientIp) });
     });
 
     if (authTimeoutMs > 0) {
       ws.authTimer = setTimeout(() => {
         if (!ws.personId && !ws.watchRequestId) {
           clearAuthTimer(ws);
+          clearWatchTimer(ws);
           removeFromRooms(ws);
           releaseIpSocket(ws);
           runWithTraceContext(
             { connectionId: ws.connectionId, traceId: ws.traceId },
             () => {
               wsLogger.warn("ws.auth_timeout.terminated", {
-                ip: ws.clientIp,
+                ip: hashIp(ws.clientIp),
                 authTimeoutMs,
               });
             }
@@ -177,16 +191,72 @@ export function initDeviceAuthWs(
           connectionId: ws.connectionId,
           traceId: ws.traceId,
           ...(ws.personId ? { personId: ws.personId } : {}),
+          ...(ws.groupId ? { groupId: ws.groupId } : {}),
           ...(ws.kid ? { kid: ws.kid } : {}),
         },
         async () => {
+          const now = Date.now();
+          const elapsedSec = Math.max(0, (now - bucketLastRefill) / 1000);
+          bucketTokens = Math.min(
+            WS_BUCKET_MAX_TOKENS,
+            bucketTokens + elapsedSec * WS_BUCKET_REFILL_PER_SEC
+          );
+          bucketLastRefill = now;
+
+          let msg: any;
           try {
-            const msg = JSON.parse(raw.toString());
+            msg = JSON.parse(raw.toString());
+          } catch (err) {
+            if (bucketTokens < 1) {
+              rateViolations += 1;
+              wsLogger.warn("ws.rate_limit.exceeded", {
+                ip: hashIp(ws.clientIp),
+                violations: rateViolations,
+                cost: 1,
+              });
+              sendJson(ws, {
+                type: "rate_limited",
+                message: "Too many WebSocket messages",
+              });
+              if (rateViolations >= WS_BUCKET_MAX_VIOLATIONS) {
+                ws.close(4029, "Rate limit exceeded");
+              }
+              return;
+            }
+            bucketTokens -= 1;
+            wsLogger.warn("ws.message.malformed", {
+              ip: hashIp(ws.clientIp),
+              error: serializeError(err),
+            });
+            return;
+          }
+
+          const cost =
+            msg?.type === "auth_device" || msg?.type === "watch_request" ? 2 : 1;
+          if (bucketTokens < cost) {
+            rateViolations += 1;
+            wsLogger.warn("ws.rate_limit.exceeded", {
+              ip: hashIp(ws.clientIp),
+              violations: rateViolations,
+              cost,
+            });
+            sendJson(ws, {
+              type: "rate_limited",
+              message: "Too many WebSocket messages",
+            });
+            if (rateViolations >= WS_BUCKET_MAX_VIOLATIONS) {
+              ws.close(4029, "Rate limit exceeded");
+            }
+            return;
+          }
+          bucketTokens -= cost;
+
+          try {
             if (msg?.type === "auth_device") {
               const verified = await verifyWsDeviceAuth(msg);
               if (!verified) {
                 wsLogger.warn("ws.auth_device.failed", {
-                  ip: ws.clientIp,
+                  ip: hashIp(ws.clientIp),
                   ...(isHexObjectId(msg?.personId)
                     ? { personId: msg.personId }
                     : {}),
@@ -208,13 +278,23 @@ export function initDeviceAuthWs(
                   oldSet.delete(ws);
                   if (oldSet.size === 0) userSockets.delete(ws.personId);
                 }
+                if (ws.groupId) {
+                  const oldGKey = groupRoomKey(ws.groupId, ws.personId);
+                  const oldGSet = groupUserSockets.get(oldGKey);
+                  if (oldGSet) {
+                    oldGSet.delete(ws);
+                    if (oldGSet.size === 0) groupUserSockets.delete(oldGKey);
+                  }
+                }
               }
               ws.personId = verified.personId;
+              ws.groupId = verified.groupId;
               ws.kid = verified.kid;
               ws.legacyKid = verified.legacyKid;
               ws.trustedForAccount = verified.trustedForAccount;
               updateTraceContext({
                 personId: verified.personId,
+                ...(verified.groupId ? { groupId: verified.groupId } : {}),
                 ...(verified.kid ? { kid: verified.kid } : {}),
               });
               if (verified.revokedRequestId) {
@@ -233,12 +313,21 @@ export function initDeviceAuthWs(
                 }, 3000);
                 return;
               }
-              addToRoom(userSockets, verified.personId, ws);
+              if (verified.groupId) {
+                addToRoom(
+                  groupUserSockets,
+                  groupRoomKey(verified.groupId, verified.personId),
+                  ws
+                );
+              } else {
+                addToRoom(userSockets, verified.personId, ws);
+              }
               wsLogger.info("ws.auth_device.succeeded", {
                 trustedForAccount: verified.trustedForAccount,
+                scope: verified.groupId ? "group" : "account",
               });
               sendJson(ws, { type: "auth_ok", personId: verified.personId });
-              if (verified.trustedForAccount) {
+              if (!verified.groupId && verified.trustedForAccount) {
                 await replayPendingApprovalsToSocket(verified.personId, ws);
               }
             } else if (
@@ -256,23 +345,36 @@ export function initDeviceAuthWs(
             } else if (
               msg?.type === "device_auth:ack" &&
               ws.personId &&
+              !ws.groupId &&
+              ws.trustedForAccount !== false &&
               isHexObjectId(msg.requestId)
             ) {
               sendJson(ws, { type: "device_auth:acked", requestId: msg.requestId });
-            } else if (
-              msg?.type === "watch_request" &&
-              isHexObjectId(msg.requestId)
-            ) {
+            } else if (msg?.type === "watch_request") {
+              if (!isHexObjectId(msg.requestId)) {
+                sendJson(ws, {
+                  type: "auth_error",
+                  code: "invalid_request_id",
+                  message: "Invalid requestId",
+                });
+                ws.close(4000, "Invalid requestId");
+                return;
+              }
               const doc = await DeviceAuthRequest.findById(msg.requestId);
-              if (doc?.pollTokenHash) {
+              const synthetic = !doc ? getSyntheticApproval(msg.requestId) : null;
+              const activePollHash = doc?.pollTokenHash || synthetic?.pollTokenHash;
+              const prevPollHash = doc?.previousPollTokenHash;
+              if (activePollHash) {
                 const providedHash =
                   typeof msg.pollToken === "string"
                     ? sha256Hex(msg.pollToken.trim())
                     : "";
-                const matchesCurrent = providedHash === doc.pollTokenHash;
+                const matchesCurrent =
+                  Boolean(providedHash) && safeStringEqual(providedHash, activePollHash);
                 const matchesPrev =
-                  !!doc.previousPollTokenHash &&
-                  providedHash === doc.previousPollTokenHash;
+                  Boolean(providedHash) &&
+                  Boolean(prevPollHash) &&
+                  safeStringEqual(providedHash, prevPollHash as string);
                 if (!matchesCurrent && !matchesPrev) {
                   wsLogger.warn("ws.watch_request.poll_token_invalid", {
                     requestId: msg.requestId,
@@ -282,9 +384,39 @@ export function initDeviceAuthWs(
                     code: "poll_token_invalid",
                     message: "Invalid pollToken",
                   });
+                  ws.close(4003, "Invalid pollToken");
                   return;
                 }
               }
+
+              if (!synthetic && (!doc || doc.kind !== "approval" || doc.expiresAt < new Date())) {
+                wsLogger.info("ws.watch_request", {
+                  requestId: msg.requestId,
+                  status: "expired",
+                });
+                sendJson(ws, {
+                  type: "device_auth:resolved",
+                  requestId: msg.requestId,
+                  status: "expired",
+                });
+                ws.close(4000, "Watch request expired");
+                return;
+              }
+
+              if (doc && (doc.status === "denied" || doc.status === "completed")) {
+                wsLogger.info("ws.watch_request", {
+                  requestId: msg.requestId,
+                  status: doc.status,
+                });
+                sendJson(ws, {
+                  type: "device_auth:resolved",
+                  requestId: msg.requestId,
+                  status: doc.status,
+                });
+                ws.close(1000, "Watch request resolved");
+                return;
+              }
+
               if (ws.watchRequestId) {
                 const oldSet = requestSockets.get(ws.watchRequestId);
                 if (oldSet) {
@@ -297,39 +429,37 @@ export function initDeviceAuthWs(
               clearAuthTimer(ws);
               addToRoom(requestSockets, msg.requestId, ws);
 
-              const resolvedStatus =
-                !doc || doc.kind !== "approval" || doc.expiresAt < new Date()
-                  ? "expired"
-                  : doc.status;
+              const expiresAtMs = doc ? doc.expiresAt.getTime() : synthetic!.expiresAt;
+              const watchTimeoutMs =
+                Math.min(MAX_WATCH_TIMER_MS, Math.max(0, expiresAtMs - Date.now())) +
+                WATCH_TIMER_GRACE_MS;
+              clearWatchTimer(ws);
+              ws.watchTimer = setTimeout(() => {
+                clearWatchTimer(ws);
+                removeFromRooms(ws);
+                releaseIpSocket(ws);
+                if (ws.readyState === WebSocket.OPEN) {
+                  sendJson(ws, {
+                    type: "device_auth:resolved",
+                    requestId: msg.requestId,
+                    status: "expired",
+                  });
+                  ws.close(4000, "Watch request expired");
+                }
+              }, watchTimeoutMs);
+              ws.watchTimer.unref?.();
+
               wsLogger.info("ws.watch_request", {
                 requestId: msg.requestId,
-                status: resolvedStatus,
+                status: doc ? doc.status : "pending",
               });
 
-              if (!doc || doc.kind !== "approval" || doc.expiresAt < new Date()) {
-                sendJson(ws, {
-                  type: "device_auth:resolved",
-                  requestId: msg.requestId,
-                  status: "expired",
-                });
-              } else if (doc.status === "approved") {
+              if (doc?.status === "approved") {
                 sendJson(ws, {
                   type: "device_auth:resolved",
                   requestId: msg.requestId,
                   status: "approved",
                   groups: doc.approvedGroupSecrets || [],
-                });
-              } else if (doc.status === "denied") {
-                sendJson(ws, {
-                  type: "device_auth:resolved",
-                  requestId: msg.requestId,
-                  status: "denied",
-                });
-              } else if (doc.status === "completed") {
-                sendJson(ws, {
-                  type: "device_auth:resolved",
-                  requestId: msg.requestId,
-                  status: "completed",
                 });
               }
             } else if (
@@ -344,10 +474,13 @@ export function initDeviceAuthWs(
                   typeof msg.pollToken === "string"
                     ? sha256Hex(msg.pollToken.trim())
                     : "";
-                const matchesCurrent = providedHash === doc.pollTokenHash;
+                const matchesCurrent =
+                  Boolean(providedHash) &&
+                  safeStringEqual(providedHash, doc.pollTokenHash);
                 const matchesPrev =
-                  !!doc.previousPollTokenHash &&
-                  providedHash === doc.previousPollTokenHash;
+                  Boolean(providedHash) &&
+                  Boolean(doc.previousPollTokenHash) &&
+                  safeStringEqual(providedHash, doc.previousPollTokenHash as string);
                 if (!matchesCurrent && !matchesPrev) {
                   return;
                 }
@@ -359,7 +492,7 @@ export function initDeviceAuthWs(
             }
           } catch (err) {
             wsLogger.warn("ws.message.malformed", {
-              ip: ws.clientIp,
+              ip: hashIp(ws.clientIp),
               error: serializeError(err),
             });
           }
@@ -369,6 +502,7 @@ export function initDeviceAuthWs(
 
     ws.on("close", (code, reason) => {
       clearAuthTimer(ws);
+      clearWatchTimer(ws);
       removeFromRooms(ws);
       releaseIpSocket(ws);
       runWithTraceContext(
@@ -376,13 +510,14 @@ export function initDeviceAuthWs(
           connectionId: ws.connectionId,
           traceId: ws.traceId,
           ...(ws.personId ? { personId: ws.personId } : {}),
+          ...(ws.groupId ? { groupId: ws.groupId } : {}),
           ...(ws.kid ? { kid: ws.kid } : {}),
         },
         () => {
           wsLogger.info("ws.connection.closed", {
             code,
             ...(reason?.length ? { reason: reason.toString() } : {}),
-            ip: ws.clientIp,
+            ip: hashIp(ws.clientIp),
           });
         }
       );
@@ -394,6 +529,7 @@ export function initDeviceAuthWs(
       const ws = rawWs as AuthedSocket;
       if (ws.isAlive === false) {
         clearAuthTimer(ws);
+        clearWatchTimer(ws);
         removeFromRooms(ws);
         releaseIpSocket(ws);
         runWithTraceContext(
@@ -401,11 +537,12 @@ export function initDeviceAuthWs(
             connectionId: ws.connectionId,
             traceId: ws.traceId,
             ...(ws.personId ? { personId: ws.personId } : {}),
+            ...(ws.groupId ? { groupId: ws.groupId } : {}),
             ...(ws.kid ? { kid: ws.kid } : {}),
           },
           () => {
             wsLogger.warn("ws.heartbeat.terminated", {
-              ip: ws.clientIp,
+              ip: hashIp(ws.clientIp),
             });
           }
         );
@@ -424,7 +561,9 @@ export function initDeviceAuthWs(
     }
     clearInterval(heartbeat);
     for (const rawWs of wss.clients) {
-      clearAuthTimer(rawWs as AuthedSocket);
+      const s = rawWs as AuthedSocket;
+      clearAuthTimer(s);
+      clearWatchTimer(s);
     }
     ipSockets.clear();
     unsubscribeBroadcast();

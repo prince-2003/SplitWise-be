@@ -40,6 +40,7 @@ const SENSITIVE_KEY_EXACT = new Set([
   "code",
   "token",
   "secret",
+  "email",
 ]);
 
 const traceStorage = new AsyncLocalStorage<TraceContext>();

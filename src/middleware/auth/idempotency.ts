@@ -197,12 +197,13 @@ export const enforceIdempotency = async (
       }
     }
 
-    let idempotencySaved = false;
+    let lockReleased = false;
     let responseIntercepted = false;
     let pendingSave: Promise<boolean> | null = null;
 
     const releasePendingLock = async (): Promise<void> => {
-      if (idempotencySaved) return;
+      if (res.locals.idempotencyPersisted || lockReleased) return;
+      lockReleased = true;
       try {
         await IdempotencyRecord.deleteOne({
           key: nonce,
@@ -221,7 +222,6 @@ export const enforceIdempotency = async (
     };
 
     const enqueueSave = (statusCode: number, responseBody: any): void => {
-      idempotencySaved = true;
       const run = async (): Promise<boolean> => {
         const ok = await saveIdempotencyResult(
           groupId,
@@ -231,8 +231,9 @@ export const enforceIdempotency = async (
           responseBody,
           { method, path: apiPath, bodyHash }
         );
-        if (!ok) {
-          idempotencySaved = false;
+        if (ok) {
+          res.locals.idempotencyPersisted = true;
+        } else {
           await releasePendingLock();
         }
         return ok;
@@ -240,7 +241,11 @@ export const enforceIdempotency = async (
       pendingSave = pendingSave ? pendingSave.then(run, run) : run();
     };
 
+    res.locals.idempotencyKey = nonce;
+    res.locals.idempotencyMeta = { method, path: apiPath, bodyHash };
     res.locals.idempotencyManaged = true;
+    res.locals.idempotencyPersisted = false;
+    res.locals.releaseIdempotencyLock = releasePendingLock;
 
     const originalJson = res.json.bind(res);
     const originalSend = res.send.bind(res);
@@ -248,7 +253,7 @@ export const enforceIdempotency = async (
     res.json = ((body?: any) => {
       if (!responseIntercepted) {
         responseIntercepted = true;
-        if (res.statusCode < 400) {
+        if (!res.locals.idempotencyPersisted && res.statusCode < 400) {
           enqueueSave(res.statusCode, body ?? null);
         }
       }
@@ -258,7 +263,7 @@ export const enforceIdempotency = async (
     res.send = ((body?: any) => {
       if (!responseIntercepted) {
         responseIntercepted = true;
-        if (res.statusCode < 400) {
+        if (!res.locals.idempotencyPersisted && res.statusCode < 400) {
           const responseBody = res.statusCode === 204 ? null : (body ?? null);
           enqueueSave(res.statusCode, responseBody);
         }
@@ -267,6 +272,9 @@ export const enforceIdempotency = async (
     }) as typeof res.send;
 
     res.once('finish', () => {
+      if (res.locals.idempotencyPersisted) {
+        return;
+      }
       if (pendingSave) {
         void pendingSave.catch((err) => {
           authLogger.error('auth.idempotency.finish_save_failed', {
@@ -276,22 +284,10 @@ export const enforceIdempotency = async (
             error: serializeError(err),
           });
         });
-      } else {
-        void releasePendingLock();
+        return;
       }
-    });
-    res.once('close', () => {
-      if (!res.writableEnded) {
+      if (res.statusCode >= 400 || !res.locals.idempotencyPersisted) {
         void releasePendingLock();
-      } else if (pendingSave) {
-        void pendingSave.catch((err) => {
-          authLogger.error('auth.idempotency.close_save_failed', {
-            groupId,
-            personId,
-            nonce,
-            error: serializeError(err),
-          });
-        });
       }
     });
 
@@ -319,7 +315,7 @@ export const saveIdempotencyResult = async (
 ): Promise<boolean> => {
   if (!nonce) return true;
   try {
-    await IdempotencyRecord.findOneAndUpdate(
+    await IdempotencyRecord.updateOne(
       { key: nonce, group: groupId ?? null, person: personId },
       {
         $set: {

@@ -1,19 +1,27 @@
 import {
   addMemberToGroupHandler,
+  archiveGroupHandler,
   claimMemberTokenHandler,
   completeDeviceLinkHandler,
   createDeviceLinkHandler,
   createGroupHandler,
+  createNudgeHandler,
+  createTemplateHandler,
+  deleteTemplateHandler,
   ensureDirectGroupHandler,
   getGroupHandler,
   getInviteSecretHandler,
   joinGroupHandler,
   kickMemberHandler,
+  leaveGroupHandler,
   listMyDevicesHandler,
+  listTemplatesHandler,
   recoverMemberDeviceHandler,
   revokeMyDeviceHandler,
   rotateInviteSecretHandler,
   transferOwnershipHandler,
+  updateGroupHandler,
+  updateTemplateHandler,
 } from '@/controllers/group';
 import { updateMyNameHandler } from '@/controllers/user';
 import {
@@ -28,13 +36,18 @@ import {
 } from '@/middleware/auth';
 import {
   addMemberSchema,
+  archiveGroupSchema,
   claimTokenSchema,
   completeDeviceLinkSchema,
   createGroupSchema,
+  createNudgeSchema,
+  createTemplateSchema,
   directGroupSchema,
   joinGroupSchema,
   renameMeSchema,
   transferOwnerSchema,
+  updateGroupSchema,
+  updateTemplateSchema,
   validateBody,
   validateObjectIdParams,
 } from '@/middleware/validate';
@@ -42,7 +55,14 @@ import { Router } from 'express';
 
 const groupRouter = Router();
 
-groupRouter.post('/', validateBody(createGroupSchema), createGroupHandler);
+groupRouter.post(
+  '/',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(createGroupSchema),
+  enforceIdempotency,
+  createGroupHandler
+);
 
 groupRouter.post(
   '/direct',
@@ -184,6 +204,89 @@ groupRouter.patch(
   validateBody(transferOwnerSchema),
   enforceIdempotency,
   transferOwnershipHandler
+);
+
+// Group Edit: owner updates group name and/or category (disallowed on direct groups)
+groupRouter.patch(
+  '/:groupId',
+  validateObjectIdParams('groupId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  requireGroupOwner,
+  validateBody(updateGroupSchema),
+  enforceIdempotency,
+  updateGroupHandler
+);
+
+// Group Archive / Unarchive: owner toggles read-only archived state (disallowed on direct groups)
+groupRouter.patch(
+  '/:groupId/archive',
+  validateObjectIdParams('groupId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  requireGroupOwner,
+  validateBody(archiveGroupSchema),
+  enforceIdempotency,
+  archiveGroupHandler
+);
+
+// Group Leave: settled non-owner member leaves the group
+groupRouter.post(
+  '/:groupId/leave',
+  validateObjectIdParams('groupId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
+  leaveGroupHandler
+);
+
+// Payment Nudges
+groupRouter.post(
+  '/:groupId/nudges',
+  validateObjectIdParams('groupId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  validateBody(createNudgeSchema),
+  enforceIdempotency,
+  createNudgeHandler
+);
+
+// Recurring Flatmate Templates
+groupRouter.get(
+  '/:groupId/templates',
+  validateObjectIdParams('groupId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  listTemplatesHandler
+);
+
+groupRouter.post(
+  '/:groupId/templates',
+  validateObjectIdParams('groupId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  validateBody(createTemplateSchema),
+  enforceIdempotency,
+  createTemplateHandler
+);
+
+groupRouter.patch(
+  '/:groupId/templates/:templateId',
+  validateObjectIdParams('groupId', 'templateId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  validateBody(updateTemplateSchema),
+  enforceIdempotency,
+  updateTemplateHandler
+);
+
+groupRouter.delete(
+  '/:groupId/templates/:templateId',
+  validateObjectIdParams('groupId', 'templateId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
+  deleteTemplateHandler
 );
 
 export default groupRouter;

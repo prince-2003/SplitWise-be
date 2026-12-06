@@ -1,8 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'http';
+import mongoose from 'mongoose';
 import WebSocket from 'ws';
 import {
+  authorizeKeyAcrossAllGroups,
   completeAccountLink,
   createAccountLink,
   getDeviceApprovalStatus,
@@ -23,6 +25,8 @@ import { Group } from '@/models/group';
 import { Person } from '@/models/user';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { sha256Hex } from '@/utils/crypto';
+import { ForbiddenError } from '@/utils/errors';
+import * as wsMod from '@/ws/deviceAuthWs';
 import {
   initDeviceAuthWs,
   type InitDeviceAuthWsOptions,
@@ -31,9 +35,11 @@ import {
   notifyQueryInvalidation,
   notifyTrustedQueryInvalidation,
 } from '@/ws/deviceAuthWs';
+import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import {
   createMockReq,
   createMockRes,
+  createMockSession,
   createQueryMock,
   generateTestKeyPair,
   newObjectId,
@@ -67,16 +73,43 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     const personId = newObjectId();
     const kp = generateTestKeyPair();
 
-    // Unknown user -> no approval needed
+    // Unknown user -> indistinguishable synthetic approval response (no DB record, poll returns pending)
+    let dbApprovalCreates = 0;
+    t.mock.method(DeviceAuthRequest, 'create', async (doc: any) => {
+      dbApprovalCreates += 1;
+      return { _id: newObjectId(), createdAt: new Date(), ...doc };
+    });
     t.mock.method(Person, 'findOne', () => createQueryMock(null));
-    const unknownRes = await requestDeviceApproval('nobody@example.com', kp.publicKeyJwk);
-    assert.deepEqual(unknownRes, { requiresApproval: false, hasRegisteredDevices: false });
+    const unknownRes: any = await requestDeviceApproval('nobody@example.com', kp.publicKeyJwk);
+    assert.equal(unknownRes.requiresApproval, true);
+    assert.equal(unknownRes.hasRegisteredDevices, true);
+    assert.match(unknownRes.requestId, /^[a-f0-9]{24}$/);
+    assert.match(unknownRes.code, /^\d{6}$/);
+    assert.ok(unknownRes.pollToken);
+    assert.equal('synthetic' in unknownRes, false);
+    assert.equal(dbApprovalCreates, 0);
 
-    // Existing user without any registered device in Person or Balance -> no approval needed
+    // Polling synthetic requestId works identically to pending DB requests
+    t.mock.method(DeviceAuthRequest, 'findById', () => createQueryMock(null));
+    assert.deepEqual(
+      await getDeviceApprovalStatus(unknownRes.requestId, unknownRes.pollToken),
+      { status: 'pending' }
+    );
+    await assert.rejects(
+      () => getDeviceApprovalStatus(unknownRes.requestId, 'wrong-poll-token'),
+      (err: any) => err instanceof ForbiddenError
+    );
+
+    // Existing user without any registered device in Person or Balance -> synthetic approval response
     t.mock.method(Person, 'findOne', () => createQueryMock({ _id: personId, publicKeys: [] }));
     t.mock.method(Balance, 'exists', async () => null);
-    const noDevRes = await requestDeviceApproval('a@example.com', kp.publicKeyJwk);
-    assert.deepEqual(noDevRes, { requiresApproval: false, hasRegisteredDevices: false });
+    const noDevRes: any = await requestDeviceApproval('a@example.com', kp.publicKeyJwk);
+    assert.equal(noDevRes.requiresApproval, true);
+    assert.equal(noDevRes.hasRegisteredDevices, true);
+    assert.match(noDevRes.code, /^\d{6}$/);
+    assert.ok(noDevRes.pollToken);
+    assert.equal('synthetic' in noDevRes, false);
+    assert.equal(dbApprovalCreates, 0);
 
     // Already registered key in Person.publicKeys -> no self-approval needed
     t.mock.method(Person, 'findOne', () =>
@@ -247,6 +280,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       approvedGroupSecrets: [] as any[],
       async save() {},
     };
+    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
     t.mock.method(DeviceAuthRequest, 'findOneAndUpdate', async () => {
       claimCount += 1;
       return claimCount === 1 ? pendingDoc : null;
@@ -260,7 +294,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       createQueryMock([{ _id: newObjectId(), group: groupId, publicKeys: [] }])
     );
     t.mock.method(Balance, 'bulkWrite', async () => ({}));
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
     const req1 = createMockReq({ params: { requestId: reqId, groupId }, body: { action: 'approve' } });
     const res1 = createMockRes();
@@ -337,6 +371,8 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       }
 
       // Complete account link (calls authorizeKeyAcrossAllGroups)
+      const session = createMockSession();
+      t.mock.method(mongoose, 'startSession', async () => session as any);
       const token = 'acc-link-token-123456';
       t.mock.method(DeviceAuthRequest, 'findOneAndUpdate', async () => ({
         _id: newObjectId(),
@@ -369,13 +405,15 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
         return {};
       });
       const revDocsCreated: any[] = [];
-      t.mock.method(DeviceAuthRequest, 'create', async (doc: any) => {
-        const created = { _id: newObjectId(), ...doc };
-        revDocsCreated.push(created);
-        return created;
+      t.mock.method(DeviceAuthRequest, 'create', async (docOrDocs: any) => {
+        const items = Array.isArray(docOrDocs) ? docOrDocs : [docOrDocs];
+        const created = items.map((d) => ({ _id: newObjectId(), ...d }));
+        revDocsCreated.push(...created);
+        return Array.isArray(docOrDocs) ? created : created[0];
       });
 
       const linkRes = await completeAccountLink(token, kpNew.publicKeyJwk, '6th Browser');
+      assert.equal(session.committed, 1);
       assert.equal(linkRes.groups.length, 2);
       assert.equal(bulkOps.length, 2);
       assert.equal(bulkOps[0].updateOne.update.$set.publicKeys.length, 5);
@@ -417,6 +455,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     assert.equal(resUntrusted.statusCode, 403);
 
     // Revoke across Person.publicKeys and all groups
+    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
     t.mock.method(Person, 'findById', () =>
       createQueryMock({
         _id: personId,
@@ -440,11 +479,13 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       return {};
     });
     let createdRev: any;
-    t.mock.method(DeviceAuthRequest, 'create', async (doc: any) => {
-      createdRev = { _id: newObjectId(), ...doc };
-      return createdRev;
+    t.mock.method(DeviceAuthRequest, 'create', async (docOrDocs: any) => {
+      const items = Array.isArray(docOrDocs) ? docOrDocs : [docOrDocs];
+      const created = items.map((d) => ({ _id: newObjectId(), ...d }));
+      createdRev = created[0];
+      return Array.isArray(docOrDocs) ? created : created[0];
     });
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
     const reqRev = createMockReq({ params: { kid: kp.kid } });
     const resRev = createMockRes();
@@ -498,6 +539,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
   it('completeAccountLink validates curve before consuming token, and createAccountLink creates hashed token', async (t) => {
     // completeAccountLink rejects invalid curve point BEFORE consuming accountLinkToken
     let tokenConsumed = false;
+    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
     t.mock.method(DeviceAuthRequest, 'findOneAndUpdate', async () => {
       tokenConsumed = true;
       return null;
@@ -516,6 +558,87 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     const { accountLinkToken } = await createAccountLink(personId);
     assert.equal(stored.kind, 'account_link');
     assert.equal(stored.tokenHash, sha256Hex(accountLinkToken));
+  });
+
+  it('authorizeKeyAcrossAllGroups and revokeAccountDevice roll back all writes and suppress WS events on tx abort', async (t) => {
+    const db = new InMemoryMongoStore();
+    db.install(t);
+
+    const personId = newObjectId();
+    const g1 = newObjectId();
+    const existing5 = Array.from({ length: 5 }, (_, i) => {
+      const k = generateTestKeyPair();
+      return { kid: k.kid, jwk: k.publicKeyJwk, label: `Old-${i}`, trustedForAccount: true };
+    });
+    const kpNew = generateTestKeyPair();
+
+    db.collections.persons.push({
+      _id: personId,
+      name: 'Alice',
+      email: 'alice@tx.test',
+      publicKeys: [...existing5],
+    });
+    db.collections.groups.push({
+      _id: g1,
+      name: 'Tx Group',
+      owner: personId,
+      members: [personId],
+      groupSecret: 'sec-tx',
+    });
+    db.collections.balances.push({
+      _id: newObjectId(),
+      person: personId,
+      group: g1,
+      amount: 0,
+      amountPaise: 0,
+      publicKeys: [...existing5],
+    });
+
+    const revokedEvents: any[] = [];
+    const invEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyDeviceRevoked', (pid: string, kid: string, reqId?: string) => {
+      revokedEvents.push({ pid, kid, reqId });
+      return true;
+    });
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][]) => {
+      invEvents.push({ ids, keys });
+      return true;
+    });
+    t.mock.method(wsMod, 'notifyTrustedQueryInvalidation', (ids: string[], keys: string[][]) => {
+      invEvents.push({ ids, keys });
+      return true;
+    });
+
+    // Abort authorizeKeyAcrossAllGroups at Balance.bulkWrite -> Person.publicKeys must roll back
+    t.mock.method(Balance, 'bulkWrite', async () => {
+      throw new Error('Simulated bulkWrite failure');
+    });
+    await assert.rejects(
+      () => authorizeKeyAcrossAllGroups(personId, kpNew.publicKeyJwk, '6th'),
+      /Simulated bulkWrite failure/
+    );
+    assert.equal(db.collections.persons[0].publicKeys.length, 5);
+    assert.equal(
+      db.collections.persons[0].publicKeys.some((k: any) => k.kid === existing5[0].kid),
+      true
+    );
+    assert.equal(db.collections.deviceAuthRequests.length, 0);
+    assert.equal(revokedEvents.length, 0);
+    assert.equal(invEvents.length, 0);
+
+    // Abort revokeAccountDevice at Balance.bulkWrite -> Person.publicKeys must roll back & zero WS events
+    await assert.rejects(
+      () => revokeAccountDevice(personId, existing5[0].kid),
+      /Simulated bulkWrite failure/
+    );
+    assert.equal(db.collections.persons[0].publicKeys.length, 5);
+    assert.equal(
+      db.collections.persons[0].publicKeys.some((k: any) => k.kid === existing5[0].kid),
+      true
+    );
+    assert.equal(db.collections.deviceAuthRequests.length, 0);
+    assert.equal(revokedEvents.length, 0);
+    assert.equal(invEvents.length, 0);
   });
 });
 
@@ -549,9 +672,28 @@ describe('ws/deviceAuthWs', () => {
       assert.equal(goodOriginWs.readyState, WebSocket.OPEN);
       goodOriginWs.terminate();
 
-      // 2. Trusted vs Untrusted auth_device & approval replay/broadcast
+      // 2. Trusted (account-scoped) vs Untrusted (groupUserSockets) auth_device & isolation
+      t.mock.method(Person, 'findById', () =>
+        createQueryMock({
+          _id: personId,
+          publicKeys: [{ kid: kpTrusted.kid, jwk: kpTrusted.publicKeyJwk, label: 'Trusted' }],
+        })
+      );
       t.mock.method(Group, 'findById', () =>
         createQueryMock({ _id: groupId, groupSecret, members: [personId] })
+      );
+      t.mock.method(Group, 'find', () => createQueryMock([{ _id: groupId }]));
+      t.mock.method(Balance, 'find', () =>
+        createQueryMock([
+          {
+            group: groupId,
+            person: personId,
+            publicKeys: [
+              { kid: kpTrusted.kid, jwk: kpTrusted.publicKeyJwk, trustedForAccount: true },
+              { kid: kpUntrusted.kid, jwk: kpUntrusted.publicKeyJwk, trustedForAccount: false },
+            ],
+          },
+        ])
       );
       t.mock.method(Balance, 'findOne', () =>
         createQueryMock({
@@ -573,26 +715,29 @@ describe('ws/deviceAuthWs', () => {
 
       const trustedClient = connectWsClient(`ws://127.0.0.1:${port}/ws`);
       const untrustedClient = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+      const rejectedAccountUntrusted = connectWsClient(`ws://127.0.0.1:${port}/ws`);
       await Promise.all([
         new Promise<void>((r) => trustedClient.ws.once('open', () => r())),
         new Promise<void>((r) => untrustedClient.ws.once('open', () => r())),
+        new Promise<void>((r) => rejectedAccountUntrusted.ws.once('open', () => r())),
       ]);
 
       const n1 = `n1-${newObjectId()}`;
       const n2 = `n2-${newObjectId()}`;
+      const n3 = `n3-${newObjectId()}`;
       const ts1 = String(Date.now());
       const ts2 = String(Date.now());
+      // Account-scoped WS for trusted device (no groupId) -> joins userSockets
       trustedClient.ws.send(
         JSON.stringify({
           type: 'auth_device',
           personId,
-          groupId,
-          groupSecret,
           nonce: n1,
           timestamp: ts1,
           signature: kpTrusted.signWs(n1, ts1),
         })
       );
+      // Group-scoped WS for untrusted device (with groupId) -> joins groupUserSockets
       untrustedClient.ws.send(
         JSON.stringify({
           type: 'auth_device',
@@ -602,6 +747,16 @@ describe('ws/deviceAuthWs', () => {
           nonce: n2,
           timestamp: ts2,
           signature: kpUntrusted.signWs(n2, ts2),
+        })
+      );
+      // Untrusted key trying to connect account-wide (no groupId) is rejected
+      rejectedAccountUntrusted.ws.send(
+        JSON.stringify({
+          type: 'auth_device',
+          personId,
+          nonce: n3,
+          timestamp: ts2,
+          signature: kpUntrusted.signWs(n3, ts2),
         })
       );
 
@@ -616,6 +771,11 @@ describe('ws/deviceAuthWs', () => {
         untrustedClient.messages.some((m) => m.type === 'device_auth:pending'),
         false
       );
+      assert.equal(
+        rejectedAccountUntrusted.messages.some((m) => m.type === 'auth_error'),
+        true
+      );
+      rejectedAccountUntrusted.ws.terminate();
 
       // Broadcast new approval request -> ONLY trusted socket receives it
       notifyNewApprovalRequest(personId, {
@@ -639,8 +799,6 @@ describe('ws/deviceAuthWs', () => {
         JSON.stringify({
           type: 'auth_device',
           personId,
-          groupId,
-          groupSecret,
           nonce: n1,
           timestamp: ts1,
           signature: kpTrusted.signWs(n1, ts1),
@@ -737,9 +895,15 @@ describe('ws/deviceAuthWs', () => {
       assert.equal(accountWsClient.messages.some((m) => m.type === 'auth_ok'), true);
 
       // 5. notifyQueryInvalidation & notifyTrustedQueryInvalidation broadcast query:invalidate with optional actor fields
+      //    and groupUserSockets isolates matching-group keys away from foreign groupIds and user-wide keys
+      const foreignGroupId = newObjectId();
       notifyQueryInvalidation(
         [personId, personId],
-        [['group', groupId, 'expenses']],
+        [
+          ['group', groupId, 'expenses'],
+          ['group', foreignGroupId, 'expenses'],
+          ['user', personId, 'groups'],
+        ],
         { personId, kid: kpTrusted.kid }
       );
       notifyTrustedQueryInvalidation(
@@ -755,8 +919,8 @@ describe('ws/deviceAuthWs', () => {
 
       assert.equal(trustedInv.length, 2);
       assert.equal(accInv.length, 2);
-      assert.equal(untrustedInv.length, 1); // untrusted socket skips notifyTrustedQueryInvalidation
-      assert.deepEqual(trustedInv[0].keys, [['group', groupId, 'expenses']]);
+      assert.equal(untrustedInv.length, 1); // untrusted group socket receives ONLY matching groupId key
+      assert.deepEqual(untrustedInv[0].keys, [['group', groupId, 'expenses']]);
       assert.equal(trustedInv[0].actorPersonId, personId);
       assert.equal(trustedInv[0].actorKid, kpTrusted.kid);
       assert.deepEqual(trustedInv[1].keys, [['account', 'approvals']]);
@@ -778,10 +942,12 @@ describe('ws/deviceAuthWs', () => {
     const pollHash = sha256Hex(pollToken);
 
     try {
-      const client = connectWsClient(`ws://127.0.0.1:${port}/ws`);
-      await new Promise<void>((r) => client.ws.once('open', () => r()));
-
-      // 1. Invalid pollToken -> auth_error
+      // 1. Invalid pollToken -> auth_error + closed cleanly with 4003
+      const badTokenClient = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((r) => badTokenClient.ws.once('open', () => r()));
+      const badTokenClosed = new Promise<number>((resolve) =>
+        badTokenClient.ws.once('close', (code) => resolve(code))
+      );
       const reqPending = newObjectId();
       t.mock.method(DeviceAuthRequest, 'findById', async () => ({
         _id: reqPending,
@@ -790,13 +956,15 @@ describe('ws/deviceAuthWs', () => {
         pollTokenHash: pollHash,
         expiresAt: new Date(Date.now() + 60_000),
       }));
-      client.ws.send(
+      badTokenClient.ws.send(
         JSON.stringify({ type: 'watch_request', requestId: reqPending, pollToken: 'wrong' })
       );
-      await waitFor(30);
-      assert.equal(client.messages.some((m) => m.type === 'auth_error'), true);
+      assert.equal(await badTokenClosed, 4003);
+      assert.equal(badTokenClient.messages.some((m) => m.type === 'auth_error'), true);
 
-      // 2. Valid pollToken on pending request subscribes and receives notifyApprovalResolved
+      // 2. Valid pollToken on pending request subscribes, receives notifyApprovalResolved, and handles resolved_ack
+      const client = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((r) => client.ws.once('open', () => r()));
       client.ws.send(
         JSON.stringify({ type: 'watch_request', requestId: reqPending, pollToken })
       );
@@ -817,65 +985,7 @@ describe('ws/deviceAuthWs', () => {
         true
       );
 
-      // 3. watch_request on already 'completed' request returns status: 'completed'
-      const reqCompleted = newObjectId();
-      t.mock.method(DeviceAuthRequest, 'findById', async () => ({
-        _id: reqCompleted,
-        kind: 'approval',
-        status: 'completed',
-        pollTokenHash: pollHash,
-        expiresAt: new Date(Date.now() + 60_000),
-      }));
-      client.ws.send(
-        JSON.stringify({ type: 'watch_request', requestId: reqCompleted, pollToken })
-      );
-      await waitFor(30);
-      assert.equal(
-        client.messages.some(
-          (m) =>
-            m.type === 'device_auth:resolved' &&
-            m.requestId === reqCompleted &&
-            m.status === 'completed'
-        ),
-        true
-      );
-
-      // 4. watch_request on 'denied' and 'expired' requests
-      const reqDenied = newObjectId();
-      t.mock.method(DeviceAuthRequest, 'findById', async () => ({
-        _id: reqDenied,
-        kind: 'approval',
-        status: 'denied',
-        pollTokenHash: pollHash,
-        expiresAt: new Date(Date.now() + 60_000),
-      }));
-      client.ws.send(JSON.stringify({ type: 'watch_request', requestId: reqDenied, pollToken }));
-      await waitFor(30);
-      assert.equal(
-        client.messages.some(
-          (m) => m.type === 'device_auth:resolved' && m.requestId === reqDenied && m.status === 'denied'
-        ),
-        true
-      );
-
-      const reqExpired = newObjectId();
-      t.mock.method(DeviceAuthRequest, 'findById', async () => ({
-        _id: reqExpired,
-        kind: 'approval',
-        status: 'pending',
-        pollTokenHash: pollHash,
-        expiresAt: new Date(Date.now() - 1000),
-      }));
-      client.ws.send(JSON.stringify({ type: 'watch_request', requestId: reqExpired, pollToken }));
-      await waitFor(30);
-      assert.equal(
-        client.messages.some(
-          (m) => m.type === 'device_auth:resolved' && m.requestId === reqExpired && m.status === 'expired'
-        ),
-        true
-      );
-
-      // 5. device_auth:resolved_ack clears approvedGroupSecrets and sets status: 'completed'
+      // device_auth:resolved_ack clears approvedGroupSecrets and sets status: 'completed'
       const reqAck = newObjectId();
       t.mock.method(DeviceAuthRequest, 'findById', () =>
         createQueryMock({ _id: reqAck, pollTokenHash: pollHash })
@@ -893,8 +1003,39 @@ describe('ws/deviceAuthWs', () => {
         status: 'completed',
         approvedGroupSecrets: [],
       });
-
       client.ws.terminate();
+
+      // 3. watch_request on already 'completed', 'denied', and 'expired' requests resolves and closes socket cleanly
+      for (const testCase of [
+        { status: 'completed', expectedCode: 1000, expiresIn: 60_000 },
+        { status: 'denied', expectedCode: 1000, expiresIn: 60_000 },
+        { status: 'pending', expectedStatus: 'expired', expectedCode: 4000, expiresIn: -1000 },
+      ]) {
+        const reqId = newObjectId();
+        t.mock.method(DeviceAuthRequest, 'findById', async () => ({
+          _id: reqId,
+          kind: 'approval',
+          status: testCase.status,
+          pollTokenHash: pollHash,
+          expiresAt: new Date(Date.now() + testCase.expiresIn),
+        }));
+        const c = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+        await new Promise<void>((r) => c.ws.once('open', () => r()));
+        const closedPromise = new Promise<number>((resolve) =>
+          c.ws.once('close', (code) => resolve(code))
+        );
+        c.ws.send(JSON.stringify({ type: 'watch_request', requestId: reqId, pollToken }));
+        assert.equal(await closedPromise, testCase.expectedCode);
+        assert.equal(
+          c.messages.some(
+            (m) =>
+              m.type === 'device_auth:resolved' &&
+              m.requestId === reqId &&
+              m.status === (testCase.expectedStatus ?? testCase.status)
+          ),
+          true
+        );
+      }
     } finally {
       await close();
     }
@@ -979,6 +1120,38 @@ describe('ws/deviceAuthWs', () => {
 
       fourthWs.ws.terminate();
       authedWs.ws.terminate();
+    } finally {
+      await close();
+    }
+  });
+
+  it('enforces per-socket token bucket rate limit (20 max tokens, 2 for auth_device, close 4029 after 3 violations)', async (t) => {
+    const { port, close } = await startWsServer();
+    const personId = newObjectId();
+    const kp = generateTestKeyPair();
+
+    try {
+      t.mock.method(Person, 'findById', () =>
+        createQueryMock({
+          _id: personId,
+          publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'Mac' }],
+        })
+      );
+      t.mock.method(Group, 'find', () => createQueryMock([]));
+      t.mock.method(DeviceAuthRequest, 'find', () => createQueryMock([]));
+
+      const { ws, messages } = connectWsClient(`ws://127.0.0.1:${port}/ws`);
+      await new Promise<void>((r) => ws.once('open', () => r()));
+      const closedPromise = new Promise<number>((resolve) =>
+        ws.once('close', (code) => resolve(code))
+      );
+
+      // Send 10 auth_device messages (2 tokens each = 20 tokens) then 3 more -> 3rd violation closes with 4029
+      for (let i = 0; i < 13; i++) {
+        ws.send(JSON.stringify({ type: 'auth_device', personId: 'invalid' }));
+      }
+      assert.equal(await closedPromise, 4029);
+      assert.equal(messages.filter((m) => m.type === 'rate_limited').length, 3);
     } finally {
       await close();
     }

@@ -1,11 +1,16 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'http';
+import express from 'express';
 import mongoose from 'mongoose';
 import * as wsMod from '@/ws/deviceAuthWs';
+import expenseRouter from '@/routers/expense';
 import {
   addExpenseToGroup,
+  clearExpenseDispute,
   ConflictError,
   deleteExpenseFromGroup,
+  disputeExpense,
   getBalances,
   getExpensesForGroup,
   getSettlementHistory,
@@ -13,7 +18,13 @@ import {
   recordSettlement,
   runInTransaction,
   updateExpenseInGroup,
+  voidSettlement,
 } from '@/services/expenses';
+import { kickMember } from '@/services/group';
+import { backfillPaise } from '@/scripts/backfillPaise';
+import { BadRequestError } from '@/utils/errors';
+import { fromPaise, readPaise, toPaise } from '@/utils/money';
+import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import {
   addExpenseHandler,
   deleteExpenseHandler,
@@ -31,6 +42,7 @@ import {
   createMockRes,
   createMockSession,
   createQueryMock,
+  generateTestKeyPair,
   newObjectId,
 } from './helpers/testUtils';
 
@@ -289,7 +301,7 @@ describe('services/expenses & controllers/expenses', () => {
     t.mock.method(Expense, 'findByIdAndUpdate', (_id: string, update: any) =>
       createQueryMock({ _id: expenseId, ...update })
     );
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
     const reqOk = createMockReq({
       params: { groupId, expenseId },
@@ -394,7 +406,7 @@ describe('services/expenses & controllers/expenses', () => {
     t.mock.method(Group, 'findById', () =>
       createQueryMock({ _id: groupId, members: [alice, bob] })
     );
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
     const reqDelBad = createMockReq({
       params: { groupId, expenseId },
@@ -533,7 +545,7 @@ describe('services/expenses & controllers/expenses', () => {
     t.mock.method(Settlement, 'create', async (docs: any[]) => [
       { _id: newObjectId(), ...docs[0] },
     ]);
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
     const req = createMockReq({
       params: { groupId },
@@ -608,7 +620,7 @@ describe('services/expenses & controllers/expenses', () => {
     t.mock.method(Expense, 'create', async (docs: any[]) => [{ _id: newObjectId(), ...docs[0] }]);
     t.mock.method(Balance, 'find', () => createQueryMock([]));
     t.mock.method(Balance, 'bulkWrite', async () => ({}));
-    t.mock.method(IdempotencyRecord, 'findOneAndUpdate', async () => ({}));
+    t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
     const reqAdd = createMockReq({
       params: { groupId },
@@ -649,5 +661,517 @@ describe('services/expenses & controllers/expenses', () => {
       ['group', groupId, 'balances'],
     ]);
     assert.deepEqual(events[1].actor, { personId: bob, kid: 'kid-bob' });
+  });
+
+  it('toPaise, fromPaise, readPaise, and Mongoose integer validators enforce exact integer paise math', async () => {
+    assert.equal(toPaise(0.1 + 0.2), 30);
+    assert.equal(toPaise(19.99), 1999);
+    assert.equal(Object.is(toPaise(-0.001), 0), true);
+    assert.equal(fromPaise(1999), 19.99);
+    assert.equal(Object.is(fromPaise(-0), 0), true);
+
+    assert.throws(() => toPaise(Number.NaN), BadRequestError);
+    assert.throws(() => toPaise(Number.POSITIVE_INFINITY), BadRequestError);
+    assert.throws(() => toPaise(Number.MAX_SAFE_INTEGER), BadRequestError);
+
+    assert.equal(readPaise({ amountPaise: 550, amount: 9.99 }), 550);
+    assert.equal(readPaise({ amountPaise: null, amount: 12.34 }), 1234);
+    assert.equal(readPaise({ sharePaise: 334, share: 3.33 }), 334);
+    assert.equal(readPaise({ share: 3.33 }), 333);
+    assert.equal(readPaise({}), 0);
+
+    // Mongoose schema integer validation rejects fractional paise
+    const badBal = new Balance({
+      person: newObjectId(),
+      group: newObjectId(),
+      amount: 1.5,
+      amountPaise: 150.5,
+    });
+    const balErr = badBal.validateSync();
+    assert.ok(balErr?.errors?.amountPaise);
+
+    const badExp = new Expense({
+      group: newObjectId(),
+      description: 'Frac',
+      amount: 10,
+      amountPaise: 1000.2,
+      paid_by: newObjectId(),
+      split_details: [{ id: newObjectId(), share: 10, sharePaise: 999.9 }],
+    });
+    const expErr = badExp.validateSync();
+    assert.ok(expErr?.errors?.amountPaise);
+    assert.ok(expErr?.errors?.['split_details.0.sharePaise']);
+
+    const badStl = new Settlement({
+      group: newObjectId(),
+      from: newObjectId(),
+      to: newObjectId(),
+      amount: 5,
+      amountPaise: 500.1,
+    });
+    const stlErr = badStl.validateSync();
+    assert.ok(stlErr?.errors?.amountPaise);
+  });
+
+  it('maintains zero-drift integer paise dual-write across splits, updates, deletes, settlements, voids, and backfillPaise', async (t) => {
+    const db = new InMemoryMongoStore();
+    db.install(t);
+    t.mock.method(wsMod, 'notifyQueryInvalidation', () => true);
+
+    const alice = newObjectId();
+    const bob = newObjectId();
+    const carol = newObjectId();
+    const groupId = newObjectId();
+
+    db.collections.persons.push(
+      { _id: alice, name: 'Alice', email: 'alice@paise.test', publicKeys: [] },
+      { _id: bob, name: 'Bob', email: 'bob@paise.test', publicKeys: [] },
+      { _id: carol, name: 'Carol', email: 'carol@paise.test', publicKeys: [] }
+    );
+    db.collections.groups.push({
+      _id: groupId,
+      name: 'Paise Group',
+      owner: alice,
+      members: [alice, bob, carol],
+      groupSecret: 'sec-paise',
+    });
+
+    const assertZeroSumPaise = () => {
+      const groupBalances = db.collections.balances.filter((b) => b.group === groupId);
+      const sumPaise = groupBalances.reduce((sum, b) => sum + b.amountPaise, 0);
+      assert.equal(sumPaise, 0, 'SUM(balances.amountPaise) must equal 0');
+      for (const b of groupBalances) {
+        assert.equal(Number.isInteger(b.amountPaise), true);
+        assert.equal(b.amount, fromPaise(b.amountPaise));
+      }
+    };
+
+    // 1. Add expense 0.30 split 0.10 / 0.10 / 0.10
+    const exp1 = await addExpenseToGroup(groupId, {
+      description: 'Tea',
+      amount: 0.3,
+      paid_by: alice as any,
+      split_details: [
+        { id: alice as any, share: 0.1 },
+        { id: bob as any, share: 0.1 },
+        { id: carol as any, share: 0.1 },
+      ],
+    });
+    const storedExp1 = db.collections.expenses.find((e) => e._id === exp1._id);
+    assert.equal(storedExp1.amountPaise, 30);
+    assert.equal(storedExp1.amount, 0.3);
+    assert.deepEqual(
+      storedExp1.split_details.map((s: any) => s.sharePaise),
+      [10, 10, 10]
+    );
+    assertZeroSumPaise();
+
+    // 2. Add expense 19.99 split 6.67 / 6.66 / 6.66
+    const exp2 = await addExpenseToGroup(groupId, {
+      description: 'Lunch',
+      amount: 19.99,
+      paid_by: bob as any,
+      split_details: [
+        { id: alice as any, share: 6.67 },
+        { id: bob as any, share: 6.66 },
+        { id: carol as any, share: 6.66 },
+      ],
+    });
+    const storedExp2 = db.collections.expenses.find((e) => e._id === exp2._id);
+    assert.equal(storedExp2.amountPaise, 1999);
+    assertZeroSumPaise();
+
+    // 3. Update exp2 to 10.00 split 3.34 / 3.33 / 3.33
+    await updateExpenseInGroup(
+      groupId,
+      String(exp2._id),
+      {
+        description: 'Lunch v2',
+        amount: 10,
+        paid_by: bob as any,
+        split_details: [
+          { id: alice as any, share: 3.34 },
+          { id: bob as any, share: 3.33 },
+          { id: carol as any, share: 3.33 },
+        ],
+      },
+      bob,
+      1
+    );
+    const updatedExp2 = db.collections.expenses.find((e) => e._id === exp2._id);
+    assert.equal(updatedExp2.amountPaise, 1000);
+    assert.deepEqual(
+      updatedExp2.split_details.map((s: any) => s.sharePaise),
+      [334, 333, 333]
+    );
+    assertZeroSumPaise();
+
+    // 4. Record settlement Carol -> Bob 1.11 and verify amountPaise + SUM === 0
+    const stl = await recordSettlement(groupId, carol, bob, 1.11, 'UPI');
+    const storedStl = db.collections.settlements.find((s) => s._id === stl._id);
+    assert.equal(storedStl.amountPaise, 111);
+    assert.equal(storedStl.amount, 1.11);
+    assertZeroSumPaise();
+
+    // 5. Void settlement and verify reversal + SUM === 0
+    await voidSettlement(groupId, String(stl._id), carol);
+    assert.equal(db.collections.settlements.length, 0);
+    assertZeroSumPaise();
+
+    // 6. Soft-delete exp1 and verify balance reversal + SUM === 0
+    await deleteExpenseFromGroup(groupId, String(exp1._id), alice, 1);
+    assertZeroSumPaise();
+
+    // 7. kickMember checks integer paise balance even when legacy amount is 0 or missing
+    const aliceBal = db.collections.balances.find((b) => b.person === alice && b.group === groupId);
+    assert.equal(aliceBal.amountPaise, -334);
+    await assert.rejects(() => kickMember(groupId, alice, carol), /unsettled balance/);
+
+    // 8. Idempotent backfillPaise migrates legacy docs lacking amountPaise without overwriting existing ones
+    const legacyGroupId = newObjectId();
+    const legacyExpId = newObjectId();
+    const legacyBalId = newObjectId();
+    const legacyStlId = newObjectId();
+    db.collections.expenses.push({
+      _id: legacyExpId,
+      group: legacyGroupId,
+      description: 'Legacy Dinner',
+      amount: 12.34,
+      paid_by: alice,
+      split_details: [
+        { id: alice, share: 6.17 },
+        { id: bob, share: 6.17 },
+      ],
+      version: 1,
+      deletedAt: null,
+    });
+    db.collections.balances.push({
+      _id: legacyBalId,
+      person: alice,
+      group: legacyGroupId,
+      amount: 6.17,
+      publicKeys: [],
+    });
+    db.collections.settlements.push({
+      _id: legacyStlId,
+      group: legacyGroupId,
+      from: bob,
+      to: alice,
+      amount: 6.17,
+      settledAt: new Date(),
+    });
+
+    const dry = await backfillPaise({ dryRun: true, batchSize: 1 });
+    assert.deepEqual(dry, { expensesUpdated: 1, balancesUpdated: 1, settlementsUpdated: 1 });
+    assert.equal(db.collections.balances.find((b) => b._id === legacyBalId).amountPaise, undefined);
+
+    const firstRun = await backfillPaise({ batchSize: 1 });
+    assert.deepEqual(firstRun, { expensesUpdated: 1, balancesUpdated: 1, settlementsUpdated: 1 });
+    const migratedExp = db.collections.expenses.find((e) => e._id === legacyExpId);
+    assert.equal(migratedExp.amountPaise, 1234);
+    assert.deepEqual(
+      migratedExp.split_details.map((s: any) => s.sharePaise),
+      [617, 617]
+    );
+    assert.equal(db.collections.balances.find((b) => b._id === legacyBalId).amountPaise, 617);
+    assert.equal(db.collections.settlements.find((s) => s._id === legacyStlId).amountPaise, 617);
+
+    const secondRun = await backfillPaise({ batchSize: 1 });
+    assert.deepEqual(secondRun, { expensesUpdated: 0, balancesUpdated: 0, settlementsUpdated: 0 });
+  });
+
+  it('Wave C: supports multi-payer (paid_by !== creator), immutable created_by, disputes, category/date/notes, backdated cursor pagination, and archived guards', async (t) => {
+    const db = new InMemoryMongoStore();
+    db.install(t);
+    const invEvents: any[] = [];
+    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][], actor?: any) => {
+      invEvents.push({ ids, keys, actor });
+      return true;
+    });
+
+    const alice = newObjectId();
+    const bob = newObjectId();
+    const carol = newObjectId();
+    const groupId = newObjectId();
+    const kpAlice = generateTestKeyPair();
+    const kpBob = generateTestKeyPair();
+
+    db.collections.persons.push(
+      { _id: alice, name: 'Alice', email: 'alice@wc.test', publicKeys: [{ kid: kpAlice.kid, jwk: kpAlice.publicKeyJwk }] },
+      { _id: bob, name: 'Bob', email: 'bob@wc.test', publicKeys: [{ kid: kpBob.kid, jwk: kpBob.publicKeyJwk }] },
+      { _id: carol, name: 'Carol', email: 'carol@wc.test', publicKeys: [] }
+    );
+    db.collections.groups.push({
+      _id: groupId,
+      name: 'Wave C Trip',
+      owner: alice,
+      members: [alice, bob, carol],
+      groupSecret: 'sec-wc',
+      archivedAt: null,
+    });
+    db.collections.balances.push(
+      { _id: newObjectId(), person: alice, group: groupId, amount: 0, amountPaise: 0, publicKeys: [{ kid: kpAlice.kid, jwk: kpAlice.publicKeyJwk, trustedForAccount: true }] },
+      { _id: newObjectId(), person: bob, group: groupId, amount: 0, amountPaise: 0, publicKeys: [{ kid: kpBob.kid, jwk: kpBob.publicKeyJwk, trustedForAccount: true }] },
+      { _id: newObjectId(), person: carol, group: groupId, amount: 0, amountPaise: 0, publicKeys: [] }
+    );
+
+    const app = express();
+    app.use(
+      express.json({
+        verify: (req: any, _res, buf) => {
+          req.rawBody = buf;
+        },
+      })
+    );
+    app.use('/groups/:groupId', expenseRouter);
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Future expenseDate > 2 days in future is rejected with 400
+      const farFuture = new Date(Date.now() + 5 * 86400_000).toISOString().slice(0, 10);
+      const badDateBody = JSON.stringify({
+        description: 'Future Flight',
+        amount: 50,
+        paid_by: bob,
+        expenseDate: farFuture,
+        split_details: [{ id: alice, share: 25 }, { id: bob, share: 25 }],
+      });
+      const nBadDate = `nbd-${newObjectId()}`;
+      const tsBadDate = String(Date.now());
+      const resBadDate = await fetch(`${baseUrl}/groups/${groupId}/expenses`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': alice,
+          'x-nonce': nBadDate,
+          'x-timestamp': tsBadDate,
+          'x-signature': kpAlice.signHttp('POST', `/groups/${groupId}/expenses`, nBadDate, badDateBody, tsBadDate),
+        },
+        body: badDateBody,
+      });
+      assert.equal(resBadDate.status, 400);
+
+      // 2. Alice creates expense where Bob paid_by, with category, backdated expenseDate, and notes
+      const addBody = JSON.stringify({
+        description: 'Hotel Booking',
+        amount: 60,
+        paid_by: bob,
+        category: 'stay',
+        expenseDate: '2026-01-15',
+        notes: '  Paid via Bob card  ',
+        split_details: [
+          { id: alice, share: 20 },
+          { id: bob, share: 20 },
+          { id: carol, share: 20 },
+        ],
+      });
+      const nAdd = `nadd-${newObjectId()}`;
+      const tsAdd = String(Date.now());
+      const resAdd = await fetch(`${baseUrl}/groups/${groupId}/expenses`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': alice,
+          'x-nonce': nAdd,
+          'x-timestamp': tsAdd,
+          'x-signature': kpAlice.signHttp('POST', `/groups/${groupId}/expenses`, nAdd, addBody, tsAdd),
+        },
+        body: addBody,
+      });
+      assert.equal(resAdd.status, 201);
+      const createdExp: any = await resAdd.json();
+      const exp1Id = String(createdExp._id);
+      assert.equal(createdExp.paid_by, bob);
+      assert.equal(createdExp.created_by, alice);
+      assert.equal(createdExp.category, 'stay');
+      assert.equal(createdExp.notes, 'Paid via Bob card');
+      assert.equal(new Date(createdExp.expenseDate).toISOString(), '2026-01-15T12:00:00.000Z');
+
+      // Balances: Bob +40, Alice -20, Carol -20
+      assert.equal(db.collections.balances.find((b) => b.person === bob)?.amountPaise, 4000);
+      assert.equal(db.collections.balances.find((b) => b.person === alice)?.amountPaise, -2000);
+      assert.equal(db.collections.balances.find((b) => b.person === carol)?.amountPaise, -2000);
+
+      // 3. Attributed payer (Bob) CANNOT edit or delete Alice's expense -> 403
+      const bobEditBody = JSON.stringify({
+        description: 'Hacked Hotel',
+        amount: 60,
+        paid_by: bob,
+        split_details: [{ id: alice, share: 30 }, { id: bob, share: 30 }],
+      });
+      const nBobEdit = `nbe-${newObjectId()}`;
+      const tsBobEdit = String(Date.now());
+      const resBobEdit = await fetch(`${baseUrl}/groups/${groupId}/expenses/${exp1Id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': bob,
+          'x-nonce': nBobEdit,
+          'x-timestamp': tsBobEdit,
+          'x-signature': kpBob.signHttp('PUT', `/groups/${groupId}/expenses/${exp1Id}`, nBobEdit, bobEditBody, tsBobEdit),
+        },
+        body: bobEditBody,
+      });
+      assert.equal(resBobEdit.status, 403);
+      await assert.rejects(
+        () => deleteExpenseFromGroup(groupId, exp1Id, bob),
+        /Only the person who added this expense/
+      );
+
+      // 4. Creator (Alice) CANNOT dispute her own expense (400); attributed payer (Bob) CAN dispute (200)
+      const selfDisputeBody = JSON.stringify({ reason: 'Self check' });
+      const nSelfD = `nsd-${newObjectId()}`;
+      const tsSelfD = String(Date.now());
+      const resSelfD = await fetch(`${baseUrl}/groups/${groupId}/expenses/${exp1Id}/dispute`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': alice,
+          'x-nonce': nSelfD,
+          'x-timestamp': tsSelfD,
+          'x-signature': kpAlice.signHttp('POST', `/groups/${groupId}/expenses/${exp1Id}/dispute`, nSelfD, selfDisputeBody, tsSelfD),
+        },
+        body: selfDisputeBody,
+      });
+      assert.equal(resSelfD.status, 400);
+
+      const bobDisputeBody = JSON.stringify({ reason: 'Wrong total' });
+      const nBobD = `nbd2-${newObjectId()}`;
+      const tsBobD = String(Date.now());
+      const resBobD = await fetch(`${baseUrl}/groups/${groupId}/expenses/${exp1Id}/dispute`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': bob,
+          'x-nonce': nBobD,
+          'x-timestamp': tsBobD,
+          'x-signature': kpBob.signHttp('POST', `/groups/${groupId}/expenses/${exp1Id}/dispute`, nBobD, bobDisputeBody, tsBobD),
+        },
+        body: bobDisputeBody,
+      });
+      assert.equal(resBobD.status, 200);
+      const disputedExp: any = await resBobD.json();
+      assert.equal(disputedExp.disputes.length, 1);
+      assert.equal(disputedExp.disputes[0].person.name, 'Bob');
+      assert.equal(disputedExp.disputes[0].reason, 'Wrong total');
+
+      // 5. Alice updates expense: changes paid_by from Bob -> Carol, clears notes with "", keeps created_by immutable, stamps last_edited_by
+      const updBody = JSON.stringify({
+        description: 'Hotel Updated',
+        amount: 60,
+        paid_by: carol,
+        category: 'utilities',
+        notes: '',
+        expectedVersion: 1,
+        split_details: [
+          { id: alice, share: 20 },
+          { id: bob, share: 20 },
+          { id: carol, share: 20 },
+        ],
+      });
+      const nUpd = `nupd-${newObjectId()}`;
+      const tsUpd = String(Date.now());
+      const resUpd = await fetch(`${baseUrl}/groups/${groupId}/expenses/${exp1Id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': alice,
+          'x-nonce': nUpd,
+          'x-timestamp': tsUpd,
+          'x-signature': kpAlice.signHttp('PUT', `/groups/${groupId}/expenses/${exp1Id}`, nUpd, updBody, tsUpd),
+        },
+        body: updBody,
+      });
+      assert.equal(resUpd.status, 200);
+      const updatedExp: any = await resUpd.json();
+      assert.equal(updatedExp.paid_by, carol);
+      assert.equal(updatedExp.created_by, alice);
+      assert.equal(updatedExp.last_edited_by, alice);
+      assert.ok(updatedExp.last_edited_at);
+      assert.equal(updatedExp.category, 'utilities');
+      assert.equal(updatedExp.notes, '');
+      // Balances accurately shifted: Bob -20, Carol +40, Alice -20
+      assert.equal(db.collections.balances.find((b) => b.person === bob)?.amountPaise, -2000);
+      assert.equal(db.collections.balances.find((b) => b.person === carol)?.amountPaise, 4000);
+      assert.equal(db.collections.balances.find((b) => b.person === alice)?.amountPaise, -2000);
+
+      // 6. Bob clears his dispute via DELETE /dispute
+      const nClr = `nclr-${newObjectId()}`;
+      const tsClr = String(Date.now());
+      const resClr = await fetch(`${baseUrl}/groups/${groupId}/expenses/${exp1Id}/dispute`, {
+        method: 'DELETE',
+        headers: {
+          'x-person-id': bob,
+          'x-nonce': nClr,
+          'x-timestamp': tsClr,
+          'x-signature': kpBob.signHttp('DELETE', `/groups/${groupId}/expenses/${exp1Id}/dispute`, nClr, '', tsClr),
+        },
+      });
+      assert.equal(resClr.status, 200);
+      const clearedExp: any = await resClr.json();
+      assert.equal(clearedExp.disputes.length, 0);
+
+      // 7. Backdated expenses preserve { createdAt: -1, _id: -1 } cursor pagination
+      const exp2 = await addExpenseToGroup(
+        groupId,
+        {
+          description: 'Backdated Coffee',
+          amount: 10,
+          paid_by: alice as any,
+          expenseDate: '2025-05-01',
+          split_details: [{ id: alice as any, share: 5 }, { id: bob as any, share: 5 }],
+        },
+        { personId: alice }
+      );
+      const page1 = await getExpensesForGroup(groupId, { paginated: true, limit: 1 });
+      assert.equal(page1.items.length, 1);
+      assert.equal(page1.items[0]._id, String(exp2._id));
+      assert.equal(page1.items[0].created_by.name, 'Alice');
+      assert.equal(page1.hasMore, true);
+      const page2 = await getExpensesForGroup(groupId, {
+        paginated: true,
+        limit: 1,
+        before: page1.nextCursor,
+      });
+      assert.equal(page2.items.length, 1);
+      assert.equal(page2.items[0]._id, exp1Id);
+      assert.equal(page2.items[0].last_edited_by.name, 'Alice');
+      assert.equal(page2.hasMore, false);
+
+      // 8. Archived group blocks expense & settlement mutations with 400
+      const stl = await recordSettlement(groupId, bob, carol, 5);
+      db.collections.groups[0].archivedAt = new Date();
+      await assert.rejects(
+        () =>
+          addExpenseToGroup(groupId, {
+            description: 'Blocked',
+            amount: 10,
+            paid_by: alice as any,
+            split_details: [{ id: alice as any, share: 10 }],
+          }),
+        /archived/i
+      );
+      await assert.rejects(
+        () =>
+          updateExpenseInGroup(
+            groupId,
+            exp1Id,
+            { description: 'Blocked', amount: 60, split_details: [{ id: alice as any, share: 60 }] },
+            alice
+          ),
+        /archived/i
+      );
+      await assert.rejects(() => deleteExpenseFromGroup(groupId, exp1Id, alice), /archived/i);
+      await assert.rejects(() => recordSettlement(groupId, alice, carol, 5), /archived/i);
+      await assert.rejects(() => voidSettlement(groupId, String(stl._id), bob), /archived/i);
+      await assert.rejects(() => disputeExpense(groupId, exp1Id, bob, 'Nope'), /archived/i);
+      await assert.rejects(() => clearExpenseDispute(groupId, exp1Id, bob), /archived/i);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

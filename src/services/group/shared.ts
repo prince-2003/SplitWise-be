@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { Person, IPerson } from "@/models/user";
 import { generateToken } from "@/utils/crypto";
@@ -15,10 +16,14 @@ export const formatSafeGroup = (group: any) => ({
   members: Array.isArray(group.members)
     ? group.members.map((m: any) =>
         m && typeof m === "object" && "_id" in m
-          ? { _id: m._id, name: m.name }
+          ? { _id: m._id, name: m.name, ...(m.upiId ? { upiId: m.upiId } : {}) }
           : { _id: m }
       )
     : [],
+  archivedAt: group.archivedAt ?? null,
+  isDirect: Boolean(group.directPairKey),
+  kittyEnabled: Boolean(group.kittyEnabled),
+  kittyHolder: group.kittyHolder ?? null,
   createdAt: group.createdAt,
 });
 
@@ -55,26 +60,35 @@ export const findOrCreatePerson = async (
  */
 export const issueOneTimeClaimToken = async (
   personId: string,
-  groupId: string
+  groupId: string,
+  session?: mongoose.ClientSession
 ): Promise<string | null> => {
-  const existing = await Balance.findOne({ person: personId, group: groupId });
+  const query = Balance.findOne({ person: personId, group: groupId });
+  if (session) query.session(session);
+  const existing = await query;
   if (existing) {
     const hasKey = Array.isArray(existing.publicKeys) && existing.publicKeys.length > 0;
     if (hasKey) return null;
     if (existing.claimToken) return existing.claimToken;
     const newToken = generateToken();
     existing.claimToken = newToken;
-    await existing.save();
+    await existing.save(session ? { session } : undefined);
     return newToken;
   }
   const claimToken = generateToken();
-  await Balance.create({
-    person: personId,
-    group: groupId,
-    amount: 0,
-    claimToken,
-    publicKeys: [],
-  });
+  await Balance.create(
+    [
+      {
+        person: personId,
+        group: groupId,
+        amount: 0,
+        amountPaise: 0,
+        claimToken,
+        publicKeys: [],
+      },
+    ],
+    session ? { session } : undefined
+  );
   return claimToken;
 };
 
@@ -103,20 +117,21 @@ export const hasExistingDeviceKey = async (
   personKeys: any[],
   personId: any,
   excludeGroupId: string,
-  kid: string
+  kid: string,
+  session?: mongoose.ClientSession
 ): Promise<{ sameKidInPerson: boolean; trustedForAccount: boolean }> => {
   const sameKidInPerson = personKeys.some((k: any) => k?.kid === kid);
   const hasDifferentPersonKey = personKeys.some((k: any) => k?.kid !== kid);
-  const hasOtherBalanceKey =
-    !sameKidInPerson &&
-    !hasDifferentPersonKey &&
-    Boolean(
-      await Balance.exists({
-        person: personId,
-        group: { $ne: excludeGroupId },
-        "publicKeys.0": { $exists: true },
-      })
-    );
+  let hasOtherBalanceKey = false;
+  if (!sameKidInPerson && !hasDifferentPersonKey) {
+    const query = Balance.findOne({
+      person: personId,
+      group: { $ne: excludeGroupId },
+      "publicKeys.0": { $exists: true },
+    }).select("_id");
+    if (session) query.session(session);
+    hasOtherBalanceKey = Boolean(await query.lean());
+  }
   const trustedForAccount =
     sameKidInPerson || (!hasDifferentPersonKey && !hasOtherBalanceKey);
   return { sameKidInPerson, trustedForAccount };

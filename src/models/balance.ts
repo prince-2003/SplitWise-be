@@ -4,6 +4,7 @@ export interface IBalance extends Document {
   person: Types.ObjectId;
   group: Types.ObjectId;
   amount: number;
+  amountPaise?: number;
   /** Multi-device ECDSA P-256 Public Keys (JWK array, max 5 devices). */
   publicKeys?: Record<string, any>[];
   /** One-time public claim token; cleared as soon as the member claims their seat. */
@@ -18,6 +19,13 @@ const balanceSchema = new Schema<IBalance>({
   person: { type: Schema.Types.ObjectId, ref: 'Person', required: true },
   group: { type: Schema.Types.ObjectId, ref: 'Group', required: true },
   amount: { type: Number, default: 0 },
+  amountPaise: {
+    type: Number,
+    validate: {
+      validator: Number.isInteger,
+      message: 'amountPaise must be an integer.',
+    },
+  },
   publicKeys: { type: [Schema.Types.Mixed], default: [] },
   claimToken: { type: String, default: null },
   deviceLinkToken: { type: String, default: null },

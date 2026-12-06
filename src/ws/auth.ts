@@ -29,6 +29,7 @@ export async function verifyWsDeviceAuth(msg: {
   signature?: unknown;
 }): Promise<{
   personId: string;
+  groupId?: string;
   kid: string;
   legacyKid?: string;
   trustedForAccount: boolean;
@@ -97,7 +98,10 @@ export async function verifyWsDeviceAuth(msg: {
   if (!matchedEntry) {
     for (const b of balances) {
       const rawEntries = Array.isArray(b?.publicKeys) ? b.publicKeys : [];
-      const found = findMatchingKeyEntry(rawEntries, canonical, signature);
+      const candidateEntries = hasGroupScope
+        ? rawEntries
+        : rawEntries.filter((e: any) => e && e.trustedForAccount !== false);
+      const found = findMatchingKeyEntry(candidateEntries, canonical, signature);
       if (found) {
         matchedBalance = b;
         matchedEntry = found;
@@ -128,6 +132,7 @@ export async function verifyWsDeviceAuth(msg: {
     }
     return {
       personId: personId.toString(),
+      ...(hasGroupScope ? { groupId: String(groupId) } : {}),
       kid: matchedRev.kid || "",
       trustedForAccount: false,
       revokedRequestId: (matchedRev._id as any).toString(),
@@ -146,6 +151,7 @@ export async function verifyWsDeviceAuth(msg: {
 
   return {
     personId: matchedBalance?.person?.toString() || personId.toString(),
+    ...(hasGroupScope ? { groupId: String(groupId) } : {}),
     kid: canonicalKid || "",
     legacyKid,
     trustedForAccount: matchedPersonKeyEntry ? true : matchedEntry?.trustedForAccount !== false,

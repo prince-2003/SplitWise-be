@@ -3,15 +3,45 @@ services:
     image: mongo:7
     container_name: splitr-mongo
     restart: unless-stopped
-    # Replica set is required for Mongoose multi-document transactions
-    command: ["--replSet", "rs0", "--bind_ip_all"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-splitr_root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD}
+      MONGO_INITDB_DATABASE: ${MONGO_DB:-splitwise}
+      MONGO_APP_USER: ${MONGO_APP_USER:-splitr_app}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?Set MONGO_APP_PASSWORD}
+    # Replica set + auth + keyfile for Mongoose multi-document transactions with least-privilege DB user
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        if [ ! -f /data/db/.rs-keyfile ]; then
+          head -c 512 /dev/urandom | base64 | tr -d '\n' > /data/db/.rs-keyfile
+          chmod 400 /data/db/.rs-keyfile
+          chown mongodb:mongodb /data/db/.rs-keyfile
+        fi
+        cat <<'EOF' > /docker-entrypoint-initdb.d/01-init-app-user.js
+        const dbName = process.env.MONGO_INITDB_DATABASE || 'splitwise';
+        const appUser = process.env.MONGO_APP_USER || 'splitr_app';
+        const appPwd = process.env.MONGO_APP_PASSWORD;
+        if (appPwd) {
+          const appDb = db.getSiblingDB(dbName);
+          if (!appDb.getUser(appUser)) {
+            appDb.createUser({
+              user: appUser,
+              pwd: appPwd,
+              roles: [{ role: 'readWrite', db: dbName }],
+            });
+          }
+        }
+        EOF
+        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --auth --keyFile /data/db/.rs-keyfile
     volumes:
       - splitr_mongo_data:/data/db
     networks:
       - splitr-internal
     healthcheck:
       test: >
-        mongosh --quiet --eval "
+        mongosh --quiet -u "$$MONGO_INITDB_ROOT_USERNAME" -p "$$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --eval "
           try {
             if (rs.status().ok === 1) { quit(0); }
           } catch (e) {
@@ -35,7 +65,7 @@ services:
         condition: service_healthy
     environment:
       PORT: 3000
-      MONGODB_URI: mongodb://mongo:27017/splitwise?replicaSet=rs0
+      MONGODB_URI: mongodb://${MONGO_APP_USER:-splitr_app}:${MONGO_APP_PASSWORD:?Set MONGO_APP_PASSWORD}@mongo:27017/${MONGO_DB:-splitwise}?replicaSet=rs0&authSource=${MONGO_DB:-splitwise}
       CORS_ORIGINS: http://localhost,http://localhost:80,http://localhost:8080
     networks:
       - splitr-internal

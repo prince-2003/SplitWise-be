@@ -2,10 +2,10 @@ import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { Group } from "@/models/group";
 import { Person } from "@/models/user";
-import { generateToken } from "@/utils/crypto";
+import { generateToken, safeStringEqual } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
 import { MAX_DEVICES, matchesKid } from "@/utils/deviceKeys";
-import { BadRequestError, NotFoundError } from "@/utils/errors";
+import { BadRequestError, ForbiddenError, NotFoundError } from "@/utils/errors";
 import { serializeError } from "@/utils/logger";
 import { notifyQueryInvalidation } from "@/ws/deviceAuthWs";
 import {
@@ -124,7 +124,8 @@ export const mergeBalanceDeviceEntries = async (balance: any, entries: any[]) =>
 export async function ensureDirectGroup(
   meId: string,
   friendId: string,
-  callerDevice?: { kid?: string; jwk?: Record<string, any>; label?: string }
+  callerDevice?: { kid?: string; jwk?: Record<string, any>; label?: string },
+  friendEmail?: string
 ) {
   const meIdStr = meId.toString();
   const friendIdStr = friendId.toString();
@@ -133,11 +134,24 @@ export async function ensureDirectGroup(
   }
 
   const [me, friend] = await Promise.all([
-    Person.findById(meIdStr).select("name email publicKeys").lean(),
-    Person.findById(friendIdStr).select("name email publicKeys").lean(),
+    Person.findById(meIdStr).select("name email upiId publicKeys").lean(),
+    Person.findById(friendIdStr).select("name email upiId publicKeys").lean(),
   ]);
   if (!me || !friend) {
     throw new NotFoundError("Friend not found.");
+  }
+
+  const sharesGroup = Boolean(
+    await Group.exists({ members: { $all: [meIdStr, friendIdStr] } })
+  );
+  if (!sharesGroup) {
+    const providedEmail = friendEmail?.trim().toLowerCase();
+    const targetEmail = (friend.email || "").trim().toLowerCase();
+    if (!providedEmail || !targetEmail || !safeStringEqual(providedEmail, targetEmail)) {
+      throw new ForbiddenError(
+        "Please confirm your friend's email or share a group first."
+      );
+    }
   }
 
   const pairKey = [meIdStr, friendIdStr].sort().join(":");
@@ -158,7 +172,7 @@ export async function ensureDirectGroup(
       ],
     })
       .select("+groupSecret")
-      .populate("members", "name")
+      .populate("members", "name upiId")
       .lean();
 
   const syncExistingDirectGroupState = async (existing: any) => {
@@ -184,6 +198,7 @@ export async function ensureDirectGroup(
           person: meIdStr,
           group: groupId,
           amount: 0,
+          amountPaise: 0,
           publicKeys: meDeviceEntries,
           claimToken: meDeviceEntries.length > 0 ? null : generateToken(),
         });
@@ -213,6 +228,7 @@ export async function ensureDirectGroup(
           person: friendIdStr,
           group: groupId,
           amount: 0,
+          amountPaise: 0,
           claimToken: friendClaimToken,
           publicKeys: [],
         });
@@ -288,6 +304,7 @@ export async function ensureDirectGroup(
             person: meIdStr,
             group: newGroup._id,
             amount: 0,
+            amountPaise: 0,
             publicKeys: meDeviceEntries,
             claimToken: meClaimToken,
           },
@@ -295,6 +312,7 @@ export async function ensureDirectGroup(
             person: friendIdStr,
             group: newGroup._id,
             amount: 0,
+            amountPaise: 0,
             publicKeys: [],
             claimToken: friendClaimToken,
           },
@@ -309,8 +327,8 @@ export async function ensureDirectGroup(
           category: newGroup.category,
           owner: newGroup.owner,
           members: [
-            { _id: me._id ?? meIdStr, name: me.name },
-            { _id: friend._id ?? friendIdStr, name: friend.name },
+            { _id: me._id ?? meIdStr, name: me.name, ...(me.upiId ? { upiId: me.upiId } : {}) },
+            { _id: friend._id ?? friendIdStr, name: friend.name, ...(friend.upiId ? { upiId: friend.upiId } : {}) },
           ],
           createdAt: (newGroup as any).createdAt,
         }),

@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Group } from '@/models/group';
+import { getSyntheticApproval } from '@/services/deviceAuth/approvals';
 import { safeStringEqual, sha256Hex } from '@/utils/crypto';
 import { logger, serializeError, updateTraceContext } from '@/utils/logger';
 import { authenticateGroupDevice } from './deviceSignature';
@@ -251,12 +252,23 @@ export const verifyPollToken = async (
 ): Promise<void> => {
   try {
     const doc = await DeviceAuthRequest.findById(req.params.requestId).lean();
-    if (
+    const synthetic = !doc ? getSyntheticApproval(req.params.requestId) : null;
+    const activePollHash =
       doc &&
       doc.kind === 'approval' &&
       new Date(doc.expiresAt) >= new Date() &&
       doc.pollTokenHash
-    ) {
+        ? doc.pollTokenHash
+        : synthetic?.pollTokenHash;
+    const prevPollHash =
+      doc &&
+      doc.kind === 'approval' &&
+      new Date(doc.expiresAt) >= new Date() &&
+      doc.previousPollTokenHash
+        ? (doc.previousPollTokenHash as string)
+        : undefined;
+
+    if (activePollHash) {
       const headerToken =
         typeof req.headers['x-poll-token'] === 'string'
           ? req.headers['x-poll-token']
@@ -264,11 +276,11 @@ export const verifyPollToken = async (
       const trimmed = headerToken?.trim();
       const providedHash = trimmed ? sha256Hex(trimmed) : '';
       const matchesCurrent =
-        Boolean(trimmed) && safeStringEqual(providedHash, doc.pollTokenHash);
+        Boolean(trimmed) && safeStringEqual(providedHash, activePollHash);
       const matchesPrevious =
         Boolean(trimmed) &&
-        Boolean(doc.previousPollTokenHash) &&
-        safeStringEqual(providedHash, doc.previousPollTokenHash as string);
+        Boolean(prevPollHash) &&
+        safeStringEqual(providedHash, prevPollHash as string);
 
       if (!matchesCurrent && !matchesPrevious) {
         authLogger.warn('auth.poll_token.mismatch', {

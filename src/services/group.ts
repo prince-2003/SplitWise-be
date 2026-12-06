@@ -1,9 +1,11 @@
 import {
+  archiveGroup,
   createGroup,
   getGroupById,
   getGroupInviteSecret,
   rotateGroupInviteSecret,
   transferOwnership,
+  updateGroup,
 } from "./group/lifecycle";
 import { ensureDirectGroup } from "./group/directGroup";
 import {
@@ -11,6 +13,7 @@ import {
   claimMemberToken,
   joinGroup,
   kickMember,
+  leaveGroup,
 } from "./group/membership";
 import {
   completeDeviceLink,
@@ -19,6 +22,12 @@ import {
   listMyDevices,
   revokeMyDevice,
 } from "./group/devices";
+import {
+  createGroupTemplate,
+  deleteGroupTemplate,
+  listGroupTemplates,
+  updateGroupTemplate,
+} from "./group/templates";
 
 export {
   createGroup,
@@ -34,6 +43,13 @@ export {
   listMyDevices,
   revokeMyDevice,
   kickMember,
+  leaveGroup,
   createMemberRecoveryToken,
   transferOwnership,
+  updateGroup,
+  archiveGroup,
+  listGroupTemplates,
+  createGroupTemplate,
+  updateGroupTemplate,
+  deleteGroupTemplate,
 };

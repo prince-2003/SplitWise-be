@@ -1,6 +1,8 @@
 import {
   addExpenseHandler,
+  clearExpenseDisputeHandler,
   deleteExpenseHandler,
+  disputeExpenseHandler,
   getExpensesHandler,
   getGroupBalancesHandler,
   getGroupSettlementsHandler,
@@ -13,9 +15,9 @@ import {
   authenticateGroupDevice,
   enforceIdempotency,
   requireGroupMember,
-  requireSelfBodyField,
 } from '@/middleware/auth';
 import {
+  disputeExpenseSchema,
   expenseSchema,
   settlementSchema,
   validateBody,
@@ -34,13 +36,12 @@ expenseRouter.get('/balances', authenticateGroupDevice, requireGroupMember, getG
 expenseRouter.get('/settlements', authenticateGroupDevice, requireGroupMember, getGroupSettlementsHandler);
 expenseRouter.get('/settlements/history', authenticateGroupDevice, requireGroupMember, getSettlementHistoryHandler);
 
-// ── WRITE: DEVICE AUTH -> GROUP MEMBERSHIP -> VALIDATION -> SELF FIELD -> IDEMPOTENCY
+// ── WRITE: DEVICE AUTH -> GROUP MEMBERSHIP -> VALIDATION -> IDEMPOTENCY
 expenseRouter.post(
   '/expenses',
   authenticateGroupDevice,
   requireGroupMember,
   validateBody(expenseSchema),
-  requireSelfBodyField('paid_by'),
   enforceIdempotency,
   addExpenseHandler
 );
@@ -51,9 +52,27 @@ expenseRouter.put(
   authenticateGroupDevice,
   requireGroupMember,
   validateBody(expenseSchema),
-  requireSelfBodyField('paid_by'),
   enforceIdempotency,
   updateExpenseHandler
+);
+
+expenseRouter.post(
+  '/expenses/:expenseId/dispute',
+  validateObjectIdParams('expenseId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  validateBody(disputeExpenseSchema),
+  enforceIdempotency,
+  disputeExpenseHandler
+);
+
+expenseRouter.delete(
+  '/expenses/:expenseId/dispute',
+  validateObjectIdParams('expenseId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
+  clearExpenseDisputeHandler
 );
 
 expenseRouter.delete(
