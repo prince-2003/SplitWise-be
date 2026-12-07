@@ -5,6 +5,7 @@ import mongoose from 'mongoose';
 import WebSocket from 'ws';
 import {
   authorizeKeyAcrossAllGroups,
+  cancelAccountLinks,
   completeAccountLink,
   createAccountLink,
   getDeviceApprovalStatus,
@@ -281,6 +282,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       async save() {},
     };
     t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
+    t.mock.method(DeviceAuthRequest, 'findOne', () => createQueryMock({ ...pendingDoc, code: '123456' }));
     t.mock.method(DeviceAuthRequest, 'findOneAndUpdate', async () => {
       claimCount += 1;
       return claimCount === 1 ? pendingDoc : null;
@@ -296,17 +298,17 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     t.mock.method(Balance, 'bulkWrite', async () => ({}));
     t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
-    const req1 = createMockReq({ params: { requestId: reqId, groupId }, body: { action: 'approve' } });
+    const req1 = createMockReq({ params: { requestId: reqId, groupId }, body: { action: 'approve', code: '123456' } });
     const res1 = createMockRes();
     res1.locals.verifiedPersonId = personId;
     const req2 = createMockReq({ params: { requestId: reqId, groupId }, body: { action: 'deny' } });
     const res2 = createMockRes();
     res2.locals.verifiedPersonId = personId;
 
-    await Promise.all([
-      respondToDeviceApprovalHandler(req1, res1 as any),
-      respondToDeviceApprovalHandler(req2, res2 as any),
-    ]);
+    // Approve verifies the code (one extra async read) before claiming, so start it first
+    const approving = respondToDeviceApprovalHandler(req1, res1 as any);
+    await new Promise((r) => setImmediate(r));
+    await Promise.all([approving, respondToDeviceApprovalHandler(req2, res2 as any)]);
 
     assert.equal(res1.statusCode, 200);
     assert.equal(res1.body.status, 'approved');
@@ -325,7 +327,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       revertedStatus = update.$set.status;
       return {};
     });
-    await assert.rejects(() => respondToDeviceApproval(reqId, personId, 'approve'));
+    await assert.rejects(() => respondToDeviceApproval(reqId, personId, 'approve', undefined, '123456'));
     assert.equal(revertedStatus, 'pending');
   });
 
@@ -551,13 +553,31 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     assert.equal(tokenConsumed, false);
     const personId = newObjectId();
     let stored: any;
+    const calls: string[] = [];
+    let cancelFilter: any;
+    let cancelUpdate: any;
+    t.mock.method(DeviceAuthRequest, 'updateMany', async (filter: any, update: any) => {
+      calls.push('cancel');
+      cancelFilter = filter;
+      cancelUpdate = update;
+      return { modifiedCount: 1 } as any;
+    });
     t.mock.method(DeviceAuthRequest, 'create', async (doc: any) => {
+      calls.push('create');
       stored = doc;
       return { _id: newObjectId(), ...doc };
     });
     const { accountLinkToken } = await createAccountLink(personId);
     assert.equal(stored.kind, 'account_link');
     assert.equal(stored.tokenHash, sha256Hex(accountLinkToken));
+    // Older still-usable links are cancelled BEFORE the new one is issued
+    assert.deepEqual(calls, ['cancel', 'create']);
+    assert.deepEqual(cancelFilter, { person: personId, kind: 'account_link', status: 'pending' });
+    assert.deepEqual(cancelUpdate, { $set: { status: 'cancelled' } });
+
+    // Explicit cancel (pairing screen closed) reports how many were killed
+    const res = await cancelAccountLinks(personId);
+    assert.deepEqual(res, { cancelled: 1 });
   });
 
   it('authorizeKeyAcrossAllGroups and revokeAccountDevice roll back all writes and suppress WS events on tx abort', async (t) => {

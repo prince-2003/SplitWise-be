@@ -18,6 +18,7 @@ import {
   findOrCreatePerson,
   formatSafeGroup,
   groupLogger,
+  personHasAccountCredentials,
 } from "./shared";
 
 export const createGroup = async (
@@ -117,6 +118,21 @@ export const createGroup = async (
           amountPaise: 0,
           claimToken: null,
           publicKeys: callerDeviceEntries,
+        };
+      }
+      // The authenticated creator is exempt (they prove ownership with their trusted device, so a
+      // claimToken for their own slot is no impersonation risk). Any OTHER member who already owns
+      // account-level credentials must not get a claimToken handed to the creator: they unlock the
+      // group from their own trusted device via POST /users/device-auth/unlock-invited instead.
+      const isCreator = Boolean(callerIdStr) && docIdStr === callerIdStr;
+      if (!isCreator && personHasAccountCredentials(doc)) {
+        return {
+          person: doc._id,
+          group: newGroup._id,
+          amount: 0,
+          amountPaise: 0,
+          claimToken: null,
+          publicKeys: [],
         };
       }
       const ct = generateToken();

@@ -12,7 +12,33 @@ import {
   TTL_MS,
 } from "./shared";
 
+/**
+ * Cancels every still-usable account pairing link for this person. A pairing
+ * link grants full account access to whoever opens it, so only one may ever be
+ * live: creating a new one (refresh) or closing the pairing screen kills the
+ * rest instead of leaving them valid until their 5-minute expiry.
+ */
+export const cancelAccountLinks = async (personId: string) => {
+  const res = await DeviceAuthRequest.updateMany(
+    {
+      person: personId,
+      kind: "account_link",
+      status: "pending",
+    },
+    { $set: { status: "cancelled" } }
+  );
+  const cancelled = res?.modifiedCount ?? 0;
+  if (cancelled > 0) {
+    deviceAuthLogger.info("device_auth.account_links_cancelled", {
+      personId,
+      cancelled,
+    });
+  }
+  return { cancelled };
+};
+
 export const createAccountLink = async (personId: string) => {
+  await cancelAccountLinks(personId);
   const token = generateToken();
   await DeviceAuthRequest.create({
     person: personId,

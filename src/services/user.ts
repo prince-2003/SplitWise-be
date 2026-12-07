@@ -8,6 +8,7 @@ import { Settlement } from '@/models/settlement';
 import { Person, IPerson } from '@/models/user';
 import { listAccountDevices } from '@/services/deviceAuth/devices';
 import { sanitizePasskeySummary } from '@/services/passkey/config';
+import { buildDeletedEmail } from '@/utils/accountConstants';
 import { runInTransaction } from '@/utils/db';
 import { BadRequestError, ConflictError, NotFoundError } from '@/utils/errors';
 import { parsePublicKeyJwk } from '@/utils/deviceKeys';
@@ -179,12 +180,15 @@ export const getMyGroups = async (personId: string, opts?: PaginationOptions) =>
   return { items, nextCursor, hasMore };
 };
 
+/** Public shape returned by a self-rename. Deliberately excludes every account-level field. */
+export type RenamedPerson = { _id: string; name: string };
+
 export const updatePersonName = async (
   personId: string,
   name: string,
   _groupId?: string,
   actor?: QueryInvalidationActor
-): Promise<IPerson | null> => {
+): Promise<RenamedPerson | null> => {
   const trimmed = name.trim();
   const lower = trimmed.toLowerCase();
 
@@ -207,8 +211,15 @@ export const updatePersonName = async (
     }
   }
 
-  const updated = await Person.findByIdAndUpdate(personId, { name: trimmed }, { new: true });
-  if (!updated) return null;
+  const doc = await Person.findByIdAndUpdate(
+    personId,
+    { name: trimmed },
+    { new: true, projection: { _id: 1, name: 1 } }
+  );
+  if (!doc) return null;
+  // Minimal projection only: this result is returned to (and idempotency-cached for) a group-scoped
+  // route, so it must never carry email, publicKeys, passkeys or recovery-code metadata.
+  const updated: RenamedPerson = { _id: String(doc._id), name: doc.name };
 
   const keysByMember = new Map<string, string[][]>();
   for (const g of groups) {
@@ -495,7 +506,7 @@ export const deleteMyAccount = async (
       {
         $set: {
           name: 'Deleted user',
-          email: `deleted_${personId}@deleted.splitr.local`,
+          email: buildDeletedEmail(personId),
           upiId: null,
           publicKeys: [],
           passkeys: [],

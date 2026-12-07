@@ -196,35 +196,29 @@ async function createAccountAndGroup(
   const groupId = grpRes.json.group._id as string;
   const groupSecret = grpRes.json.groupSecret as string;
 
-  // Claim Bob and Charlie into the group with their keys
-  const bobClaim = await fetch(`${baseUrl}/groups/${groupId}/claim`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-group-secret': groupSecret,
-    },
-    body: JSON.stringify({
-      claimToken: grpRes.json.claimTokens[bobId],
-      publicKeyJwk: bobKp.publicKeyJwk,
-      deviceLabel: 'Bob Phone',
-    }),
-  });
-  assert.equal(bobClaim.status, 200);
+  // Bob and Charlie are registered accounts, so the creator is never handed claim tokens for
+  // their slots (that would let the creator impersonate them). They unlock the group from their
+  // own trusted devices instead — the same path the frontend takes on boot.
+  assert.equal(grpRes.json.claimTokens[bobId], undefined);
+  const bobUnlock = await signedFetch(
+    baseUrl,
+    'POST',
+    '/users/device-auth/unlock-invited',
+    { personId: bobId, keyPair: bobKp },
+    { publicKeyJwk: bobKp.publicKeyJwk, deviceLabel: 'Bob Phone' }
+  );
+  assert.equal(bobUnlock.status, 200);
 
   if (charlieKp && charlieId) {
-    const charlieClaim = await fetch(`${baseUrl}/groups/${groupId}/claim`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-group-secret': groupSecret,
-      },
-      body: JSON.stringify({
-        claimToken: grpRes.json.claimTokens[charlieId],
-        publicKeyJwk: charlieKp.publicKeyJwk,
-        deviceLabel: 'Charlie Phone',
-      }),
-    });
-    assert.equal(charlieClaim.status, 200);
+    assert.equal(grpRes.json.claimTokens[charlieId], undefined);
+    const charlieUnlock = await signedFetch(
+      baseUrl,
+      'POST',
+      '/users/device-auth/unlock-invited',
+      { personId: charlieId, keyPair: charlieKp },
+      { publicKeyJwk: charlieKp.publicKeyJwk, deviceLabel: 'Charlie Phone' }
+    );
+    assert.equal(charlieUnlock.status, 200);
   }
 
   return { aliceId, bobId, charlieId, groupId, groupSecret };
@@ -947,17 +941,14 @@ describe('Wave D backend deliverables', () => {
       assert.equal(grp2Res.status, 201);
       const settledGroupId = grp2Res.json.group._id as string;
       const settledGroupSecret = grp2Res.json.groupSecret as string;
-      await fetch(`${baseUrl}/groups/${settledGroupId}/claim`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-group-secret': settledGroupSecret,
-        },
-        body: JSON.stringify({
-          claimToken: grp2Res.json.claimTokens[bobId],
-          publicKeyJwk: bobKp.publicKeyJwk,
-        }),
-      });
+      void settledGroupSecret;
+      await signedFetch(
+        baseUrl,
+        'POST',
+        '/users/device-auth/unlock-invited',
+        { personId: bobId, keyPair: bobKp },
+        { publicKeyJwk: bobKp.publicKeyJwk }
+      );
 
       // Group 3: Solo group owned by Alice (becomes empty -> auto-archived on delete)
       const grp3Res = await signedFetch(

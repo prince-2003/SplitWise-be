@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { persistIdempotency } from "@/controllers/helpers";
 import { BadRequestError, sendErrorResponse } from "@/utils/errors";
 import {
+  cancelAccountLinks,
   completeAccountLink,
   createAccountLink,
   getDeviceApprovalStatus,
@@ -68,7 +69,8 @@ export const respondToDeviceApprovalHandler = async (
       req.params.requestId,
       verifiedPersonId,
       action,
-      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid }
+      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid },
+      typeof req.body?.code === "string" ? req.body.code : undefined
     );
     await persistIdempotency(req.params.groupId || null, verifiedPersonId, res, 200, result);
     return res.status(200).json(result);
@@ -86,6 +88,17 @@ export const createAccountLinkHandler = async (
     const result = await createAccountLink(verifiedPersonId);
     await persistIdempotency(req.params.groupId || null, verifiedPersonId, res, 201, result);
     return res.status(201).json(result);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const cancelAccountLinksHandler = async (req: Request, res: Response) => {
+  try {
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const result = await cancelAccountLinks(verifiedPersonId);
+    await persistIdempotency(req.params.groupId || null, verifiedPersonId, res, 200, result);
+    return res.status(200).json(result);
   } catch (error) {
     return sendErrorResponse(res, error);
   }

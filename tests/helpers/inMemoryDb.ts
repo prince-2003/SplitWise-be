@@ -747,6 +747,17 @@ export class InMemoryMongoStore {
       return { matchedCount: 1, modifiedCount: 1 };
     });
 
+    t.mock.method(Model, 'updateMany', async (filter: Record<string, any> = {}, update: Record<string, any>) => {
+      let matched = 0;
+      store.collections[col] = store.collections[col].map((d) => {
+        if (!matchesFilter(d, filter)) return d;
+        matched++;
+        return store.applyUpdate(cloneValue(d), update, false);
+      });
+      store.assertUniqueConstraints(col);
+      return { matchedCount: matched, modifiedCount: matched };
+    });
+
     t.mock.method(Model, 'deleteOne', async (filter: Record<string, any>) => {
       const idx = store.collections[col].findIndex((d) => matchesFilter(d, filter));
       if (idx < 0) return { deletedCount: 0 };

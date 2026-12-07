@@ -8,6 +8,7 @@ import {
   respondToDeviceApproval,
 } from "./deviceAuth/approvals";
 import {
+  cancelAccountLinks,
   completeAccountLink,
   createAccountLink,
   unlockInvitedGroups,
@@ -26,6 +27,7 @@ export {
   listPendingDeviceApprovals,
   respondToDeviceApproval,
   createAccountLink,
+  cancelAccountLinks,
   completeAccountLink,
   unlockInvitedGroups,
   listAccountDevices,

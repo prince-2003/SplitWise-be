@@ -4,12 +4,13 @@ export interface IDeviceAuthRequest extends Document {
   person: Types.ObjectId;
   kind: "approval" | "account_link" | "revocation";
   code?: string;
+  failedCodeAttempts?: number;
   pollTokenHash?: string;
   tokenHash?: string;
   kid?: string;
   publicKeyJwk?: Record<string, any>;
   deviceLabel: string;
-  status: "pending" | "processing" | "approved" | "denied" | "completed";
+  status: "pending" | "processing" | "approved" | "denied" | "completed" | "cancelled";
   approvedGroupSecrets?: { groupId: string; groupSecret: string }[];
   previousPollTokenHash?: string;
   expiresAt: Date;
@@ -29,6 +30,7 @@ const deviceAuthRequestSchema = new Schema<IDeviceAuthRequest>(
       required: true,
     },
     code: { type: String },
+    failedCodeAttempts: { type: Number, default: 0 },
     pollTokenHash: { type: String },
     previousPollTokenHash: { type: String },
     tokenHash: { type: String, index: true },
@@ -37,7 +39,7 @@ const deviceAuthRequestSchema = new Schema<IDeviceAuthRequest>(
     deviceLabel: { type: String, default: "Browser device" },
     status: {
       type: String,
-      enum: ["pending", "processing", "approved", "denied", "completed"],
+      enum: ["pending", "processing", "approved", "denied", "completed", "cancelled"],
       default: "pending",
     },
     approvedGroupSecrets: [

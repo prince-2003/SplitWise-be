@@ -256,6 +256,9 @@ describe('services/group & controllers/group', () => {
         members: [{ _id: aliceId, name: 'Alice', email: 'alice@example.com' }],
       })
     );
+    // Bob has no account-level credentials (no device keys, passkeys or recovery codes),
+    // so he remains eligible for a claimToken.
+    t.mock.method(Person, 'exists', () => createQueryMock(null));
 
     // Duplicate email rejected with 409 in controller
     const reqDup = createMockReq({
@@ -427,10 +430,14 @@ describe('services/group & controllers/group', () => {
       return Array.isArray(docOrDocs) ? items : items[0];
     });
     t.mock.method(Person, 'findById', () => createQueryMock({ _id: joinerId, publicKeys: [] }));
+    // Pristine-person check: brand-new joiner has no balances, groups, or device-auth requests.
+    t.mock.method(Balance, 'exists', () => createQueryMock(null));
+    t.mock.method(Group, 'exists', () => createQueryMock(null));
+    t.mock.method(DeviceAuthRequest, 'exists', () => createQueryMock(null));
     let personKeysUpdated: any[] | null = null;
     t.mock.method(Person, 'updateOne', async (_f: any, u: any) => {
       personKeysUpdated = u.$set.publicKeys;
-      return {};
+      return { matchedCount: 1, modifiedCount: 1 };
     });
 
     const resOk = createMockRes();
@@ -462,6 +469,7 @@ describe('services/group & controllers/group', () => {
     t.mock.method(Balance, 'findOne', (filter: any) =>
       createQueryMock(filter?.['publicKeys.0'] ? { _id: newObjectId() } : null)
     );
+    t.mock.method(Balance, 'exists', () => createQueryMock({ _id: newObjectId() }));
     await joinGroup(groupId, {
       name: 'Bob',
       email: 'bob@example.com',
@@ -1241,7 +1249,8 @@ describe('services/group & controllers/group', () => {
       assert.ok(okJson.claimToken);
       assert.equal(groupCreateCount, 1);
 
-      // Replay with exact same nonce + payload returns cached 201 without calling Group.create again
+      // Replay with exact same nonce + payload: the response carried secrets (groupSecret/claimToken),
+      // which are never cached, so it is 409 replay_unavailable and Group.create is NOT called again.
       await waitFor(10);
       const replayRes = await fetch(`${baseUrl}/groups/direct`, {
         method: 'POST',
@@ -1254,10 +1263,10 @@ describe('services/group & controllers/group', () => {
         },
         body: okBody,
       });
-      assert.equal(replayRes.status, 201);
+      assert.equal(replayRes.status, 409);
       const replayJson: any = await replayRes.json();
-      assert.equal(replayJson.group._id, groupId);
-      assert.equal(replayJson.claimToken, okJson.claimToken);
+      assert.equal(replayJson.reason, 'replay_unavailable');
+      assert.equal(JSON.stringify(replayJson).includes(okJson.claimToken), false);
       assert.equal(groupCreateCount, 1);
 
       // Reusing same nonce with a different friendId -> 409

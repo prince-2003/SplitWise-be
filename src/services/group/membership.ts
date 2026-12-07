@@ -1,13 +1,12 @@
 import { randomUUID } from "crypto";
+import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
+import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Group } from "@/models/group";
 import { Person, IPerson } from "@/models/user";
+import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { runInTransaction } from "@/utils/db";
-import {
-  MAX_DEVICES,
-  parsePublicKeyJwk,
-  upsertPersonPublicKey,
-} from "@/utils/deviceKeys";
+import { MAX_DEVICES, parsePublicKeyJwk } from "@/utils/deviceKeys";
 import {
   BadRequestError,
   ConflictError,
@@ -26,15 +25,43 @@ import {
   findOrCreatePerson,
   formatSafeGroup,
   groupLogger,
-  hasExistingDeviceKey,
   issueOneTimeClaimToken,
 } from "./shared";
+
+const DELETED_EMAIL_REJECTION = "This email cannot be used.";
+
+/**
+ * A Person is "pristine" when nothing about it predates this request: no account
+ * device keys, passkeys or recovery codes, no Balance in any group, no group
+ * membership and no device-auth request. Only a pristine Person may have a
+ * self-asserted (unverified) email bound to a new account-trusted device key;
+ * otherwise anyone who knows an invited user's email could take over that account.
+ * Mirrors the guard in `createPerson` (services/user.ts).
+ */
+const isPristinePerson = async (
+  person: Pick<IPerson, "publicKeys" | "passkeys" | "recoveryCodes"> & { _id?: any },
+  session: mongoose.ClientSession
+): Promise<boolean> => {
+  const hasAny = (v: unknown) => Array.isArray(v) && v.length > 0;
+  if (hasAny(person.publicKeys) || hasAny(person.passkeys) || hasAny(person.recoveryCodes)) {
+    return false;
+  }
+  // Sequential (not Promise.all): operations sharing one transaction session must not run concurrently.
+  if (await Balance.exists({ person: person._id }).session(session)) return false;
+  if (await Group.exists({ members: person._id }).session(session)) return false;
+  if (await DeviceAuthRequest.exists({ person: person._id }).session(session)) return false;
+  return true;
+};
 
 export const addMember = async (
   groupId: string,
   memberDetails: IPerson,
   actor?: QueryInvalidationActor
 ) => {
+  if (isDeletedAccountEmail(memberDetails.email)) {
+    throw new BadRequestError(DELETED_EMAIL_REJECTION);
+  }
+
   const preGroup = await Group.findById(groupId)
     .populate("members", "name email")
     .lean();
@@ -149,6 +176,10 @@ export const joinGroup = async (
     deviceLabel?: string;
   }
 ) => {
+  if (isDeletedAccountEmail(input.email)) {
+    throw new BadRequestError(DELETED_EMAIL_REJECTION);
+  }
+
   const { safeJwk, kid } = parsePublicKeyJwk(input.publicKeyJwk);
 
   const preGroup = await Group.findById(groupId)
@@ -219,9 +250,39 @@ export const joinGroup = async (
         );
       }
 
-      const personKeys = Array.isArray(person.publicKeys) ? person.publicKeys : [];
-      const { sameKidInPerson, trustedForAccount: trusted } =
-        await hasExistingDeviceKey(personKeys, person._id, groupId, kid, session);
+      // Re-read inside the transaction: `person` came from an upsert outside it.
+      const freshPerson =
+        (await Person.findById(person._id)
+          .select("publicKeys passkeys recoveryCodes")
+          .session(session)
+          .lean()) ?? person;
+      const personKeys = Array.isArray(freshPerson.publicKeys)
+        ? freshPerson.publicKeys
+        : [];
+
+      // The joiner's email is self-asserted. Account trust is granted only when:
+      //  - this exact key is already account-trusted on the Person (the user's own
+      //    trusted browser joining another group), or
+      //  - the Person is pristine (brand-new identity bootstrapping via its first join).
+      // A pre-existing Person (invited-but-unclaimed, passkey/recovery-only, deleted,
+      // or already keyed) only ever gets a group-scoped key here.
+      const sameKidInPerson = personKeys.some((k: any) => k?.kid === kid);
+      let trusted = sameKidInPerson;
+      if (!sameKidInPerson && (await isPristinePerson(freshPerson, session))) {
+        // Race-safe bind: only applies while the Person still has no account credentials.
+        const bound = await Person.updateOne(
+          {
+            _id: person._id,
+            "publicKeys.0": { $exists: false },
+            "passkeys.0": { $exists: false },
+            "recoveryCodes.0": { $exists: false },
+          },
+          { $set: { publicKeys: [{ kid, jwk: safeJwk, label, addedAt }] } },
+          { session }
+        );
+        // Not bound (concurrent enrollment won) -> downgrade to group-only rather than fail.
+        trusted = (bound?.matchedCount ?? 0) > 0;
+      }
 
       const deviceEntry = buildDeviceEntry(safeJwk, {
         kid,
@@ -279,19 +340,6 @@ export const joinGroup = async (
             },
           ],
           { session }
-        );
-      }
-
-      if (trusted && !sameKidInPerson) {
-        await upsertPersonPublicKey(
-          personIdStr,
-          {
-            kid,
-            jwk: safeJwk,
-            label,
-            addedAt,
-          },
-          session
         );
       }
 

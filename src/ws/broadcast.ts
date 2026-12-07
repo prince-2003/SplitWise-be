@@ -18,7 +18,7 @@ export interface QueryInvalidationActor {
 
 export function deliverNewApprovalRequestLocal(
   personId: string,
-  reqItem: { _id: string; code: string; deviceLabel: string; createdAt: string }
+  reqItem: { _id: string; code?: string; deviceLabel: string; createdAt: string }
 ): boolean {
   const sockets = userSockets.get(personId);
   if (!sockets || sockets.size === 0) return false;
@@ -228,7 +228,7 @@ export function dispatchBroadcastEvent(event: any): void {
 
 export function notifyNewApprovalRequest(
   personId: string,
-  reqItem: { _id: string; code: string; deviceLabel: string; createdAt: string }
+  reqItem: { _id: string; code?: string; deviceLabel: string; createdAt: string }
 ): boolean {
   void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
     kind: "approval_pending",

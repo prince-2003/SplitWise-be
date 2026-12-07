@@ -57,10 +57,52 @@ export const findOrCreatePerson = async (
   }
 };
 
+const hasEntries = (v: unknown): boolean => Array.isArray(v) && v.length > 0;
+
 /**
- * Creates a Balance record with a one-time public claimToken if none exists yet,
- * or re-issues a claimToken if an unclaimed/kicked member had claimToken cleared.
- * Never re-issues a claimToken for a member who already has a registered key.
+ * True when the Person already owns account-level credentials (an account-trusted device key,
+ * a WebAuthn passkey, or backup recovery codes). Such a user reaches new groups through their own
+ * trusted device (`POST /users/device-auth/unlock-invited`, passkey/recovery login), so nobody else
+ * may ever be handed a claimToken for their member slot.
+ */
+export const personHasAccountCredentials = (
+  person:
+    | Pick<IPerson, "publicKeys" | "passkeys" | "recoveryCodes">
+    | { publicKeys?: unknown; passkeys?: unknown; recoveryCodes?: unknown }
+    | null
+    | undefined
+): boolean =>
+  Boolean(person) &&
+  (hasEntries(person!.publicKeys) ||
+    hasEntries(person!.passkeys) ||
+    hasEntries(person!.recoveryCodes));
+
+/** Session-aware DB check equivalent to `personHasAccountCredentials` (no credential data is loaded). */
+export const personIdHasAccountCredentials = async (
+  personId: string,
+  session?: mongoose.ClientSession
+): Promise<boolean> => {
+  const query = Person.exists({
+    _id: personId,
+    $or: [
+      { "publicKeys.0": { $exists: true } },
+      { "passkeys.0": { $exists: true } },
+      { "recoveryCodes.0": { $exists: true } },
+    ],
+  });
+  if (session) query.session(session);
+  return Boolean(await query);
+};
+
+/**
+ * Ensures a Balance record exists for (person, group) and returns a one-time public claimToken
+ * the inviter can hand to the invitee, re-issuing one if an unclaimed/kicked member had it cleared.
+ *
+ * Returns null (and never stores a token) when:
+ *  - the member already has a registered key in this group, or
+ *  - the Person already has account-level credentials (device keys, passkeys or recovery codes).
+ *    Handing that token to the inviter would let them bind their own key to a registered user's
+ *    member slot and impersonate them; the real user unlocks the group from a trusted device instead.
  */
 export const issueOneTimeClaimToken = async (
   personId: string,
@@ -73,13 +115,27 @@ export const issueOneTimeClaimToken = async (
   if (existing) {
     const hasKey = Array.isArray(existing.publicKeys) && existing.publicKeys.length > 0;
     if (hasKey) return null;
+  }
+
+  const isRegistered = await personIdHasAccountCredentials(personId, session);
+
+  if (existing) {
+    if (isRegistered) {
+      // Invalidate any stale token (e.g. issued before the user registered) instead of returning it.
+      if (existing.claimToken) {
+        existing.claimToken = null;
+        await existing.save(session ? { session } : undefined);
+      }
+      return null;
+    }
     if (existing.claimToken) return existing.claimToken;
     const newToken = generateToken();
     existing.claimToken = newToken;
     await existing.save(session ? { session } : undefined);
     return newToken;
   }
-  const claimToken = generateToken();
+
+  const claimToken = isRegistered ? null : generateToken();
   await Balance.create(
     [
       {

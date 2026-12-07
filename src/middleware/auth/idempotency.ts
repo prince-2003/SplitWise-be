@@ -14,6 +14,93 @@ function readHeaderValue(val: string | string[] | undefined): string | undefined
   return trimmed || undefined;
 }
 
+/**
+ * Response keys whose values are live secrets (plaintext recovery codes, one-time link/claim
+ * tokens, group invite secrets, poll tokens). Bodies containing any of them are NEVER persisted
+ * in the 7-day idempotency cache; only a redacted marker + status/fingerprint is stored.
+ */
+const SENSITIVE_RESPONSE_KEYS = new Set(
+  [
+    'codes',
+    'recoveryCodes',
+    'recoveryCode',
+    'accountLinkToken',
+    'linkToken',
+    'deviceLinkToken',
+    'claimToken',
+    'claimTokens',
+    'groupSecret',
+    'inviteSecret',
+    'pollToken',
+  ].map((k) => k.toLowerCase())
+);
+/** Defence in depth: any key ending in "secret"/"token(s)" is treated as sensitive too. */
+const SENSITIVE_KEY_SUFFIX = /(secret|token|tokens)$/i;
+const MAX_SCAN_DEPTH = 32;
+
+/** Stored in place of a sensitive response body. */
+export const REDACTED_RESPONSE_MARKER = Object.freeze({ __idempotencyRedacted: true });
+
+export const REPLAY_UNAVAILABLE_BODY = Object.freeze({
+  message: 'This request was already processed. Please retry the action.',
+  reason: 'replay_unavailable',
+});
+
+function normalizeBodyForScan(body: unknown): unknown {
+  if (body == null) return body;
+  if (Buffer.isBuffer(body)) body = body.toString('utf8');
+  if (typeof body === 'string') {
+    const trimmed = body.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return body;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return body;
+    }
+  }
+  if (typeof body === 'object') {
+    // Mirror what is actually serialized/stored (mongoose docs, ObjectIds, Dates, toJSON()).
+    return JSON.parse(JSON.stringify(body));
+  }
+  return body;
+}
+
+function scanForSensitiveKeys(value: unknown, depth: number): boolean {
+  if (value == null || typeof value !== 'object') return false;
+  if (depth > MAX_SCAN_DEPTH) return true; // fail closed on pathological nesting
+  if (Array.isArray(value)) {
+    return value.some((v) => scanForSensitiveKeys(v, depth + 1));
+  }
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_RESPONSE_KEYS.has(key.toLowerCase()) && v != null && v !== '') return true;
+    // Suffix rule only for string values (avoids flagging e.g. `hasPushToken: true`).
+    if (SENSITIVE_KEY_SUFFIX.test(key) && typeof v === 'string' && v !== '') return true;
+    if (scanForSensitiveKeys(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when a response body carries live secrets and must not be cached for replay.
+ * Fails closed (treated as sensitive) if the body cannot be inspected.
+ */
+export function containsSensitiveResponseData(body: unknown): boolean {
+  try {
+    return scanForSensitiveKeys(normalizeBodyForScan(body), 0);
+  } catch {
+    return true;
+  }
+}
+
+/** A completed record whose body must not be replayed (redacted, or a pre-fix record holding secrets). */
+function isUnreplayableRecord(rec: any): boolean {
+  if (!rec) return false;
+  if (rec.responseRedacted === true) return true;
+  const body = rec.responseBody;
+  if (body && typeof body === 'object' && (body as any).__idempotencyRedacted === true) return true;
+  return containsSensitiveResponseData(body);
+}
+
 function isStalePendingLock(rec: any): boolean {
   if (!rec || rec.statusCode !== 0 || !rec.createdAt) return false;
   const createdMs = new Date(rec.createdAt).getTime();
@@ -90,6 +177,18 @@ export const enforceIdempotency = async (
           message:
             'Idempotency key (x-nonce) reused with a different request method, path, or payload.',
         });
+        return true;
+      }
+      if (isUnreplayableRecord(existing)) {
+        // The original response carried secrets that are intentionally not persisted;
+        // never replay a redacted/secret-bearing body. The client retries with a new nonce.
+        authLogger.info('auth.idempotency.replay_unavailable', {
+          groupId,
+          personId,
+          nonce,
+          statusCode: existing.statusCode,
+        });
+        res.status(409).json({ ...REPLAY_UNAVAILABLE_BODY });
         return true;
       }
       authLogger.info('auth.idempotency.replayed', {
@@ -314,6 +413,9 @@ export const saveIdempotencyResult = async (
   meta?: { method?: string; path?: string; bodyHash?: string }
 ): Promise<boolean> => {
   if (!nonce) return true;
+  // Never persist live secrets (recovery codes, link/claim tokens, group secrets) in the
+  // replay cache: keep status + request fingerprint, store a redacted marker instead.
+  const redacted = containsSensitiveResponseData(responseBody);
   try {
     await IdempotencyRecord.updateOne(
       { key: nonce, group: groupId ?? null, person: personId },
@@ -323,7 +425,8 @@ export const saveIdempotencyResult = async (
           path: meta?.path,
           bodyHash: meta?.bodyHash,
           statusCode,
-          responseBody,
+          responseBody: redacted ? { ...REDACTED_RESPONSE_MARKER } : responseBody,
+          responseRedacted: redacted,
         },
       },
       { upsert: true }
@@ -335,6 +438,7 @@ export const saveIdempotencyResult = async (
       personId,
       nonce,
       statusCode,
+      redacted,
       error: serializeError(err),
     });
     return false;

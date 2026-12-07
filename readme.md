@@ -51,7 +51,7 @@ src/
 
 ### Prerequisites
 
-- **Node.js** v18+ (v20+ recommended)
+- **Node.js** v22+ (Node 20 is end-of-life)
 - **MongoDB** (local or MongoDB Atlas)
 
 ### Setup
@@ -82,10 +82,42 @@ src/
 
 ---
 
+## Configuration & Deployment
+
+All variables are documented in [`.env.example`](.env.example). `src/utils/config.ts` validates
+the environment at startup and exits with code 1, listing offending variable **names** (never
+values), when something is missing or malformed.
+
+- **Always required:** `MONGODB_URI`.
+- **`NODE_ENV=production` also requires:** `CORS_ORIGINS` (explicit origins, no `*`),
+  `WEBAUTHN_RP_ID` + `WEBAUTHN_ORIGINS` (so passkeys never fall back to CORS/localhost),
+  `REDIS_URL` (unless `ALLOW_SINGLE_INSTANCE=true` is set deliberately), and either both
+  `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY` or neither (unset = push disabled, logged as a warning).
+- **`TRUST_PROXY_HOPS`** (0..10, default 1): `0` = directly exposed, `1` = one reverse proxy
+  (nginx, Render), `2` = CDN + load balancer. It decides which client IP rate limits use.
+
+**Health probes:** `GET /livez` (process up, no DB; use for liveness), `GET /readyz`
+(Mongo connected + ping; use for readiness/load balancers), `GET /health` (legacy, unchanged).
+
+**Docker:** the image runs `node -r module-alias/register dist/index.js` under `tini` as the
+non-root `node` user, so `SIGTERM` triggers the graceful shutdown. `docker-compose.yml` starts
+Mongo (replica set), Redis, the backend and the frontend (`../Splitr`, nginx serving the PWA and
+proxying `/api/*` and `/api/ws` to the backend):
+
+```bash
+cp .env.example .env   # set MONGO_ROOT_PASSWORD, MONGO_APP_PASSWORD, REDIS_PASSWORD
+docker compose up -d --build
+```
+
+CI (`.github/workflows/ci.yml`) runs typecheck, tests, `npm audit --omit=dev --audit-level=high`,
+the build, and a Docker image build on every push and pull request.
+
+---
+
 ## API Overview
 
 ### Health & Users
-- `GET /health` — Health check (`200 OK`)
+- `GET /health` — Health check (`200 OK`); `GET /livez` liveness, `GET /readyz` readiness
 - `POST /users` — Create or find user by `{ name, email }`
 - `GET /users/:userId/groups` — List groups for a user
 

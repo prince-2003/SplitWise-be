@@ -11,6 +11,7 @@ import {
   updateMyUpiHandler,
 } from '@/controllers/user';
 import {
+  cancelAccountLinksHandler,
   completeAccountLinkHandler,
   createAccountLinkHandler,
   getDeviceApprovalStatusHandler,
@@ -168,6 +169,14 @@ userRouter.post(
   requireTrustedDevice,
   enforceIdempotency,
   createAccountLinkHandler
+);
+// Cancel every still-usable pairing link (pairing screen closed / QR hidden)
+userRouter.delete(
+  '/device-auth/account-link',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  enforceIdempotency,
+  cancelAccountLinksHandler
 );
 userRouter.post(
   '/device-auth/unlock-invited',

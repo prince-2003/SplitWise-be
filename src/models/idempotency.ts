@@ -9,6 +9,8 @@ export interface IIdempotencyRecord extends Document {
   bodyHash?: string;
   statusCode: number;
   responseBody: any;
+  /** True when the response carried secrets and only a redacted marker was stored. */
+  responseRedacted?: boolean;
   createdAt: Date;
 }
 
@@ -20,7 +22,10 @@ const idempotencySchema = new Schema<IIdempotencyRecord>({
   path: { type: String },
   bodyHash: { type: String },
   statusCode: { type: Number, required: true },
+  // Never contains live secrets: sensitive responses are stored as a redacted marker
+  // (see containsSensitiveResponseData in middleware/auth/idempotency.ts).
   responseBody: { type: Schema.Types.Mixed, default: null },
+  responseRedacted: { type: Boolean, default: false },
   createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 7 }, // 7-day TTL
 });
 

@@ -169,7 +169,9 @@ export async function replayPendingApprovalsToSocket(
     expiresAt: { $gt: new Date() },
   })
     .sort({ createdAt: -1 })
-    .select("code deviceLabel createdAt expiresAt")
+    // Never send the 6-digit code to trusted devices: the approver must read it from the new
+    // device's screen and type it into POST /users/device-auth/:requestId/respond.
+    .select("deviceLabel createdAt expiresAt")
     .lean();
 
   sendJson(ws, {

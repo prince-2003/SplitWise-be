@@ -217,9 +217,24 @@ export const accountLinkCompleteSchema = z.object({
   publicKeyJwk: ecPublicKeyJwkSchema,
 });
 
-export const respondDeviceApprovalSchema = z.object({
-  action: z.enum(['approve', 'deny']),
-});
+export const respondDeviceApprovalSchema = z
+  .object({
+    action: z.enum(['approve', 'deny']),
+    code: z
+      .string()
+      .trim()
+      .regex(/^\d{6}$/, 'Enter the 6-digit code shown on the new device.')
+      .optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.action === 'approve' && !val.code) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['code'],
+        message: 'Enter the 6-digit code shown on the new device.',
+      });
+    }
+  });
 
 export const unlockInvitedSchema = z.object({
   deviceLabel: z.string().trim().max(80).optional(),

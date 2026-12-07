@@ -1241,9 +1241,16 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
         method: 'POST',
         headers: { 'x-person-id': personId, 'x-nonce': repNonce2, 'x-timestamp': gTs2, 'x-signature': gSig2 },
       });
-      assert.equal(repGen2.status, 200);
-      assert.deepEqual(((await repGen2.json()) as any).codes, repGenBody1.codes);
+      // Plaintext recovery codes are never cached for replay: same-nonce reuse → 409, no regeneration.
+      assert.ok(Array.isArray(repGenBody1.codes) && repGenBody1.codes.length > 0);
+      assert.equal(repGen2.status, 409);
+      assert.equal(((await repGen2.json()) as any).reason, 'replay_unavailable');
       assert.equal(genUpdates, 1);
+      for (const rec of idempStore.values()) {
+        for (const code of repGenBody1.codes) {
+          assert.equal(JSON.stringify(rec.responseBody ?? null).includes(code), false);
+        }
+      }
     } finally {
       if (prevPort === undefined) delete process.env.PORT;
       else process.env.PORT = prevPort;

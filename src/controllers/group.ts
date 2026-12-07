@@ -202,10 +202,16 @@ export const revokeMyDeviceHandler = async (req: Request, res: Response) => {
   try {
     const { groupId, kid } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
-    await revokeMyDevice(groupId, verifiedPersonId, kid, {
-      personId: verifiedPersonId,
-      kid: res.locals.verifiedKeyKid,
-    });
+    const callerTrusted = Boolean(
+      res.locals.auth?.trustedForAccount ?? res.locals.verifiedKeyTrusted
+    );
+    await revokeMyDevice(
+      groupId,
+      verifiedPersonId,
+      kid,
+      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid },
+      { callerTrusted }
+    );
     await persistIdempotency(groupId, verifiedPersonId, res, 204, null);
     return res.status(204).send();
   } catch (error) {

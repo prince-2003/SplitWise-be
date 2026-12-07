@@ -27,8 +27,11 @@ import { Router } from 'express';
 
 const expenseRouter = Router({ mergeParams: true });
 
-// Validate :groupId on every nested route
-expenseRouter.use(validateObjectIdParams('groupId'));
+// Validate :groupId on every route this router defines — and ONLY those. This router is mounted
+// at /groups/:groupId ahead of groupRouter, so an unscoped `.use()` would also run for literal
+// group routes such as POST /groups/direct (groupId="direct") and reject them with 400 before
+// groupRouter is reached. Keep this list in sync with the route prefixes below.
+expenseRouter.use(['/expenses', '/balances', '/settlements'], validateObjectIdParams('groupId'));
 
 // ── READ ONLY (strictly ECDSA-authenticated group members) ───────────────────
 expenseRouter.get('/expenses', authenticateGroupDevice, requireGroupMember, getExpensesHandler);

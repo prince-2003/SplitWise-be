@@ -271,7 +271,8 @@ describe('middleware/validate', () => {
       true
     );
 
-    assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'approve' }).success, true);
+    assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'approve', code: '123456' }).success, true);
+    assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'approve' }).success, false);
     assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'deny' }).success, true);
     assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'ignore' }).success, false);
 

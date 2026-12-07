@@ -13,6 +13,7 @@ import {
   formatSafeGroup,
   groupLogger,
   isDuplicateKeyError,
+  personHasAccountCredentials,
 } from "./shared";
 
 export const resolveCallerDirectDeviceEntries = async (
@@ -135,7 +136,9 @@ export async function ensureDirectGroup(
 
   const [me, friend] = await Promise.all([
     Person.findById(meIdStr).select("name email upiId publicKeys").lean(),
-    Person.findById(friendIdStr).select("name email upiId publicKeys").lean(),
+    Person.findById(friendIdStr)
+      .select("name email upiId publicKeys passkeys recoveryCodes")
+      .lean(),
   ]);
   if (!me || !friend) {
     throw new NotFoundError("Friend not found.");
@@ -153,6 +156,12 @@ export async function ensureDirectGroup(
       );
     }
   }
+
+  // A friend who already owns account-level credentials never gets a claimToken handed to the
+  // caller (that would let the caller bind their own key to the friend's slot). The friend unlocks
+  // the group from their own trusted device via POST /users/device-auth/unlock-invited instead.
+  const friendIsRegistered = personHasAccountCredentials(friend as any);
+  const issueFriendToken = () => (friendIsRegistered ? null : generateToken());
 
   const pairKey = [meIdStr, friendIdStr].sort().join(":");
   const meDeviceEntries = await resolveCallerDirectDeviceEntries(
@@ -222,7 +231,7 @@ export async function ensureDirectGroup(
       group: groupId,
     }).lean();
     if (!friendBal) {
-      friendClaimToken = generateToken();
+      friendClaimToken = issueFriendToken();
       try {
         await Balance.create({
           person: friendIdStr,
@@ -242,14 +251,23 @@ export async function ensureDirectGroup(
           const hasKey =
             Array.isArray(retryFriendBal.publicKeys) &&
             retryFriendBal.publicKeys.length > 0;
-          friendClaimToken = hasKey ? null : retryFriendBal.claimToken || null;
+          friendClaimToken =
+            hasKey || friendIsRegistered ? null : retryFriendBal.claimToken || null;
         }
       }
     } else {
       const friendHasKey =
         Array.isArray(friendBal.publicKeys) && friendBal.publicKeys.length > 0;
       if (!friendHasKey) {
-        if (friendBal.claimToken) {
+        if (friendIsRegistered) {
+          if (friendBal.claimToken) {
+            // Invalidate a stale token (issued before the friend registered) rather than return it.
+            await Balance.updateOne(
+              { _id: friendBal._id },
+              { $set: { claimToken: null } }
+            );
+          }
+        } else if (friendBal.claimToken) {
           friendClaimToken = friendBal.claimToken;
         } else {
           friendClaimToken = generateToken();
@@ -280,7 +298,7 @@ export async function ensureDirectGroup(
     return syncExistingDirectGroupState(existing);
   }
 
-  const friendClaimToken = generateToken();
+  const friendClaimToken = issueFriendToken();
   const meClaimToken = meDeviceEntries.length > 0 ? null : generateToken();
 
   try {

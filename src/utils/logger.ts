@@ -31,13 +31,17 @@ const SENSITIVE_KEY_EXACT = new Set([
   "accountlinktoken",
   "recoverycode",
   "recoverycodes",
+  "codes",
+  "otp",
+  "otpcode",
+  "verificationcode",
+  "approvalcode",
   "authorization",
   "x-group-secret",
   "x-poll-token",
   "x-signature",
   "password",
   "signature",
-  "code",
   "token",
   "secret",
   "email",
@@ -105,8 +109,32 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function shouldRedactKey(key: string, parentJwkLike: boolean): boolean {
+/**
+ * `code` is ambiguous: device-approval OTPs ("123456") and recovery codes ("ABCD-EFGH-IJKL")
+ * must never be logged, but structured error codes (Mongo `11000`, Node `ERR_ASSERTION`,
+ * errno `ECONNREFUSED`, app codes like `UNSETTLED_BALANCES` / `device_auth_failed`) are
+ * essential for debugging. Only values that cannot be an OTP/recovery code are kept.
+ */
+const ERROR_CODE_IDENTIFIER = /^[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+$/;
+const ERRNO_CODE = /^E[A-Z]{2,15}$/;
+
+function isStructuredErrorCode(value: unknown, container: Record<string, unknown>): boolean {
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "string") return false;
+  if (ERROR_CODE_IDENTIFIER.test(value)) return true;
+  // Bare errno-style codes only when the surrounding object is clearly an error.
+  const errorLike = typeof container.message === "string" || typeof container.name === "string";
+  return errorLike && ERRNO_CODE.test(value);
+}
+
+function shouldRedactKey(
+  key: string,
+  parentJwkLike: boolean,
+  value?: unknown,
+  container?: Record<string, unknown>
+): boolean {
   const lower = key.toLowerCase();
+  if (lower === "code") return !isStructuredErrorCode(value, container || {});
   if (SENSITIVE_KEY_EXACT.has(lower)) return true;
   if (parentJwkLike && lower === "d") return true;
   return (
@@ -150,7 +178,7 @@ export function redactSensitive<T = unknown>(
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) {
     const isPresenceFlag = k.startsWith("has") && typeof v === "boolean";
-    if (!isPresenceFlag && shouldRedactKey(k, jwkLike)) {
+    if (!isPresenceFlag && shouldRedactKey(k, jwkLike, v, value)) {
       out[k] = "[REDACTED]";
     } else {
       out[k] = redactSensitive(v, seen, k, depth + 1);
