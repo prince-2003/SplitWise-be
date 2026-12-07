@@ -356,6 +356,16 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         note: 'Penny test',
       });
       assert.equal(stl1.status, 201);
+      // Debtor-recorded settlements are pending until the creditor (Alice) confirms them.
+      assert.equal(stl1.json.status, 'pending');
+      const stl1Confirm = await signedFetch(
+        baseUrl,
+        'POST',
+        `/groups/${groupId}/settlements/${stl1.json._id}/confirm`,
+        alice
+      );
+      assert.equal(stl1Confirm.status, 200);
+      assert.equal(stl1Confirm.json.status, 'confirmed');
 
       const stlInv = await daveWs.waitForMessage(
         (m) =>
@@ -391,6 +401,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       assert.equal(histRes.status, 200);
       assert.equal(histRes.json.length, 1);
       assert.equal(histRes.json[0].amount, 0.01);
+      assert.equal(histRes.json[0].status, 'confirmed');
 
       aliceWs.ws.terminate();
       bobWs.ws.terminate();
@@ -968,6 +979,16 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         amount: 5,
       });
       assert.equal(settleRes.status, 201);
+      // A pending settlement settles nothing: kick is still blocked until Bob confirms.
+      const kickWhilePending = await signedFetch(baseUrl, 'DELETE', `/groups/${groupId}/members/${bobId}`, alice);
+      assert.equal(kickWhilePending.status, 400);
+      const settleConfirm = await signedFetch(
+        baseUrl,
+        'POST',
+        `/groups/${groupId}/settlements/${settleRes.json._id}/confirm`,
+        bob
+      );
+      assert.equal(settleConfirm.status, 200);
 
       const kickOk = await signedFetch(baseUrl, 'DELETE', `/groups/${groupId}/members/${bobId}`, alice);
       assert.equal(kickOk.status, 204);
@@ -1068,6 +1089,13 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         amount: 10,
       });
       assert.equal(badSettle.status, 201);
+      const badSettleConfirm = await signedFetch(
+        baseUrl,
+        'POST',
+        `/groups/${groupId}/settlements/${badSettle.json._id}/confirm`,
+        bobRejoined
+      );
+      assert.equal(badSettleConfirm.status, 200);
       const voidRes = await signedFetch(
         baseUrl,
         'DELETE',

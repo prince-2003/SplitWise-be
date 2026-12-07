@@ -15,7 +15,13 @@ import {
 } from "@/utils/deviceKeys";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { BadRequestError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
+import { serializeError } from "@/utils/logger";
+import { sendPushToPerson } from "@/utils/webPush";
+import {
+  notifyMemberRecoveryIssued,
+  notifyQueryInvalidation,
+  QueryInvalidationActor,
+} from "@/ws/deviceAuthWs";
 import { groupLogger } from "./shared";
 
 async function isKidActiveInOtherGroups(
@@ -397,11 +403,51 @@ export const createMemberRecoveryToken = async (
     throw new BadRequestError("Cannot create a recovery link for a deleted account.");
   }
 
+  const result = await createDeviceLinkToken(groupId, targetPersonId, false);
+
   groupLogger.info("group.member_recovery_token_created", {
     groupId,
     ownerPersonId,
     targetPersonId,
   });
 
-  return createDeviceLinkToken(groupId, targetPersonId, false);
+  await notifyMemberOfRecoveryLink(group, ownerPersonId, targetPersonId);
+
+  return result;
 };
+
+/**
+ * Tells the target member that an owner minted a recovery link for their account (WS alert to
+ * their trusted devices + privacy-safe push), so a malicious or mistaken owner cannot silently
+ * attach a device. Best-effort: notification failures never block issuance.
+ */
+async function notifyMemberOfRecoveryLink(
+  group: { _id: any; name?: string | null },
+  ownerPersonId: string,
+  targetPersonId: string
+): Promise<void> {
+  const groupId = group._id.toString();
+  try {
+    const owner = await Person.findById(ownerPersonId).select("name").lean();
+    notifyMemberRecoveryIssued(targetPersonId, {
+      groupId,
+      ...(group.name ? { groupName: String(group.name).slice(0, 100) } : {}),
+      ...(owner?.name ? { issuedByName: String(owner.name).slice(0, 80) } : {}),
+    });
+  } catch (err) {
+    groupLogger.warn("group.member_recovery_notify_failed", {
+      groupId,
+      targetPersonId,
+      error: serializeError(err),
+    });
+  }
+  void sendPushToPerson(targetPersonId, { groupId, kind: "member_recovery_issued" }).catch(
+    (err) => {
+      groupLogger.warn("group.member_recovery_push_failed", {
+        groupId,
+        targetPersonId,
+        error: serializeError(err),
+      });
+    }
+  );
+}

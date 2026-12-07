@@ -1,6 +1,8 @@
 import {
   addExpenseHandler,
   clearExpenseDisputeHandler,
+  confirmExpenseHandler,
+  rejectExpenseHandler,
   deleteExpenseHandler,
   disputeExpenseHandler,
   getExpensesHandler,
@@ -10,6 +12,8 @@ import {
   recordSettlementHandler,
   getSettlementHistoryHandler,
   voidSettlementHandler,
+  confirmSettlementHandler,
+  rejectSettlementHandler,
 } from '@/controllers/expenses';
 import {
   authenticateGroupDevice,
@@ -17,9 +21,12 @@ import {
   requireGroupMember,
 } from '@/middleware/auth';
 import {
+  confirmExpenseSchema,
+  rejectExpenseSchema,
   disputeExpenseSchema,
   expenseSchema,
   settlementSchema,
+  rejectSettlementSchema,
   validateBody,
   validateObjectIdParams,
 } from '@/middleware/validate';
@@ -69,6 +76,28 @@ expenseRouter.post(
   disputeExpenseHandler
 );
 
+// Payer confirmation: an expense naming someone else as payer stays pending until each named
+// payer confirms (or any of them rejects). Only named payers may call these (403 otherwise).
+expenseRouter.post(
+  '/expenses/:expenseId/confirm',
+  validateObjectIdParams('expenseId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  validateBody(confirmExpenseSchema),
+  enforceIdempotency,
+  confirmExpenseHandler
+);
+
+expenseRouter.post(
+  '/expenses/:expenseId/reject',
+  validateObjectIdParams('expenseId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  validateBody(rejectExpenseSchema),
+  enforceIdempotency,
+  rejectExpenseHandler
+);
+
 expenseRouter.delete(
   '/expenses/:expenseId/dispute',
   validateObjectIdParams('expenseId'),
@@ -96,6 +125,28 @@ expenseRouter.post(
   recordSettlementHandler
 );
 
+// Creditor confirms a debtor-recorded (pending) settlement → balances applied atomically.
+expenseRouter.post(
+  '/settlements/:settlementId/confirm',
+  validateObjectIdParams('settlementId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
+  confirmSettlementHandler
+);
+
+// Creditor rejects a pending settlement → no balance change.
+expenseRouter.post(
+  '/settlements/:settlementId/reject',
+  validateObjectIdParams('settlementId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  validateBody(rejectSettlementSchema),
+  enforceIdempotency,
+  rejectSettlementHandler
+);
+
+// Pending → debtor cancels (creditor DELETE = reject). Confirmed → void + reverse balances (tombstone).
 expenseRouter.delete(
   '/settlements/:settlementId',
   validateObjectIdParams('settlementId'),

@@ -179,8 +179,27 @@ export const requestDeviceApproval = async (
   deviceLabel?: string
 ) => {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
+  const normalizedEmail = email.trim().toLowerCase();
 
-  const person = await Person.findOne({ email: email.trim().toLowerCase() }).lean();
+  // Per-email flood limit across all source IPs, applied BEFORE the account lookup and keyed on
+  // the email hash (not the personId) so unknown, keyless, and real accounts all hit an identical
+  // 429 — the response must never reveal whether the email has an account.
+  const emailHash = sha256Hex(normalizedEmail);
+  const reqCount = await getCoordinationAdapter().incrementWindow(
+    `otp-req:${emailHash}`,
+    OTP_EMAIL_WINDOW_MS
+  );
+  if (reqCount > MAX_OTP_REQUESTS_PER_EMAIL) {
+    deviceAuthLogger.warn("device_auth.approval_request_rate_limited", {
+      emailHash: emailHash.slice(0, 16),
+      reqCount,
+    });
+    throw new TooManyRequestsError(
+      "Too many sign-in approval requests for this account. Please wait a few minutes and try again."
+    );
+  }
+
+  const person = await Person.findOne({ email: normalizedEmail }).lean();
   if (!person) {
     return createSyntheticApprovalResponse();
   }
@@ -200,31 +219,19 @@ export const requestDeviceApproval = async (
     return createSyntheticApprovalResponse();
   }
 
-  // Per-email flood limit across all source IPs (prevents approval-popup DoS against known emails)
-  const reqCount = await getCoordinationAdapter().incrementWindow(
-    `otp-req:${personId}`,
-    OTP_EMAIL_WINDOW_MS
-  );
-  if (reqCount > MAX_OTP_REQUESTS_PER_EMAIL) {
-    deviceAuthLogger.warn("device_auth.approval_request_rate_limited", {
-      personId,
-      reqCount,
-    });
-    throw new TooManyRequestsError(
-      "Too many sign-in approval requests for this account. Please wait a few minutes and try again."
-    );
-  }
-
   // If this exact key is already registered on Person.publicKeys[], no approval is needed
   if (
     hasPersonDevice &&
     Array.isArray(person.publicKeys) &&
     person.publicKeys.some((k: any) => k?.kid === kid)
   ) {
+    // The caller presented a public key already registered on this account (same trust level
+    // as POST /users returning keyRegistered:true), so echoing the personId leaks nothing new.
     return {
       requiresApproval: false,
       hasRegisteredDevices: true,
       alreadyRegistered: true,
+      personId,
     };
   }
 
@@ -280,13 +287,13 @@ export const requestDeviceApproval = async (
     expiresAt: { $gt: new Date() },
   });
   if (pendingCount >= MAX_PENDING_APPROVALS) {
+    // Answer with a synthetic-looking response instead of a distinguishable 400: unknown emails
+    // never reach this cap, so an error here would confirm the account exists.
     deviceAuthLogger.warn("device_auth.approval_max_pending_reached", {
       personId,
       pendingCount,
     });
-    throw new BadRequestError(
-      "Too many pending sign-in requests. Approve or wait for existing requests to expire."
-    );
+    return createSyntheticApprovalResponse();
   }
 
   const code = String(randomInt(100000, 1000000));
@@ -378,7 +385,13 @@ export const getDeviceApprovalStatus = async (
         { $set: { expiresAt: graceExpiry } }
       );
     }
-    return { status: "approved" as const, groups: doc.approvedGroupSecrets || [] };
+    // personId is only revealed to the poll-token holder after the account owner approved this
+    // device; POST /users no longer returns it for existing accounts.
+    return {
+      status: "approved" as const,
+      groups: doc.approvedGroupSecrets || [],
+      personId: doc.person ? String(doc.person) : undefined,
+    };
   }
   return { status: doc.status };
 };
@@ -524,7 +537,11 @@ export const respondToDeviceApproval = async (
     throw err;
   }
 
-  notifyApprovalResolved(requestId, { status: "approved", groups: secrets });
+  notifyApprovalResolved(requestId, {
+    status: "approved",
+    groups: secrets,
+    personId: verifiedPersonId,
+  });
   emitAccountInvalidation(verifiedPersonId, actor);
   deviceAuthLogger.info("device_auth.approval_approved", {
     personId: verifiedPersonId,

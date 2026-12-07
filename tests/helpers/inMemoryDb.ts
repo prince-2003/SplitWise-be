@@ -357,6 +357,13 @@ export class InMemoryMongoStore {
           setByPath(next, k, v);
         }
       }
+      if (update.$unset) {
+        for (const k of Object.keys(update.$unset)) {
+          const parts = k.split('.');
+          const parent = parts.length > 1 ? getByPath(next, parts.slice(0, -1).join('.')) : next;
+          if (parent && typeof parent === 'object') delete parent[parts[parts.length - 1]];
+        }
+      }
       if (isInsert && update.$setOnInsert) {
         for (const [k, v] of Object.entries(update.$setOnInsert)) {
           setByPath(next, k, v);

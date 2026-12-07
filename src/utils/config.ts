@@ -45,6 +45,7 @@ const envSchema = z.object({
   VAPID_SUBJECT: optionalString,
   WS_AUTH_TIMEOUT_MS: optionalString,
   WS_MAX_CONNS_PER_IP: optionalString,
+  RECOVERY_CODE_PEPPER: optionalString,
 });
 
 type ParsedEnv = z.infer<typeof envSchema>;
@@ -114,6 +115,9 @@ const schema = envSchema.superRefine((env: ParsedEnv, ctx) => {
   ) {
     fail("ALLOW_SINGLE_INSTANCE", 'must be "true" or "false"');
   }
+  if (env.RECOVERY_CODE_PEPPER !== undefined && env.RECOVERY_CODE_PEPPER.length < 32) {
+    fail("RECOVERY_CODE_PEPPER", "must be at least 32 characters (e.g. openssl rand -base64 48)");
+  }
   if (env.PUBLIC_URL !== undefined && !parseHttpOrigin(env.PUBLIC_URL)) {
     fail("PUBLIC_URL", "must be an absolute http(s) URL");
   }
@@ -175,6 +179,12 @@ const schema = envSchema.superRefine((env: ParsedEnv, ctx) => {
       "is required in production (shared rate limits, replay protection, WS fan-out); set ALLOW_SINGLE_INSTANCE=true to run a single instance without Redis"
     );
   }
+  if (!env.RECOVERY_CODE_PEPPER) {
+    fail(
+      "RECOVERY_CODE_PEPPER",
+      "is required in production (server-side HMAC pepper for backup recovery code hashes, >=32 chars)"
+    );
+  }
   const vapidKeysSet = [env.VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_KEY].filter(Boolean).length;
   if (vapidKeysSet === 1) {
     fail(
@@ -201,6 +211,11 @@ function collectWarnings(env: ParsedEnv): string[] {
   if (isProd && !env.REDIS_URL && env.ALLOW_SINGLE_INSTANCE === "true") {
     warnings.push(
       "ALLOW_SINGLE_INSTANCE=true without REDIS_URL: rate limits, nonce replay protection and WS fan-out are per-process; do not scale beyond one instance"
+    );
+  }
+  if (!isProd && !env.RECOVERY_CODE_PEPPER) {
+    warnings.push(
+      "RECOVERY_CODE_PEPPER is unset: recovery codes are hashed with a fixed development pepper (never use this in production)"
     );
   }
   if (isProd && env.TRUST_PROXY_HOPS === undefined) {

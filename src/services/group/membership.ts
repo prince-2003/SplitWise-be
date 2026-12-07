@@ -2,7 +2,9 @@ import { randomUUID } from "crypto";
 import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
+import { Expense } from "@/models/expenses";
 import { Group } from "@/models/group";
+import { Settlement } from "@/models/settlement";
 import { Person, IPerson } from "@/models/user";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { runInTransaction } from "@/utils/db";
@@ -21,6 +23,9 @@ import {
 } from "@/ws/deviceAuthWs";
 import {
   buildDeviceEntry,
+  buildDirectConversionUpdate,
+  DIRECT_LEDGER_KICK_MESSAGE,
+  DIRECT_LEDGER_LEAVE_MESSAGE,
   emitGroupAndMembersInvalidation,
   findOrCreatePerson,
   formatSafeGroup,
@@ -98,7 +103,7 @@ export const addMember = async (
   const person = await findOrCreatePerson(memberDetails);
   const personIdStr = person._id!.toString();
 
-  const { updatedGroup, claimToken, memberIds } = await runInTransaction(
+  const { updatedGroup, claimToken, memberIds, convertedFromDirect } = await runInTransaction(
     async (session) => {
       const existingGroup = await Group.findById(groupId)
         .populate("members", "name email")
@@ -128,9 +133,18 @@ export const addMember = async (
         );
       }
 
+      // Adding anyone to a 1:1 ledger converts it into a normal group (history is kept).
+      const conversion = existingGroup.directPairKey
+        ? buildDirectConversionUpdate(
+            existingGroup as any,
+            person.name || memberDetails.name,
+            actor?.personId
+          )
+        : null;
+
       const nextGroup = await Group.findByIdAndUpdate(
         groupId,
-        { $addToSet: { members: person._id } },
+        { $addToSet: { members: person._id }, ...(conversion ?? {}) },
         { new: true, session }
       ).populate("members", "name upiId");
 
@@ -145,7 +159,12 @@ export const addMember = async (
         personIdStr,
       ];
 
-      return { updatedGroup: nextGroup, claimToken: token, memberIds: ids };
+      return {
+        updatedGroup: nextGroup,
+        claimToken: token,
+        memberIds: ids,
+        convertedFromDirect: Boolean(conversion),
+      };
     }
   );
 
@@ -155,11 +174,13 @@ export const addMember = async (
     groupId,
     personId: personIdStr,
     issuedClaimToken: Boolean(claimToken),
+    convertedFromDirect,
   });
 
   return {
-    group: updatedGroup,
+    group: updatedGroup ? formatSafeGroup(updatedGroup) : updatedGroup,
     claimToken,
+    convertedFromDirect,
   };
 };
 
@@ -222,7 +243,8 @@ export const joinGroup = async (
   const addedAt = new Date().toISOString();
   const label = (input.deviceLabel || "Primary device").slice(0, 60);
 
-  const { updatedGroup, trustedForAccount, memberIds } = await runInTransaction(
+  const { updatedGroup, trustedForAccount, memberIds, convertedFromDirect } =
+    await runInTransaction(
     async (session) => {
       const existingGroup = await Group.findById(groupId)
         .populate("members", "name email")
@@ -291,9 +313,13 @@ export const joinGroup = async (
         trustedForAccount: trusted,
       });
 
+      const conversion = existingGroup.directPairKey
+        ? buildDirectConversionUpdate(existingGroup as any, person.name || input.name, null)
+        : null;
+
       const nextGroup = await Group.findByIdAndUpdate(
         groupId,
-        { $addToSet: { members: person._id } },
+        { $addToSet: { members: person._id }, ...(conversion ?? {}) },
         { new: true, session }
       )
         .select("-groupSecret")
@@ -350,7 +376,12 @@ export const joinGroup = async (
         personIdStr,
       ];
 
-      return { updatedGroup: nextGroup, trustedForAccount: trusted, memberIds: ids };
+      return {
+        updatedGroup: nextGroup,
+        trustedForAccount: trusted,
+        memberIds: ids,
+        convertedFromDirect: Boolean(conversion),
+      };
     }
   );
 
@@ -362,6 +393,7 @@ export const joinGroup = async (
     personId: personIdStr,
     kid,
     trustedForAccount,
+    convertedFromDirect,
   });
 
   return {
@@ -465,6 +497,59 @@ export const claimMemberToken = async (
  * Group Owner Kick: Removes a member from the group if their net balance is settled (0).
  * Keeps historical expenses intact for audit and revokes all of the removed member's device keys.
  */
+/**
+ * Called inside the leave/kick transaction. Pending ledger items can no longer be resolved
+ * correctly once a party has left (confirming them would move a non-member's balance), so:
+ * - pending settlements where the departing member is debtor or creditor -> 'cancelled'
+ * - pending expenses that reference the departing member (creator, payer or split) -> 'rejected'
+ * Confirmed/active history is never touched.
+ */
+const closePendingLedgerItemsForDeparture = async (
+  groupId: string,
+  personId: string,
+  session: mongoose.ClientSession
+): Promise<void> => {
+  const now = new Date();
+  await Settlement.updateMany(
+    {
+      group: groupId,
+      status: "pending",
+      $or: [{ from: personId }, { to: personId }],
+    },
+    { $set: { status: "cancelled", respondedAt: now } },
+    { session }
+  );
+
+  const pendingExpenses = await Expense.find({ group: groupId, status: "pending" })
+    .select("_id paid_by created_by pendingPayerIds split_details")
+    .session(session)
+    .lean();
+  const refersTo = (v: unknown) => v != null && String((v as any)?._id ?? v) === personId;
+  const affectedIds = (pendingExpenses as any[])
+    .filter(
+      (e) =>
+        refersTo(e.paid_by) ||
+        refersTo(e.created_by) ||
+        (Array.isArray(e.pendingPayerIds) && e.pendingPayerIds.some(refersTo)) ||
+        (Array.isArray(e.split_details) && e.split_details.some((s: any) => refersTo(s?.id)))
+    )
+    .map((e) => e._id);
+  if (affectedIds.length > 0) {
+    await Expense.updateMany(
+      { _id: { $in: affectedIds } },
+      {
+        $set: {
+          status: "rejected",
+          pendingPayerIds: [],
+          rejectedReason: "A member involved in this expense left the group.",
+          rejectedAt: now,
+        },
+      },
+      { session }
+    );
+  }
+};
+
 export const kickMember = async (
   groupId: string,
   ownerPersonId: string,
@@ -482,6 +567,10 @@ export const kickMember = async (
 
     if (targetPersonId === ownerPersonId) {
       throw new BadRequestError("The group owner cannot remove themselves.");
+    }
+
+    if (group.directPairKey && group.members.length <= 2) {
+      throw new BadRequestError(DIRECT_LEDGER_KICK_MESSAGE);
     }
 
     const isMember = group.members.some((m) => m.toString() === targetPersonId);
@@ -507,7 +596,10 @@ export const kickMember = async (
     }
     // Rotate groupSecret so the removed member immediately loses read and enrollment access
     group.groupSecret = randomUUID();
+    // A stale pair key on a >2-member group (pre-conversion data) no longer describes a 1:1.
+    if (group.directPairKey) group.directPairKey = undefined;
     await group.save({ session });
+    await closePendingLedgerItemsForDeparture(groupId, targetPersonId, session);
 
     if (balance) {
       balance.publicKeys = [];
@@ -525,7 +617,12 @@ export const kickMember = async (
   emitGroupAndMembersInvalidation(
     remainingMemberIds,
     groupId,
-    [["group", groupId, "balances"]],
+    [
+      ["group", groupId, "balances"],
+      ["group", groupId, "expenses"],
+      ["group", groupId, "settlements"],
+      ["group", groupId, "settlementsHistory"],
+    ],
     actor
   );
   notifyQueryInvalidation(
@@ -554,8 +651,8 @@ export const leaveGroup = async (
     const group = await Group.findById(groupId).session(session);
     if (!group) throw new NotFoundError("Group not found.");
 
-    if (group.directPairKey) {
-      throw new BadRequestError("Direct friend groups cannot be left.");
+    if (group.directPairKey && group.members.length <= 2) {
+      throw new BadRequestError(DIRECT_LEDGER_LEAVE_MESSAGE);
     }
 
     const isMember = group.members.some((m) => m.toString() === personId);
@@ -585,7 +682,9 @@ export const leaveGroup = async (
       group.kittyHolder = null;
     }
     group.groupSecret = randomUUID();
+    if (group.directPairKey) group.directPairKey = undefined;
     await group.save({ session });
+    await closePendingLedgerItemsForDeparture(groupId, personId, session);
 
     if (balance) {
       balance.publicKeys = [];
@@ -603,7 +702,12 @@ export const leaveGroup = async (
   emitGroupAndMembersInvalidation(
     remainingMemberIds,
     groupId,
-    [["group", groupId, "balances"]],
+    [
+      ["group", groupId, "balances"],
+      ["group", groupId, "expenses"],
+      ["group", groupId, "settlements"],
+      ["group", groupId, "settlementsHistory"],
+    ],
     actor
   );
   notifyQueryInvalidation(

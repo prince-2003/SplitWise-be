@@ -42,6 +42,8 @@ import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Person } from '@/models/user';
 import { IdempotencyRecord } from '@/models/idempotency';
+import { Settlement } from '@/models/settlement';
+import { Expense } from '@/models/expenses';
 import { initDeviceAuthWs } from '@/ws/deviceAuthWs';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import {
@@ -684,6 +686,9 @@ describe('services/group & controllers/group', () => {
     const targetId = newObjectId();
     const kp = generateTestKeyPair();
     const entry = { kid: kp.kid, label: 'Target', jwk: kp.publicKeyJwk, trustedForAccount: true };
+    // Departure cleanup of pending ledger items (no pending items in this scenario).
+    t.mock.method(Settlement, 'updateMany', async () => ({ matchedCount: 0, modifiedCount: 0 }));
+    t.mock.method(Expense, 'find', () => createQueryMock([]));
 
     const { messages, cleanup } = await connectAuthedWs(t, targetId, groupId, 'old-secret', kp, [entry]);
     try {
@@ -1613,7 +1618,7 @@ describe('services/group & controllers/group', () => {
       const ownerLeaveJson: any = await resOwnerLeave.json();
       assert.match(ownerLeaveJson.message, /Transfer ownership before leaving, or archive the group/);
 
-      await assert.rejects(() => leaveGroup(directGroupId, bobId), /Direct friend groups/);
+      await assert.rejects(() => leaveGroup(directGroupId, bobId), /1:1 ledgers/);
 
       const nBobLeaveFail = `nblf-${newObjectId()}`;
       const tsBobLeaveFail = String(Date.now());

@@ -19,6 +19,16 @@ export const EXPENSE_KINDS = [
 
 export const EXPENSE_SOURCES = ['personal', 'kitty'] as const;
 
+/**
+ * Lifecycle of an expense with respect to balances:
+ * - active: counts toward balances (legacy docs without a status are active).
+ * - pending: names a payer other than the person who wrote it; waits for every named payer to
+ *   confirm before it touches balances.
+ * - rejected: a named payer declined it; never affects balances (creator may edit or delete it).
+ */
+export const EXPENSE_STATUSES = ['active', 'pending', 'rejected'] as const;
+export type ExpenseStatus = (typeof EXPENSE_STATUSES)[number];
+
 export interface IExpenseDispute {
   person: Types.ObjectId;
   reason?: string;
@@ -51,6 +61,11 @@ export interface IExpense extends Document {
   version: number;
   deletedAt?: Date | null;
   deletedBy?: Types.ObjectId | null;
+  status?: ExpenseStatus;
+  pendingPayerIds?: Types.ObjectId[];
+  rejectedBy?: Types.ObjectId | null;
+  rejectedReason?: string | null;
+  rejectedAt?: Date | null;
 }
 
 const expenseSchema = new Schema<IExpense>({
@@ -166,6 +181,30 @@ const expenseSchema = new Schema<IExpense>({
   deletedBy: {
     type: Schema.Types.ObjectId,
     ref: 'Person',
+    default: null
+  },
+  status: {
+    type: String,
+    enum: EXPENSE_STATUSES,
+    default: 'active'
+  },
+  pendingPayerIds: [{
+    type: Schema.Types.ObjectId,
+    ref: 'Person'
+  }],
+  rejectedBy: {
+    type: Schema.Types.ObjectId,
+    ref: 'Person',
+    default: null
+  },
+  rejectedReason: {
+    type: String,
+    trim: true,
+    maxlength: 200,
+    default: null
+  },
+  rejectedAt: {
+    type: Date,
     default: null
   }
 }, {

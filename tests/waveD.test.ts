@@ -1018,6 +1018,14 @@ describe('Wave D backend deliverables', () => {
         { to: bobId, amount: 40, note: 'Partial' }
       );
       assert.equal(setRes.status, 201);
+      // Bob (the creditor) confirms the payment so it moves balances.
+      const setConfirm = await signedFetch(
+        baseUrl,
+        'POST',
+        `/groups/${unsettledGroupId}/settlements/${setRes.json._id}/confirm`,
+        { personId: bobId, keyPair: bobKp }
+      );
+      assert.equal(setConfirm.status, 200);
 
       // Bob nudges Alice
       const nudgeRes = await signedFetch(

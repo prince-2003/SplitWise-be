@@ -10,6 +10,7 @@ import { serializeError } from "@/utils/logger";
 import { notifyQueryInvalidation } from "@/ws/deviceAuthWs";
 import {
   buildDeviceEntry,
+  emitGroupAndMembersInvalidation,
   formatSafeGroup,
   groupLogger,
   isDuplicateKeyError,
@@ -170,19 +171,62 @@ export async function ensureDirectGroup(
     callerDevice
   );
 
-  const findExistingDirectGroup = () =>
+  const queryExistingDirectGroup = () =>
     Group.findOne({
       $or: [
         { directPairKey: pairKey },
         {
+          // Legacy 2-member ledgers created before directPairKey existed. A group that was
+          // converted from a 1:1 (someone was added) is a normal group and never re-adopted.
           members: { $all: [meIdStr, friendIdStr], $size: 2 },
           category: "default",
+          convertedFromDirectAt: { $exists: false },
         },
       ],
     })
       .select("+groupSecret")
       .populate("members", "name upiId")
       .lean();
+
+  const isExactPair = (doc: any): boolean => {
+    const ids = (Array.isArray(doc?.members) ? doc.members : [])
+      .map((m: any) => (m?._id ?? m)?.toString())
+      .filter(Boolean);
+    return (
+      ids.length === 2 && ids.includes(meIdStr) && ids.includes(friendIdStr)
+    );
+  };
+
+  /**
+   * Returns the live 1:1 ledger for the pair. A stale doc that still holds the pair key but whose
+   * members no longer are exactly the pair (e.g. a third person was added before conversion
+   * existed, or the friend was removed) is healed by releasing its key so a correct ledger can be
+   * found or created; its history stays on the (now normal) group.
+   */
+  const findExistingDirectGroup = async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const doc: any = await queryExistingDirectGroup();
+      if (!doc || isExactPair(doc)) return doc;
+      await Group.updateOne(
+        { _id: doc._id, directPairKey: pairKey },
+        {
+          $unset: { directPairKey: 1 },
+          ...(Array.isArray(doc.members) && doc.members.length > 2
+            ? { $set: { convertedFromDirectAt: new Date() } }
+            : {}),
+        }
+      );
+      groupLogger.warn("group.direct.stale_pair_key_released", {
+        groupId: doc._id?.toString(),
+        memberCount: Array.isArray(doc.members) ? doc.members.length : 0,
+      });
+      emitGroupAndMembersInvalidation(
+        (doc.members || []).map((m: any) => (m?._id ?? m).toString()),
+        doc._id.toString()
+      );
+    }
+    return null;
+  };
 
   const syncExistingDirectGroupState = async (existing: any) => {
     const groupId = existing._id.toString();
@@ -344,6 +388,7 @@ export async function ensureDirectGroup(
           name: newGroup.name,
           category: newGroup.category,
           owner: newGroup.owner,
+          directPairKey: pairKey,
           members: [
             { _id: me._id ?? meIdStr, name: me.name, ...(me.upiId ? { upiId: me.upiId } : {}) },
             { _id: friend._id ?? friendIdStr, name: friend.name, ...(friend.upiId ? { upiId: friend.upiId } : {}) },

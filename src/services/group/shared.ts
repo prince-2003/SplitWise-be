@@ -152,6 +152,104 @@ export const issueOneTimeClaimToken = async (
   return claimToken;
 };
 
+export const DIRECT_LEDGER_LEAVE_MESSAGE = "Leave isn't available for 1:1 ledgers.";
+export const DIRECT_LEDGER_KICK_MESSAGE = "Members can't be removed from a 1:1 ledger.";
+
+const MAX_GROUP_NAME_LENGTH = 100;
+
+/** "Alice", "Alice & Bob", "Alice, Bob & Carol" */
+export const joinMemberNames = (names: string[]): string => {
+  const clean = names.map((n) => (n || "").trim()).filter(Boolean);
+  if (clean.length <= 1) return clean[0] || "";
+  return `${clean.slice(0, -1).join(", ")} & ${clean[clean.length - 1]}`;
+};
+
+/**
+ * Builds the update that turns a 1:1 (direct) ledger into a normal group when someone is added.
+ * - `directPairKey` is unset so `isDirect` becomes false and the (unique) pair key is freed for a
+ *   fresh 1:1 between the original pair later.
+ * - The synthetic "A & B" name (direct ledgers cannot be renamed) becomes "A, B & C"; a custom
+ *   (legacy) name is kept.
+ * - An owner is guaranteed: the existing owner if still a member, else the acting member, else the
+ *   first member (the original creator of a direct ledger).
+ * History (expenses, settlements, balances) is untouched.
+ */
+export const buildDirectConversionUpdate = (
+  group: { name?: string; owner?: any; members: any[] },
+  newMemberName: string,
+  actorPersonId?: string | null
+): { $set: Record<string, any>; $unset: Record<string, 1> } => {
+  const members = (group.members || []).filter(Boolean);
+  const memberIds = members.map((m: any) => (m?._id ?? m).toString());
+  const memberNames = members.map((m: any) => (typeof m?.name === "string" ? m.name.trim() : ""));
+
+  const currentName = (group.name || "").trim();
+  let name = currentName;
+  const [a, b] = memberNames;
+  const isSynthetic =
+    !currentName ||
+    (memberNames.length === 2 &&
+      Boolean(a && b) &&
+      (currentName === `${a} & ${b}` || currentName === `${b} & ${a}`));
+  if (isSynthetic) {
+    const built = joinMemberNames([...memberNames, newMemberName]);
+    if (built) name = built.slice(0, MAX_GROUP_NAME_LENGTH);
+  }
+
+  const ownerStr = group.owner ? (group.owner?._id ?? group.owner).toString() : null;
+  const owner =
+    ownerStr && memberIds.includes(ownerStr)
+      ? ownerStr
+      : actorPersonId && memberIds.includes(actorPersonId)
+        ? actorPersonId
+        : memberIds[0] ?? ownerStr;
+
+  return {
+    $set: {
+      ...(name ? { name } : {}),
+      ...(owner ? { owner: new mongoose.Types.ObjectId(owner) } : {}),
+      convertedFromDirectAt: new Date(),
+    },
+    $unset: { directPairKey: 1 },
+  };
+};
+
+/**
+ * Picks the next owner for a group whose owner is leaving (e.g. account deletion), in member order:
+ *  1. members who have claimed this group (>= 1 device key on their Balance for this group),
+ *  2. members with an account-trusted device key on their Person (they can unlock the group from
+ *     their own device; mirrors the `transferOwnership` "has claimed device access" rule).
+ * Returns null when every remaining member is unclaimed: an unclaimed slot can be bound by whoever
+ * holds its one-time claimToken, so ownership must never be handed to it.
+ * Queries run sequentially because they may share one transaction session.
+ */
+export const pickClaimedSuccessorOwner = async (
+  groupId: string,
+  candidateIds: string[],
+  session?: mongoose.ClientSession
+): Promise<string | null> => {
+  if (candidateIds.length === 0) return null;
+  const balQuery = Balance.find({
+    group: groupId,
+    person: { $in: candidateIds },
+    "publicKeys.0": { $exists: true },
+  }).select("person");
+  if (session) balQuery.session(session);
+  const claimedInGroup = new Set(
+    (await balQuery.lean()).map((b: any) => b.person.toString())
+  );
+  const inGroup = candidateIds.find((id) => claimedInGroup.has(id));
+  if (inGroup) return inGroup;
+
+  const personQuery = Person.find({
+    _id: { $in: candidateIds },
+    "publicKeys.0": { $exists: true },
+  }).select("_id");
+  if (session) personQuery.session(session);
+  const keyed = new Set((await personQuery.lean()).map((p: any) => p._id.toString()));
+  return candidateIds.find((id) => keyed.has(id)) ?? null;
+};
+
 export const isDuplicateKeyError = (err: any): boolean =>
   err?.code === 11000 || err?.cause?.code === 11000;
 

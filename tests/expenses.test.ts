@@ -8,6 +8,7 @@ import expenseRouter from '@/routers/expense';
 import {
   addExpenseToGroup,
   clearExpenseDispute,
+  confirmExpense,
   ConflictError,
   deleteExpenseFromGroup,
   disputeExpense,
@@ -16,6 +17,7 @@ import {
   getSettlementHistory,
   getSettlements,
   recordSettlement,
+  confirmSettlement,
   runInTransaction,
   updateExpenseInGroup,
   voidSettlement,
@@ -546,7 +548,9 @@ describe('services/expenses & controllers/expenses', () => {
       { _id: newObjectId(), ...docs[0] },
     ]);
     t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
+    t.mock.method(Settlement, 'find', () => createQueryMock([]));
 
+    // Debtor-recorded → pending, balances untouched until the creditor confirms.
     const req = createMockReq({
       params: { groupId },
       body: { to: creditor, amount: 0.01, note: 'penny' },
@@ -558,6 +562,20 @@ describe('services/expenses & controllers/expenses', () => {
     await recordSettlementHandler(req, res as any);
     assert.equal(res.statusCode, 201);
     assert.equal(res.body.amount, 0.01);
+    assert.equal(res.body.status, 'pending');
+    assert.equal(bulkOps.length, 0);
+
+    // Creditor-recorded ("payment received") → confirmed immediately and balances move.
+    const creditorReq = createMockReq({
+      params: { groupId },
+      body: { from: debtor, to: creditor, amount: 0.01, note: 'penny' },
+    });
+    const creditorRes = createMockRes();
+    creditorRes.locals.verifiedPersonId = creditor;
+    creditorRes.locals.idempotencyKey = 'n-settle-2';
+    await recordSettlementHandler(creditorReq, creditorRes as any);
+    assert.equal(creditorRes.statusCode, 201);
+    assert.equal(creditorRes.body.status, 'confirmed');
     const byPerson = new Map(
       bulkOps.map((op) => [op.updateOne.filter.person, op.updateOne.update.$set.amount])
     );
@@ -653,6 +671,7 @@ describe('services/expenses & controllers/expenses', () => {
       createQueryMock(filter.person === bob ? { person: bob, amount: -5 } : { person: alice, amount: 5 })
     );
     t.mock.method(Settlement, 'create', async (docs: any[]) => [{ _id: newObjectId(), ...docs[0] }]);
+    t.mock.method(Settlement, 'find', () => createQueryMock([]));
     await recordSettlement(groupId, bob, alice, 5, 'Cash', { personId: bob, kid: 'kid-bob' });
     assert.equal(events.length, 2);
     assert.deepEqual(events[1].keys, [
@@ -807,15 +826,19 @@ describe('services/expenses & controllers/expenses', () => {
     assertZeroSumPaise();
 
     // 4. Record settlement Carol -> Bob 1.11 and verify amountPaise + SUM === 0
+    //    (Carol records it → pending; Bob, the creditor, confirms → balances applied.)
     const stl = await recordSettlement(groupId, carol, bob, 1.11, 'UPI');
+    await confirmSettlement(groupId, String(stl._id), bob);
     const storedStl = db.collections.settlements.find((s) => s._id === stl._id);
     assert.equal(storedStl.amountPaise, 111);
     assert.equal(storedStl.amount, 1.11);
+    assert.equal(storedStl.status, 'confirmed');
     assertZeroSumPaise();
 
-    // 5. Void settlement and verify reversal + SUM === 0
+    // 5. Void settlement and verify reversal + SUM === 0 (kept as a 'voided' tombstone)
     await voidSettlement(groupId, String(stl._id), carol);
-    assert.equal(db.collections.settlements.length, 0);
+    assert.equal(db.collections.settlements.length, 1);
+    assert.equal(db.collections.settlements[0].status, 'voided');
     assertZeroSumPaise();
 
     // 6. Soft-delete exp1 and verify balance reversal + SUM === 0
@@ -991,6 +1014,31 @@ describe('services/expenses & controllers/expenses', () => {
       assert.equal(createdExp.notes, 'Paid via Bob card');
       assert.equal(new Date(createdExp.expenseDate).toISOString(), '2026-01-15T12:00:00.000Z');
 
+      // Naming Bob as payer makes it pending: no balance effect until Bob confirms.
+      assert.equal(createdExp.status, 'pending');
+      assert.deepEqual(createdExp.pendingPayerIds.map(String), [bob]);
+      assert.equal(db.collections.balances.find((b) => b.person === bob)?.amountPaise, 0);
+      assert.equal(db.collections.balances.find((b) => b.person === alice)?.amountPaise, 0);
+
+      const confirmBody = JSON.stringify({ expectedVersion: 1 });
+      const nConf = `nconf-${newObjectId()}`;
+      const tsConf = String(Date.now());
+      const resConf = await fetch(`${baseUrl}/groups/${groupId}/expenses/${exp1Id}/confirm`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-person-id': bob,
+          'x-nonce': nConf,
+          'x-timestamp': tsConf,
+          'x-signature': kpBob.signHttp('POST', `/groups/${groupId}/expenses/${exp1Id}/confirm`, nConf, confirmBody, tsConf),
+        },
+        body: confirmBody,
+      });
+      assert.equal(resConf.status, 200);
+      const confirmedExp: any = await resConf.json();
+      assert.equal(confirmedExp.status, 'active');
+      assert.equal(confirmedExp.version, 2);
+
       // Balances: Bob +40, Alice -20, Carol -20
       assert.equal(db.collections.balances.find((b) => b.person === bob)?.amountPaise, 4000);
       assert.equal(db.collections.balances.find((b) => b.person === alice)?.amountPaise, -2000);
@@ -1066,7 +1114,7 @@ describe('services/expenses & controllers/expenses', () => {
         paid_by: carol,
         category: 'utilities',
         notes: '',
-        expectedVersion: 1,
+        expectedVersion: 2,
         split_details: [
           { id: alice, share: 20 },
           { id: bob, share: 20 },
@@ -1094,6 +1142,11 @@ describe('services/expenses & controllers/expenses', () => {
       assert.ok(updatedExp.last_edited_at);
       assert.equal(updatedExp.category, 'utilities');
       assert.equal(updatedExp.notes, '');
+      // Re-pointing the payer to Carol re-pends it and reverses Bob's confirmed effect.
+      assert.equal(updatedExp.status, 'pending');
+      assert.equal(db.collections.balances.find((b) => b.person === bob)?.amountPaise, 0);
+      assert.equal(db.collections.balances.find((b) => b.person === carol)?.amountPaise, 0);
+      await confirmExpense(groupId, exp1Id, carol);
       // Balances accurately shifted: Bob -20, Carol +40, Alice -20
       assert.equal(db.collections.balances.find((b) => b.person === bob)?.amountPaise, -2000);
       assert.equal(db.collections.balances.find((b) => b.person === carol)?.amountPaise, 4000);
@@ -1144,6 +1197,8 @@ describe('services/expenses & controllers/expenses', () => {
 
       // 8. Archived group blocks expense & settlement mutations with 400
       const stl = await recordSettlement(groupId, bob, carol, 5);
+      const pendingStl = await recordSettlement(groupId, bob, carol, 1);
+      await confirmSettlement(groupId, String(stl._id), carol);
       db.collections.groups[0].archivedAt = new Date();
       await assert.rejects(
         () =>
@@ -1168,6 +1223,7 @@ describe('services/expenses & controllers/expenses', () => {
       await assert.rejects(() => deleteExpenseFromGroup(groupId, exp1Id, alice), /archived/i);
       await assert.rejects(() => recordSettlement(groupId, alice, carol, 5), /archived/i);
       await assert.rejects(() => voidSettlement(groupId, String(stl._id), bob), /archived/i);
+      await assert.rejects(() => confirmSettlement(groupId, String(pendingStl._id), carol), /archived/i);
       await assert.rejects(() => disputeExpense(groupId, exp1Id, bob, 'Nope'), /archived/i);
       await assert.rejects(() => clearExpenseDispute(groupId, exp1Id, bob), /archived/i);
     } finally {

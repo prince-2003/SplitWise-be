@@ -1,5 +1,5 @@
 import { Response } from 'express';
-import { logger, serializeError } from '@/utils/logger';
+import { logger, redactLogText, serializeError } from '@/utils/logger';
 
 export class AppError extends Error {
   statusCode: number;
@@ -87,21 +87,23 @@ export const sendErrorResponse = (res: Response, error: unknown): Response => {
       'body' in anyErr)
   ) {
     logger.warn('http.malformed_json', {
-      message: error.message,
+      message: redactLogText(error.message),
     });
     return res.status(400).json({ message: 'Malformed JSON request body.' });
   }
   if (error instanceof Error && error.name === 'CastError') {
     logger.warn('http.cast_error', {
-      message: error.message,
+      message: redactLogText(error.message),
     });
     return res.status(400).json({ message: 'Invalid identifier format.' });
   }
   if (error instanceof Error && error.name === 'ValidationError') {
+    // Mongoose ValidationError text includes schema paths and submitted values; keep it in logs
+    // (redacted) and send a generic message. Zod failures are handled by validateBody instead.
     logger.warn('http.validation_error', {
-      message: error.message,
+      message: redactLogText(error.message),
     });
-    return res.status(400).json({ message: error.message });
+    return res.status(400).json({ message: 'Invalid input.' });
   }
   logger.error('http.unhandled_error', {
     error: serializeError(error),

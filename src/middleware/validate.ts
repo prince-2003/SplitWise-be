@@ -152,6 +152,21 @@ export const disputeExpenseSchema = z.preprocess(
   })
 );
 
+export const confirmExpenseSchema = z.preprocess(
+  (val) => val ?? {},
+  z.object({
+    expectedVersion: z.number().int().positive().optional(),
+  })
+);
+
+export const rejectExpenseSchema = z.preprocess(
+  (val) => val ?? {},
+  z.object({
+    reason: z.string().trim().max(200, 'Reason cannot exceed 200 characters.').optional(),
+    expectedVersion: z.number().int().positive().optional(),
+  })
+);
+
 export const updateGroupSchema = z
   .object({
     name: z.string().trim().min(1, 'Group name is required.').max(100).optional(),
@@ -193,7 +208,16 @@ export const settlementSchema = z.object({
     .max(10_000_000)
     .refine(hasAtMostTwoDecimals, { message: 'Settlement amount must have at most 2 decimal places.' }),
   note: z.string().trim().max(200).optional(),
+  // Optional: only valid when the caller is `to` (creditor recording a payment received).
+  // Omitted → the caller is the debtor and the settlement is created pending.
+  from: objectIdSchema.optional(),
 });
+
+export const rejectSettlementSchema = z
+  .object({
+    reason: z.string().trim().max(200).optional(),
+  })
+  .default({});
 
 export const renameMeSchema = z.object({
   name: z.string().trim().min(1, 'Name is required.').max(80),

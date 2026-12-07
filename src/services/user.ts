@@ -7,6 +7,7 @@ import { Nudge } from '@/models/nudge';
 import { Settlement } from '@/models/settlement';
 import { Person, IPerson } from '@/models/user';
 import { listAccountDevices } from '@/services/deviceAuth/devices';
+import { pickClaimedSuccessorOwner } from '@/services/group/shared';
 import { sanitizePasskeySummary } from '@/services/passkey/config';
 import { buildDeletedEmail } from '@/utils/accountConstants';
 import { runInTransaction } from '@/utils/db';
@@ -417,6 +418,7 @@ export const exportMyData = async (personId: string) => {
       },
       amount: fromPaise(readPaise(s)),
       note: s.note ?? null,
+      status: s.status ?? 'confirmed',
       settledAt: s.settledAt ?? null,
     }));
 
@@ -557,32 +559,16 @@ export const deleteMyAccount = async (
           group.archivedAt = group.archivedAt ?? new Date();
           group.owner = undefined;
         } else if (group.owner?.toString() === personId) {
-          const remainingIds = remainingMembers.map((m) => m.toString());
-          const [balDocs, personDocs] = await Promise.all([
-            Balance.find({ group: gid, person: { $in: remainingIds } })
-              .select('person publicKeys')
-              .session(session)
-              .lean(),
-            Person.find({ _id: { $in: remainingIds } })
-              .select('_id publicKeys')
-              .session(session)
-              .lean(),
-          ]);
-          const verifiedSet = new Set<string>();
-          for (const b of balDocs) {
-            if (Array.isArray(b.publicKeys) && b.publicKeys.length > 0) {
-              verifiedSet.add(b.person.toString());
-            }
+          // Only a claimed member may inherit ownership; with none, the owner stays the
+          // (anonymized, key-less) deleted account so no claimToken holder can seize the group.
+          const nextOwner = await pickClaimedSuccessorOwner(
+            gid,
+            remainingMembers.map((m) => m.toString()),
+            session
+          );
+          if (nextOwner) {
+            group.owner = remainingMembers.find((m) => m.toString() === nextOwner);
           }
-          for (const p of personDocs) {
-            if (Array.isArray(p.publicKeys) && p.publicKeys.length > 0) {
-              verifiedSet.add(p._id.toString());
-            }
-          }
-          const nextOwner =
-            remainingMembers.find((m) => verifiedSet.has(m.toString())) ??
-            remainingMembers[0];
-          group.owner = nextOwner;
         }
 
         await group.save({ session });
@@ -598,32 +584,13 @@ export const deleteMyAccount = async (
           const remainingMembers = group.members.filter(
             (m) => m.toString() !== personId
           );
-          if (remainingMembers.length > 0) {
-            const remainingIds = remainingMembers.map((m) => m.toString());
-            const [balDocs, personDocs] = await Promise.all([
-              Balance.find({ group: gid, person: { $in: remainingIds } })
-                .select('person publicKeys')
-                .session(session)
-                .lean(),
-              Person.find({ _id: { $in: remainingIds } })
-                .select('_id publicKeys')
-                .session(session)
-                .lean(),
-            ]);
-            const verifiedSet = new Set<string>();
-            for (const b of balDocs) {
-              if (Array.isArray(b.publicKeys) && b.publicKeys.length > 0) {
-                verifiedSet.add(b.person.toString());
-              }
-            }
-            for (const p of personDocs) {
-              if (Array.isArray(p.publicKeys) && p.publicKeys.length > 0) {
-                verifiedSet.add(p._id.toString());
-              }
-            }
-            group.owner =
-              remainingMembers.find((m) => verifiedSet.has(m.toString())) ??
-              remainingMembers[0];
+          const nextOwner = await pickClaimedSuccessorOwner(
+            gid,
+            remainingMembers.map((m) => m.toString()),
+            session
+          );
+          if (nextOwner) {
+            group.owner = remainingMembers.find((m) => m.toString() === nextOwner);
             modifiedUnsettled = true;
           }
         }

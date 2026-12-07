@@ -1,6 +1,9 @@
 {
   "compilerOptions": {
-    "target": "es6", // Compile to a modern JavaScript version
+    "target": "ES2022", // Native async/await, class fields, etc. (Node 18+) for readable stack traces
+    // Keep legacy TS class-field semantics: ES2022 would otherwise default this to true and turn
+    // declared-but-uninitialised fields into own properties set to undefined (shadowing base/proto values).
+    "useDefineForClassFields": false,
     "module": "commonjs", // Use the standard Node.js module system
     "rootDir": "./src", // Where your TypeScript source code is
     "outDir": "./dist", // Where the compiled JavaScript will go

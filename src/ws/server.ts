@@ -460,6 +460,7 @@ export function initDeviceAuthWs(
                   requestId: msg.requestId,
                   status: "approved",
                   groups: doc.approvedGroupSecrets || [],
+                  ...(doc.person ? { personId: doc.person.toString() } : {}),
                 });
               }
             } else if (

@@ -103,6 +103,8 @@ services:
       VAPID_SUBJECT: ${VAPID_SUBJECT:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       PUBLIC_URL: ${PUBLIC_URL:-}
+      # Required: HMAC pepper for backup recovery code hashes (>=32 chars, keep stable).
+      RECOVERY_CODE_PEPPER: ${RECOVERY_CODE_PEPPER:?Set RECOVERY_CODE_PEPPER (>=32 chars)}
     networks:
       - splitr-internal
     healthcheck:

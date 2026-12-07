@@ -4,6 +4,7 @@ import {
   notifyApprovalResolved as _notifyApprovalResolved,
   notifyDeviceRevoked as _notifyDeviceRevoked,
   notifyGroupKicked as _notifyGroupKicked,
+  notifyMemberRecoveryIssued as _notifyMemberRecoveryIssued,
   notifyNewApprovalRequest as _notifyNewApprovalRequest,
   notifyQueryInvalidation as _notifyQueryInvalidation,
   notifyTrustedQueryInvalidation as _notifyTrustedQueryInvalidation,
@@ -20,6 +21,7 @@ const notifyNewApprovalRequest = _notifyNewApprovalRequest;
 const notifyApprovalResolved = _notifyApprovalResolved;
 const notifyDeviceRevoked = _notifyDeviceRevoked;
 const notifyGroupKicked = _notifyGroupKicked;
+const notifyMemberRecoveryIssued = _notifyMemberRecoveryIssued;
 const notifyAccountDeleted = _notifyAccountDeleted;
 const notifyQueryInvalidation = _notifyQueryInvalidation;
 const notifyTrustedQueryInvalidation = _notifyTrustedQueryInvalidation;
@@ -32,6 +34,7 @@ export {
   notifyApprovalResolved,
   notifyDeviceRevoked,
   notifyGroupKicked,
+  notifyMemberRecoveryIssued,
   notifyAccountDeleted,
   notifyQueryInvalidation,
   notifyTrustedQueryInvalidation,
@@ -40,3 +43,4 @@ export {
 };
 
 export type { QueryInvalidationActor, InitDeviceAuthWsOptions };
+export type { MemberRecoveryIssuedEvent } from "./broadcast";

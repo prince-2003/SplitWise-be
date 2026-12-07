@@ -14,6 +14,8 @@ export interface IGroup extends Document {
   owner?: Types.ObjectId;
   groupSecret: string; // shared secret embedded in the invite link
   directPairKey?: string;
+  /** Set when a 1:1 ledger was converted into a normal group by adding a third person. */
+  convertedFromDirectAt?: Date | null;
   archivedAt?: Date | null;
   archivedBy?: Types.ObjectId | null;
   kittyEnabled?: boolean;
@@ -48,6 +50,9 @@ const groupSchema = new Schema<IGroup>({
   directPairKey: {
     type: String,
     index: { unique: true, sparse: true },
+  },
+  convertedFromDirectAt: {
+    type: Date,
   },
   archivedAt: {
     type: Date,

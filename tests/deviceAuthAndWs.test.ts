@@ -119,6 +119,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     const alreadyRegRes = await requestDeviceApproval('a@example.com', kp.publicKeyJwk, 'Chrome');
     assert.equal(alreadyRegRes.requiresApproval, false);
     assert.equal(alreadyRegRes.hasRegisteredDevices, true);
+    assert.equal((alreadyRegRes as any).personId, personId);
 
     // User with Balance.publicKeys -> Balance.exists query checks publicKeys.0
     t.mock.method(Person, 'findOne', () => createQueryMock({ _id: personId, publicKeys: [] }));
@@ -165,13 +166,23 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       return null;
     });
 
-    // New request blocked when pendingCount >= MAX_PENDING_APPROVALS (5)
+    // pendingCount >= MAX_PENDING_APPROVALS (5) -> synthetic-looking response (no DB record, no
+    // distinguishable 400) so the cap cannot be used to confirm that the account exists
     t.mock.method(DeviceAuthRequest, 'findOne', async () => null);
     t.mock.method(DeviceAuthRequest, 'countDocuments', async () => 5);
-    await assert.rejects(
-      () => requestDeviceApproval('a@example.com', kp.publicKeyJwk, 'Another'),
-      /Too many pending sign-in requests/
-    );
+    const createsBeforeCap = dbApprovalCreates;
+    const capRes: any = await requestDeviceApproval('a@example.com', kp.publicKeyJwk, 'Another');
+    assert.equal(capRes.requiresApproval, true);
+    assert.equal(capRes.hasRegisteredDevices, true);
+    assert.match(capRes.requestId, /^[a-f0-9]{24}$/);
+    assert.match(capRes.code, /^\d{6}$/);
+    assert.ok(capRes.pollToken);
+    assert.deepEqual(Object.keys(capRes).sort(), Object.keys(unknownRes).sort());
+    assert.equal(dbApprovalCreates, createsBeforeCap);
+    t.mock.method(DeviceAuthRequest, 'findById', () => createQueryMock(null));
+    assert.deepEqual(await getDeviceApprovalStatus(capRes.requestId, capRes.pollToken), {
+      status: 'pending',
+    });
     assert.equal(balanceExistsCalled, false);
 
     // New request succeeds when pendingCount < 5
@@ -185,6 +196,46 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     assert.equal(freshRes.requiresApproval, true);
     assert.match(freshRes.code!, /^\d{6}$/);
     assert.ok(freshRes.pollToken);
+  });
+
+  it('requestDeviceApproval applies the same per-email 429 to unknown and real accounts (keyed on the email hash)', async (t) => {
+    const kp = generateTestKeyPair();
+    const personId = newObjectId();
+    const { getCoordinationAdapter } = await import('@/utils/coordination');
+    const windowKeys: string[] = [];
+    let count = 0;
+    t.mock.method(getCoordinationAdapter(), 'incrementWindow', async (key: string) => {
+      windowKeys.push(key);
+      count += 1;
+      return count;
+    });
+
+    // Unknown email: 10 synthetic responses, then 429 — before any account lookup
+    let lookups = 0;
+    t.mock.method(Person, 'findOne', () => {
+      lookups += 1;
+      return createQueryMock(null);
+    });
+    for (let i = 0; i < 10; i++) {
+      const res: any = await requestDeviceApproval(' Ghost@Example.com ', kp.publicKeyJwk);
+      assert.equal(res.requiresApproval, true);
+    }
+    let unknownErr: any;
+    await requestDeviceApproval('ghost@example.com', kp.publicKeyJwk).catch((e) => (unknownErr = e));
+    assert.equal(unknownErr?.statusCode, 429);
+    assert.equal(lookups, 10, 'rate limit must short-circuit before the account lookup');
+    assert.ok(windowKeys.every((k) => k === `otp-req:${sha256Hex('ghost@example.com')}`));
+    assert.ok(windowKeys.every((k) => !k.includes('ghost@')));
+
+    // Real account with a registered device: identical 429 status + message
+    count = 10;
+    t.mock.method(Person, 'findOne', () =>
+      createQueryMock({ _id: personId, publicKeys: [{ kid: 'other', jwk: kp.publicKeyJwk }] })
+    );
+    let realErr: any;
+    await requestDeviceApproval('real@example.com', kp.publicKeyJwk).catch((e) => (realErr = e));
+    assert.equal(realErr?.statusCode, 429);
+    assert.equal(realErr?.message, unknownErr?.message);
   });
 
   it('getDeviceApprovalStatus accepts previousPollTokenHash, applies 60s retry grace window, and handles 403/expired', async (t) => {

@@ -15,6 +15,7 @@ const validProd = {
   VAPID_PUBLIC_KEY: 'pub',
   VAPID_PRIVATE_KEY: 'priv',
   VAPID_SUBJECT: 'mailto:ops@example.com',
+  RECOVERY_CODE_PEPPER: 'test-pepper-0123456789-abcdefghijklmnop',
 };
 
 const keysOf = (errors: string[]) => errors.map((e) => e.split(':')[0]);
@@ -42,7 +43,7 @@ describe('utils/config startup validation', () => {
     const result = validateConfig({ NODE_ENV: 'production', MONGODB_URI: MONGO });
     assert.equal(result.ok, false);
     const keys = keysOf(result.errors);
-    for (const key of ['CORS_ORIGINS', 'WEBAUTHN_RP_ID', 'WEBAUTHN_ORIGINS', 'REDIS_URL']) {
+    for (const key of ['CORS_ORIGINS', 'WEBAUTHN_RP_ID', 'WEBAUTHN_ORIGINS', 'REDIS_URL', 'RECOVERY_CODE_PEPPER']) {
       assert.ok(keys.includes(key), `expected error for ${key}: ${result.errors.join('; ')}`);
     }
     assert.ok(result.warnings.some((w) => w.includes('push notifications are disabled')));
@@ -143,5 +144,19 @@ describe('utils/config startup validation', () => {
       assert.ok(!text.includes(secret), `leaked ${secret}`);
     }
     assert.match(text, /Invalid configuration/);
+  });
+
+  it('requires a >=32-char RECOVERY_CODE_PEPPER in production and warns about the dev fallback', () => {
+    const missing = validateConfig({ ...validProd, RECOVERY_CODE_PEPPER: undefined });
+    assert.equal(missing.ok, false);
+    assert.ok(keysOf(missing.errors).includes('RECOVERY_CODE_PEPPER'));
+
+    const short = validateConfig({ MONGODB_URI: MONGO, RECOVERY_CODE_PEPPER: 'too-short' });
+    assert.equal(short.ok, false);
+    assert.ok(!formatConfigErrors(short).includes('too-short'));
+
+    const dev = validateConfig({ MONGODB_URI: MONGO });
+    assert.equal(dev.ok, true);
+    assert.ok(dev.warnings.some((w) => w.includes('RECOVERY_CODE_PEPPER')));
   });
 });

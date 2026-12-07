@@ -131,7 +131,8 @@ export async function verifyPasskeyRegistration(
       personId,
       error: serializeError(err),
     });
-    throw new BadRequestError(err?.message || 'Passkey registration verification failed.');
+    // Never echo @simplewebauthn internals (origin/RP/challenge details) to the client.
+    throw new BadRequestError('Passkey verification failed.');
   }
 
   if (!verification.verified || !verification.registrationInfo) {

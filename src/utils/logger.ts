@@ -82,12 +82,33 @@ export function updateTraceContext(patch: Partial<TraceContext>): void {
   Object.assign(current, patch);
 }
 
+const EMAIL_IN_TEXT = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// 32+ char hex / base64 / base64url runs: token hashes, poll tokens, group secrets, key material.
+const LONG_SECRET_RUN = /[A-Za-z0-9+/_-]{32,}={0,2}/g;
+
+/**
+ * Scrubs free-form error text before it is logged: driver messages (e.g. Mongo E11000
+ * `dup key: { email: "a@b.com" }` or `{ pollTokenHash: "<64 hex>" }`) would otherwise
+ * bypass key-based redaction because they arrive inside `message`.
+ */
+export function redactLogText(text: string): string {
+  if (typeof text !== "string" || text.length === 0) return text;
+  return text.replace(EMAIL_IN_TEXT, "[EMAIL]").replace(LONG_SECRET_RUN, "[REDACTED]");
+}
+
 export function serializeError(error: unknown): Record<string, unknown> {
   if (error instanceof Error) {
+    const rawMessage = typeof error.message === "string" ? error.message : "";
+    const message = redactLogText(rawMessage);
+    // Only rewrite the message portion embedded in the stack; frame paths stay intact.
+    const stack =
+      typeof error.stack === "string" && rawMessage && message !== rawMessage
+        ? error.stack.split(rawMessage).join(message)
+        : error.stack;
     const out: Record<string, unknown> = {
       name: error.name,
-      message: error.message,
-      ...(error.stack ? { stack: error.stack } : {}),
+      message,
+      ...(stack ? { stack } : {}),
     };
     const extra = error as unknown as Record<string, unknown>;
     if (extra.statusCode !== undefined) out.statusCode = extra.statusCode;
