@@ -228,7 +228,8 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       });
       assert.equal(attackerGroups.status, 403);
 
-      // 4. Bob & Carol claim their personal claimTokens (group-only, trustedForAccount: false); Dave self-joins via shared invite link (/join)
+      // 4. Bob & Carol claim their personal claimTokens. It is each invitee's first device and they are in no
+      //    other group, so it becomes their account device (trustedForAccount: true). Dave self-joins via /join.
       const bobKp = generateTestKeyPair();
       const bobClaimRes = await fetch(`${baseUrl}/groups/${groupId}/claim`, {
         method: 'POST',
@@ -242,8 +243,16 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       assert.equal(bobClaimRes.status, 200);
       const bobClaimJson: any = await bobClaimRes.json();
       assert.equal(bobClaimJson.person.email, 'bob@splitr.app');
-      assert.equal(bobClaimJson.trustedForAccount, false);
+      assert.equal(bobClaimJson.trustedForAccount, true);
       const bob: ActorClient = { name: 'Bob', email: 'bob@splitr.app', personId: bobId, keyPair: bobKp };
+      // First device after an invite is fully unlocked, not "limited access".
+      assert.equal((await signedFetch(baseUrl, 'GET', '/users/me/groups', bob)).status, 200);
+      // The earlier hijack attempt with Bob's email still gains nothing.
+      const attackerAfterClaim = await signedFetch(baseUrl, 'GET', '/users/me/groups', {
+        personId: bobId,
+        keyPair: attackerKp,
+      });
+      assert.equal(attackerAfterClaim.status, 403);
 
       const carolKp = generateTestKeyPair();
       const carolClaimRes = await fetch(`${baseUrl}/groups/${groupId}/claim`, {
@@ -996,35 +1005,30 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       assert.ok(kickedMsg, 'Bob WS must receive group:kicked');
 
       assert.equal((await signedFetch(baseUrl, 'GET', `/groups/${groupId}/expenses`, bob)).status, 403);
-      // After kick, group-only Bob still cannot access account-wide routes (403)
+      // After kick, Bob keeps his own account (his claim made it his account device) but the
+      // group is gone from it.
       const bobGroupsAfterKick = await signedFetch(baseUrl, 'GET', '/users/me/groups', bob);
-      assert.equal(bobGroupsAfterKick.status, 403);
+      assert.equal(bobGroupsAfterKick.status, 200);
+      assert.equal(JSON.stringify(bobGroupsAfterKick.json).includes(groupId), false);
 
-      // 3. Re-adding previously kicked Bob issues a fresh non-null claimToken and lets him rejoin!
-      const inviteCheck = await signedFetch(baseUrl, 'GET', `/groups/${groupId}/invite`, alice);
-      const latestSecret = inviteCheck.json.groupSecret;
-
+      // 3. Re-adding previously kicked Bob: he now has an account device (from his first claim), so no
+      //    claim link is issued and his existing trusted device regains the group on its own.
       const readdRes = await signedFetch(baseUrl, 'POST', `/groups/${groupId}/members`, alice, {
         member: { name: 'Bob', email: 'bob5@splitr.app' },
       });
       assert.equal(readdRes.status, 200);
-      assert.ok(readdRes.json.claimToken, 'Re-added member must receive a fresh non-null claimToken');
-
-      const bobNewKp = generateTestKeyPair();
-      const reclaimRes = await fetch(`${baseUrl}/groups/${groupId}/claim`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-group-secret': latestSecret },
-        body: JSON.stringify({ claimToken: readdRes.json.claimToken, publicKeyJwk: bobNewKp.publicKeyJwk }),
+      assert.equal(readdRes.json.claimToken, null, 'Registered members unlock from their own device');
+      const bobRejoined: ActorClient = bob;
+      const unlocked = await signedFetch(baseUrl, 'POST', '/users/device-auth/unlock-invited', bob, {
+        publicKeyJwk: bob.keyPair.publicKeyJwk,
+        deviceLabel: 'Bob Phone',
       });
-      assert.equal(reclaimRes.status, 200);
-      const bobRejoined: ActorClient = { ...bob, keyPair: bobNewKp };
+      assert.equal(unlocked.status, 200);
+      assert.ok((unlocked.json.groups as any[]).some((g) => g.groupId === groupId && g.groupSecret));
       assert.equal((await signedFetch(baseUrl, 'GET', `/groups/${groupId}/expenses`, bobRejoined)).status, 200);
 
-      // 4. Carol's claim-link key is group-only -> she cannot rename her global Person.name (403).
-      //    Alice (account-trusted) renaming herself to "Carol" -> 409; to "Alice Cooper" -> 200 + WS invalidation
-      const groupOnlyRename = await signedFetch(baseUrl, 'PATCH', `/groups/${groupId}/me`, carol, { name: 'Carol Danvers' });
-      assert.equal(groupOnlyRename.status, 403);
-
+      // 4. Alice (account-trusted) renaming herself to "Carol" -> 409; to "Alice Cooper" -> 200 + WS invalidation.
+      //    (Group-only keys being refused a rename is covered in renameTrust.test.ts.)
       const dupRename = await signedFetch(baseUrl, 'PATCH', `/groups/${groupId}/me`, alice, { name: ' carol ' });
       assert.equal(dupRename.status, 409);
 
