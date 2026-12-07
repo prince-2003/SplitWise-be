@@ -8,6 +8,7 @@ import {
   sendJson,
   userSockets,
 } from "./rooms";
+import { WS_SERVER_EVENTS } from "@contract/index";
 
 export const WS_BROADCAST_CHANNEL = "splitr:ws:broadcast";
 
@@ -18,7 +19,7 @@ export interface QueryInvalidationActor {
 
 export function deliverNewApprovalRequestLocal(
   personId: string,
-  reqItem: { _id: string; code: string; deviceLabel: string; createdAt: string }
+  reqItem: { _id: string; code?: string; deviceLabel: string; createdAt: string }
 ): boolean {
   const sockets = userSockets.get(personId);
   if (!sockets || sockets.size === 0) return false;
@@ -26,7 +27,7 @@ export function deliverNewApprovalRequestLocal(
   for (const ws of sockets) {
     if (ws.trustedForAccount === false) continue;
     sendJson(ws, {
-      type: "device_auth:pending",
+      type: WS_SERVER_EVENTS.DEVICE_AUTH_PENDING,
       requests: [reqItem],
       replay: false,
     });
@@ -40,13 +41,14 @@ export function deliverApprovalResolvedLocal(
   payload: {
     status: "approved" | "denied" | "expired";
     groups?: { groupId: string; groupSecret: string }[];
+    personId?: string;
   }
 ): boolean {
   const sockets = requestSockets.get(requestId);
   if (!sockets || sockets.size === 0) return false;
   for (const ws of sockets) {
     sendJson(ws, {
-      type: "device_auth:resolved",
+      type: WS_SERVER_EVENTS.DEVICE_AUTH_RESOLVED,
       requestId,
       ...payload,
     });
@@ -66,7 +68,7 @@ export function deliverDeviceRevokedLocal(
       const matchesSocket = !ws.kid || ws.kid === kid || ws.legacyKid === kid;
       if (matchesSocket) {
         sendJson(ws, {
-          type: "device:revoked",
+          type: WS_SERVER_EVENTS.DEVICE_REVOKED,
           kid,
           ...(requestId ? { requestId } : {}),
         });
@@ -97,7 +99,7 @@ export function deliverDeviceRevokedLocal(
 
 export function deliverGroupKickedLocal(personId: string, groupId: string): boolean {
   const payload = {
-    type: "group:kicked",
+    type: WS_SERVER_EVENTS.GROUP_KICKED,
     groupId,
   };
   let sent = false;
@@ -125,7 +127,7 @@ export function deliverAccountDeletedLocal(personId: string): boolean {
     for (const ws of sockets) {
       if (ws.readyState === WebSocket.OPEN) {
         sendJson(ws, {
-          type: "device:revoked",
+          type: WS_SERVER_EVENTS.DEVICE_REVOKED,
           reason: "account_deleted",
         });
         ws.close(4001, "Account deleted");
@@ -147,6 +149,43 @@ export function deliverAccountDeletedLocal(personId: string): boolean {
   return hit;
 }
 
+export interface MemberRecoveryIssuedEvent {
+  groupId: string;
+  groupName?: string;
+  issuedByName?: string;
+}
+
+/**
+ * Security alert to the TARGET member's trusted sockets (account room plus any group rooms)
+ * when a group owner issues a device-recovery link for them.
+ */
+export function deliverMemberRecoveryIssuedLocal(
+  personId: string,
+  event: MemberRecoveryIssuedEvent
+): boolean {
+  const payload = {
+    type: WS_SERVER_EVENTS.GROUP_MEMBER_RECOVERY_ISSUED,
+    groupId: event.groupId,
+    ...(event.groupName ? { groupName: event.groupName } : {}),
+    ...(event.issuedByName ? { issuedByName: event.issuedByName } : {}),
+  };
+  const delivered = new Set<AuthedSocket>();
+  const deliverToSet = (sockets: Set<AuthedSocket> | undefined) => {
+    if (!sockets) return;
+    for (const ws of sockets) {
+      if (ws.trustedForAccount === false || delivered.has(ws)) continue;
+      sendJson(ws, payload);
+      delivered.add(ws);
+    }
+  };
+  deliverToSet(userSockets.get(personId));
+  const suffix = `:${personId}`;
+  for (const [roomKey, sockets] of groupUserSockets.entries()) {
+    if (roomKey.endsWith(suffix)) deliverToSet(sockets);
+  }
+  return delivered.size > 0;
+}
+
 export function deliverQueryInvalidationLocal(
   personIds: string[],
   keys: string[][],
@@ -156,7 +195,7 @@ export function deliverQueryInvalidationLocal(
   if (!keys || keys.length === 0) return false;
   let sent = false;
   const payload = {
-    type: "query:invalidate",
+    type: WS_SERVER_EVENTS.QUERY_INVALIDATE,
     keys,
     ...(actor?.personId ? { actorPersonId: actor.personId } : {}),
     ...(actor?.kid ? { actorKid: actor.kid } : {}),
@@ -186,7 +225,7 @@ export function deliverQueryInvalidationLocal(
     }
     for (const [targetGroupId, groupKeys] of keysByGroup.entries()) {
       const groupPayload = {
-        type: "query:invalidate",
+        type: WS_SERVER_EVENTS.QUERY_INVALIDATE,
         keys: groupKeys,
         ...(actor?.personId ? { actorPersonId: actor.personId } : {}),
         ...(actor?.kid ? { actorKid: actor.kid } : {}),
@@ -216,6 +255,8 @@ export function dispatchBroadcastEvent(event: any): void {
     deliverGroupKickedLocal(event.personId, event.groupId);
   } else if (event.kind === "account_deleted") {
     deliverAccountDeletedLocal(event.personId);
+  } else if (event.kind === "member_recovery_issued") {
+    deliverMemberRecoveryIssuedLocal(event.personId, event.event);
   } else if (event.kind === "query_invalidate") {
     deliverQueryInvalidationLocal(
       event.personIds,
@@ -228,7 +269,7 @@ export function dispatchBroadcastEvent(event: any): void {
 
 export function notifyNewApprovalRequest(
   personId: string,
-  reqItem: { _id: string; code: string; deviceLabel: string; createdAt: string }
+  reqItem: { _id: string; code?: string; deviceLabel: string; createdAt: string }
 ): boolean {
   void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
     kind: "approval_pending",
@@ -243,6 +284,7 @@ export function notifyApprovalResolved(
   payload: {
     status: "approved" | "denied" | "expired";
     groups?: { groupId: string; groupSecret: string }[];
+    personId?: string;
   }
 ): boolean {
   void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
@@ -297,6 +339,18 @@ function emitQueryInvalidation(
     keys,
     actor,
     trustedOnly,
+  });
+  return true;
+}
+
+export function notifyMemberRecoveryIssued(
+  personId: string,
+  event: MemberRecoveryIssuedEvent
+): boolean {
+  void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
+    kind: "member_recovery_issued",
+    personId,
+    event,
   });
   return true;
 }

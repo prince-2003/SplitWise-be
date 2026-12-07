@@ -1,5 +1,6 @@
 import http from "http";
 import { WebSocket } from "ws";
+import { getTrustProxyHops } from "@/utils/env";
 
 export type AuthedSocket = WebSocket & {
   connectionId?: string;
@@ -82,18 +83,45 @@ export function clearWatchTimer(ws: AuthedSocket): void {
   }
 }
 
-export function extractWsClientIp(req: http.IncomingMessage): string {
-  const rawXff = req.headers["x-forwarded-for"];
-  const xffStr = Array.isArray(rawXff) ? rawXff[rawXff.length - 1] : rawXff;
-  if (typeof xffStr === "string" && xffStr.trim()) {
-    const parts = xffStr
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length > 0) {
-      // Rightmost XFF entry corresponds to the TCP peer observed by the trusted proxy
-      return parts[parts.length - 1];
+/**
+ * Parses X-Forwarded-For exactly like the `forwarded` package used by Express/proxy-addr:
+ * comma-separated, only spaces trimmed, empty entries skipped, returned right-to-left.
+ */
+function parseXffRightToLeft(header: string): string[] {
+  const list: string[] = [];
+  let end = header.length;
+  let start = header.length;
+  for (let i = header.length - 1; i >= 0; i--) {
+    const code = header.charCodeAt(i);
+    if (code === 0x20) {
+      if (start === end) start = end = i;
+    } else if (code === 0x2c) {
+      if (start !== end) list.push(header.substring(start, end));
+      start = end = i;
+    } else {
+      start = i;
     }
   }
-  return req.socket?.remoteAddress || "unknown";
+  if (start !== end) list.push(header.substring(start, end));
+  return list;
+}
+
+/**
+ * Resolves the client IP with the same semantics as Express `req.ip` under
+ * `app.set("trust proxy", hops)` (proxy-addr with a numeric hop count):
+ * addresses = [socket peer, ...XFF right-to-left]; the result is addresses[hops], clamped to
+ * the furthest available entry. hops = 0 ignores X-Forwarded-For entirely. Addresses are
+ * returned verbatim (no ::ffff: stripping), matching how Express reports req.ip.
+ */
+export function extractWsClientIp(
+  req: http.IncomingMessage,
+  hops: number = getTrustProxyHops()
+): string {
+  const socketAddr = req.socket?.remoteAddress;
+  const trusted = Number.isInteger(hops) && hops > 0 ? hops : 0;
+  if (trusted === 0) return socketAddr || "unknown";
+  const rawXff = req.headers["x-forwarded-for"];
+  const xff = Array.isArray(rawXff) ? rawXff.join(", ") : rawXff || "";
+  const addrs: (string | undefined)[] = [socketAddr, ...parseXffRightToLeft(xff)];
+  return addrs[Math.min(trusted, addrs.length - 1)] || "unknown";
 }

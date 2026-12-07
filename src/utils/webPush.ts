@@ -1,43 +1,106 @@
-import {
-  createCipheriv,
-  createECDH,
-  createPrivateKey,
-  hkdfSync,
-  KeyObject,
-  randomBytes,
-  sign,
-} from 'crypto';
+import { createHash, createPrivateKey } from 'crypto';
 import dns from 'dns';
+import type { ClientRequest, IncomingMessage } from 'http';
+import https from 'https';
 import net from 'net';
+import webpush, { type Urgency } from 'web-push';
 import { Person } from '@/models/user';
 import { logger, serializeError } from '@/utils/logger';
 
 const pushLogger = logger.child({ component: 'webPush' });
 
-function isBlockedPushIp(ip: string): boolean {
-  const clean = ip.trim().toLowerCase().replace(/^::ffff:/, '');
+const PUSH_REQUEST_TIMEOUT_MS = 5000;
+
+/** Special-purpose / non-globally-routable IPv4 ranges (RFC 6890 et al.). */
+const BLOCKED_V4_CIDRS: [string, number][] = [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.0.2.0', 24],
+  ['192.88.99.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['198.51.100.0', 24],
+  ['203.0.113.0', 24],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+  ['255.255.255.255', 32],
+];
+
+/**
+ * Special-purpose IPv6 ranges. Every translation/tunnel prefix that can embed an IPv4
+ * address (v4-compatible, NAT64, 6to4, Teredo) is blocked outright; IPv4-mapped
+ * (::ffff:0:0/96) is unwrapped and re-checked against the IPv4 list instead.
+ */
+const BLOCKED_V6_CIDRS: [string, number][] = [
+  ['::', 128],
+  ['::1', 128],
+  ['::', 96], // IPv4-compatible (deprecated)
+  ['64:ff9b::', 96], // NAT64 well-known prefix
+  ['64:ff9b:1::', 48], // NAT64 local-use
+  ['100::', 64], // discard-only
+  ['2001::', 32], // Teredo
+  ['2001:db8::', 32], // documentation
+  ['2002::', 16], // 6to4
+  ['fc00::', 7], // ULA
+  ['fe80::', 10], // link-local
+  ['fec0::', 10], // site-local (deprecated)
+  ['ff00::', 8], // multicast
+];
+
+const blockedV4 = new net.BlockList();
+for (const [addr, prefix] of BLOCKED_V4_CIDRS) blockedV4.addSubnet(addr, prefix, 'ipv4');
+const blockedV6 = new net.BlockList();
+for (const [addr, prefix] of BLOCKED_V6_CIDRS) blockedV6.addSubnet(addr, prefix, 'ipv6');
+const globalUnicastV6 = new net.BlockList();
+globalUnicastV6.addSubnet('2000::', 3, 'ipv6');
+
+/** Expands an IPv6 literal (optionally with an embedded dotted quad) into 8 hextets. */
+function expandIPv6(ip: string): number[] | null {
+  let s = ip;
+  const dotted = s.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (dotted) {
+    if (net.isIPv4(dotted[1]) === false) return null;
+    const o = dotted[1].split('.').map(Number);
+    s = `${s.slice(0, -dotted[1].length)}${((o[0] << 8) | o[1]).toString(16)}:${((o[2] << 8) | o[3]).toString(16)}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...tail];
+  const out = groups.map((g) => (/^[0-9a-f]{1,4}$/i.test(g) ? parseInt(g, 16) : NaN));
+  return out.length === 8 && out.every((n) => !Number.isNaN(n)) ? out : null;
+}
+
+/**
+ * True when `ip` is not a publicly routable unicast address (fails closed on anything
+ * unparsable). Exported for tests.
+ */
+export function isBlockedPushIp(ip: string): boolean {
+  const clean = String(ip).trim().toLowerCase().replace(/%.*$/, '');
   const version = net.isIP(clean);
   if (version === 4) {
-    const parts = clean.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a === 169 && b === 254) return true; // link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && (b === 168 || b === 0)) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true; // benchmark
-    if (a >= 224) return true; // multicast / reserved
-    return false;
+    return blockedV4.check(clean, 'ipv4');
   }
   if (version === 6) {
-    if (clean === '::' || clean === '::1') return true;
-    if (clean.startsWith('fc') || clean.startsWith('fd')) return true; // ULA
-    if (clean.startsWith('fe8') || clean.startsWith('fe9') || clean.startsWith('fea') || clean.startsWith('feb')) {
-      return true; // fe80::/10 link-local
+    const h = expandIPv6(clean);
+    if (!h) return true;
+    // ::ffff:a.b.c.d (IPv4-mapped) → judge by the embedded IPv4 address.
+    if (h.slice(0, 5).every((x) => x === 0) && h[5] === 0xffff) {
+      const v4 = `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
+      return blockedV4.check(v4, 'ipv4');
     }
-    if (clean.startsWith('ff')) return true; // multicast
-    return false;
+    const canonical = h.map((x) => x.toString(16)).join(':');
+    if (blockedV6.check(canonical, 'ipv6')) return true;
+    // Defense in depth: only 2000::/3 is allocated global unicast.
+    return !globalUnicastV6.check(canonical, 'ipv6');
   }
   return true;
 }
@@ -66,20 +129,57 @@ export function isValidPushEndpointUrl(raw: string): boolean {
   }
 }
 
-async function assertPushEndpointResolvesPublicly(endpoint: string): Promise<void> {
+/** Network primitives used by the push transport; replaceable in tests. */
+export const pushNetDeps = {
+  lookup: (hostname: string): Promise<{ address: string; family: number }[]> =>
+    dns.promises.lookup(hostname, { all: true, verbatim: true }),
+  request: https.request as (
+    options: https.RequestOptions,
+    callback: (res: IncomingMessage) => void
+  ) => ClientRequest,
+};
+
+/**
+ * Resolves the push host exactly once and returns a validated address to pin the
+ * connection to. Rejects if ANY resolved address is non-public, so a rebinding/split
+ * DNS answer cannot smuggle an internal target in alongside a public one.
+ */
+export async function resolvePinnedPushAddress(
+  endpoint: string
+): Promise<{ url: URL; address: string; family: 4 | 6 }> {
   if (!isValidPushEndpointUrl(endpoint)) {
     throw new Error('Blocked unsafe push endpoint URL.');
   }
-  const hostname = new URL(endpoint).hostname;
-  const records = await dns.promises.lookup(hostname, { all: true });
-  if (!records || records.length === 0) {
+  const url = new URL(endpoint);
+  const records = await pushNetDeps.lookup(url.hostname);
+  if (!Array.isArray(records) || records.length === 0) {
     throw new Error('Push endpoint DNS resolution failed.');
   }
   for (const r of records) {
-    if (isBlockedPushIp(r.address)) {
+    if (!r || typeof r.address !== 'string' || isBlockedPushIp(r.address)) {
       throw new Error('Push endpoint resolves to a non-public network address.');
     }
   }
+  const pinned = records[0];
+  return { url, address: pinned.address, family: net.isIP(pinned.address) === 6 ? 6 : 4 };
+}
+
+function withDeadline<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error('Push request timed out.'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error('Push request timed out.'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(e);
+      }
+    );
+  });
 }
 
 export interface VapidConfig {
@@ -110,15 +210,49 @@ export const webPushTransport = {
     endpoint: string,
     requestInit: { headers: Record<string, string>; body: Uint8Array }
   ): Promise<{ status: number }> => {
-    await assertPushEndpointResolvesPublicly(endpoint);
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: requestInit.headers,
-      body: Buffer.from(requestInit.body),
-      redirect: 'error',
-      signal: AbortSignal.timeout(5000),
+    const signal = AbortSignal.timeout(PUSH_REQUEST_TIMEOUT_MS);
+    const { url, address, family } = await withDeadline(
+      resolvePinnedPushAddress(endpoint),
+      signal
+    );
+    const body = Buffer.from(requestInit.body);
+    return new Promise<{ status: number }>((resolve, reject) => {
+      const req = pushNetDeps.request(
+        {
+          protocol: 'https:',
+          // Hostname (not the IP) drives the Host header, TLS SNI and certificate checks;
+          // the custom lookup pins the TCP connection to the already-validated address so
+          // no second DNS resolution can happen.
+          hostname: url.hostname,
+          servername: url.hostname,
+          port: 443,
+          path: `${url.pathname}${url.search}`,
+          method: 'POST',
+          headers: { ...requestInit.headers, 'Content-Length': String(body.length) },
+          agent: false,
+          signal,
+          lookup: ((_host: string, opts: any, cb: any) => {
+            const done = typeof opts === 'function' ? opts : cb;
+            if (opts && typeof opts === 'object' && opts.all) {
+              done(null, [{ address, family }]);
+            } else {
+              done(null, address, family);
+            }
+          }) as any,
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          res.resume(); // discard body; we only need the status
+          if (status >= 300 && status < 400) {
+            reject(new Error('Push endpoint redirect blocked.'));
+            return;
+          }
+          resolve({ status });
+        }
+      );
+      req.on('error', reject);
+      req.end(body);
     });
-    return { status: res.status };
   },
 };
 
@@ -157,6 +291,28 @@ export function getPublicVapidInfo(): { enabled: boolean; publicKey: string | nu
   };
 }
 
+export interface ExpenseConfirmPushPayload {
+  kind: 'expense_confirm';
+  groupId: string;
+  title: 'Splitr';
+  body: 'Someone added an expense listing you as payer — confirm it in Splitr';
+  url: string;
+}
+
+/**
+ * Privacy-safe push asking a named payer to confirm a pending expense (no amounts, names or PII).
+ */
+export function buildExpenseConfirmPushPayload(groupId: string): ExpenseConfirmPushPayload {
+  const cleanGroupId = String(groupId);
+  return {
+    kind: 'expense_confirm',
+    groupId: cleanGroupId,
+    title: 'Splitr',
+    body: 'Someone added an expense listing you as payer — confirm it in Splitr',
+    url: `/?group=${cleanGroupId}`,
+  };
+}
+
 /**
  * Builds a strictly privacy-safe Web Push payload containing zero amounts, emails, or PII.
  */
@@ -171,110 +327,163 @@ export function buildNudgePushPayload(groupId: string): NudgePushPayload {
   };
 }
 
-function loadVapidPrivateKey(publicKey: string, privateKey: string): KeyObject {
-  if (privateKey.includes('BEGIN')) {
-    return createPrivateKey(privateKey);
-  }
+export interface SettlementPendingPushPayload {
+  kind: 'settlement_pending';
+  groupId: string;
+  title: 'Splitr';
+  body: 'A payment to you is waiting for your confirmation';
+  tag: string;
+  url: string;
+}
+
+/**
+ * Privacy-safe payload telling a creditor that a debtor recorded a payment to them.
+ * Like the nudge payload it carries zero amounts, names, emails, or other PII.
+ */
+export function buildSettlementPendingPushPayload(groupId: string): SettlementPendingPushPayload {
+  const cleanGroupId = String(groupId);
+  return {
+    kind: 'settlement_pending',
+    groupId: cleanGroupId,
+    title: 'Splitr',
+    body: 'A payment to you is waiting for your confirmation',
+    tag: `splitr-settlement-${cleanGroupId}`,
+    url: `/?group=${cleanGroupId}`,
+  };
+}
+
+export interface MemberRecoveryIssuedPushPayload {
+  kind: 'member_recovery_issued';
+  groupId: string;
+  title: 'Splitr';
+  body: 'A recovery link was created for your account. If you did not request it, review your devices.';
+  tag: string;
+  url: string;
+}
+
+/**
+ * Security alert sent when a group owner issues a device-recovery link for this member.
+ * Fixed text only: no owner name, group name, email or token ever goes into the push.
+ */
+export function buildMemberRecoveryIssuedPushPayload(
+  groupId: string
+): MemberRecoveryIssuedPushPayload {
+  const cleanGroupId = String(groupId);
+  return {
+    kind: 'member_recovery_issued',
+    groupId: cleanGroupId,
+    title: 'Splitr',
+    body: 'A recovery link was created for your account. If you did not request it, review your devices.',
+    tag: `splitr-recovery-${cleanGroupId}`,
+    url: '/',
+  };
+}
+
+/**
+ * web-push wants the raw base64url key pair. The raw form is used as-is; for
+ * deployments that configured a PEM private key, the raw P-256 scalar is derived.
+ * Memoised per configured key pair so a fan-out doesn't re-parse keys per device.
+ */
+let resolvedVapidKeysCache: {
+  input: string;
+  keys: { publicKey: string; privateKey: string };
+} | null = null;
+
+export function resolveVapidKeys(
+  publicKey: string,
+  privateKey: string
+): { publicKey: string; privateKey: string } {
+  const input = `${publicKey}\n${privateKey}`;
+  if (resolvedVapidKeysCache?.input === input) return resolvedVapidKeysCache.keys;
+
   const pubBuf = toBase64UrlBuffer(publicKey);
   if (pubBuf.length !== 65 || pubBuf[0] !== 0x04) {
     throw new Error('Invalid VAPID_PUBLIC_KEY format.');
   }
-  const privBuf = toBase64UrlBuffer(privateKey);
-  if (privBuf.length !== 32) {
+  let raw: Buffer;
+  if (privateKey.includes('BEGIN')) {
+    const jwk = createPrivateKey(privateKey).export({ format: 'jwk' });
+    if (jwk.crv !== 'P-256' || typeof jwk.d !== 'string') {
+      throw new Error('VAPID_PRIVATE_KEY must be a P-256 (prime256v1) key.');
+    }
+    raw = Buffer.from(jwk.d, 'base64url');
+  } else {
+    raw = toBase64UrlBuffer(privateKey);
+  }
+  if (raw.length !== 32) {
     throw new Error('Invalid VAPID_PRIVATE_KEY format.');
   }
-  return createPrivateKey({
-    key: {
-      kty: 'EC',
-      crv: 'P-256',
-      x: pubBuf.subarray(1, 33).toString('base64url'),
-      y: pubBuf.subarray(33, 65).toString('base64url'),
-      d: privBuf.toString('base64url'),
-    },
-    format: 'jwk',
-  });
+  const keys = {
+    publicKey: pubBuf.toString('base64url'),
+    privateKey: raw.toString('base64url'),
+  };
+  resolvedVapidKeysCache = { input, keys };
+  return keys;
 }
 
-export function createVapidAuthHeader(
-  endpoint: string,
-  config: { publicKey: string; privateKey: string; subject: string },
-  ttlSeconds = 12 * 3600
-): string {
-  const audience = new URL(endpoint).origin;
-  const headerB64 = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'ES256' }), 'utf8').toString(
-    'base64url'
-  );
-  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
-  const payloadB64 = Buffer.from(
-    JSON.stringify({ aud: audience, exp, sub: config.subject }),
-    'utf8'
-  ).toString('base64url');
-  const signingInput = `${headerB64}.${payloadB64}`;
-  const keyObj = loadVapidPrivateKey(config.publicKey, config.privateKey);
-  const sigB64 = sign('sha256', Buffer.from(signingInput, 'utf8'), {
-    key: keyObj,
-    dsaEncoding: 'ieee-p1363',
-  }).toString('base64url');
+export type PushKind = 'nudge' | 'settlement_pending' | 'expense_confirm' | 'member_recovery_issued';
 
-  return `vapid t=${signingInput}.${sigB64}, k=${config.publicKey}`;
+/**
+ * Push-service collapse key: an undelivered message for the same kind+group is
+ * replaced instead of piling up while the device is offline. Hashed so no ids
+ * leak to the push service; web-push requires <= 32 base64url characters.
+ */
+export function pushTopicFor(kind: PushKind, groupId: string): string {
+  return createHash('sha256').update(`${kind}:${groupId}`).digest('base64url').slice(0, 32);
 }
 
-export function encryptWebPushPayload(
+/**
+ * Builds the encrypted (aes128gcm) body and VAPID-signed headers using the
+ * `web-push` library. Only request construction is delegated: the HTTP send
+ * stays on {@link webPushTransport}, which pins DNS and blocks SSRF targets.
+ */
+export function buildWebPushRequest(
   subscription: WebPushSubscriptionInput,
-  plaintext: string | Buffer
-): Buffer {
-  const uaPublic = toBase64UrlBuffer(subscription.keys.p256dh);
-  if (uaPublic.length !== 65 || uaPublic[0] !== 0x04) {
-    throw new Error('Invalid push subscription p256dh key.');
-  }
-  const authSecret = toBase64UrlBuffer(subscription.keys.auth);
-  if (authSecret.length !== 16) {
-    throw new Error('Invalid push subscription auth secret.');
-  }
-
-  const ecdh = createECDH('prime256v1');
-  const asPublic = ecdh.generateKeys();
-  const ecdhSecret = ecdh.computeSecret(uaPublic);
-  const salt = randomBytes(16);
-
-  const keyInfo = Buffer.concat([
-    Buffer.from('WebPush: info\0', 'utf8'),
-    uaPublic,
-    asPublic,
-  ]);
-  const ikm = Buffer.from(hkdfSync('sha256', ecdhSecret, authSecret, keyInfo, 32));
-  const cek = Buffer.from(
-    hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), 16)
+  payload: string,
+  config: { publicKey: string; privateKey: string; subject: string },
+  options: { ttlSeconds?: number; urgency?: Urgency; topic?: string } = {}
+): { headers: Record<string, string>; body: Uint8Array } {
+  const details = webpush.generateRequestDetails(
+    { endpoint: subscription.endpoint, keys: subscription.keys },
+    payload,
+    {
+      vapidDetails: {
+        subject: config.subject,
+        ...resolveVapidKeys(config.publicKey, config.privateKey),
+      },
+      TTL: options.ttlSeconds ?? 86400,
+      urgency: options.urgency ?? 'normal',
+      contentEncoding: 'aes128gcm',
+      ...(options.topic ? { topic: options.topic } : {}),
+    }
   );
-  const nonce = Buffer.from(
-    hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0', 'utf8'), 12)
-  );
-
-  const plaintextBuf = typeof plaintext === 'string' ? Buffer.from(plaintext, 'utf8') : plaintext;
-  const padded = Buffer.concat([plaintextBuf, Buffer.from([0x02])]);
-
-  const cipher = createCipheriv('aes-128-gcm', cek, nonce);
-  const encrypted = Buffer.concat([cipher.update(padded), cipher.final(), cipher.getAuthTag()]);
-
-  const header = Buffer.alloc(16 + 4 + 1 + asPublic.length);
-  salt.copy(header, 0);
-  header.writeUInt32BE(4096, 16);
-  header.writeUInt8(asPublic.length, 20);
-  asPublic.copy(header, 21);
-
-  return Buffer.concat([header, encrypted]);
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(details.headers ?? {})) {
+    if (value !== undefined && value !== null) headers[name] = String(value);
+  }
+  return { headers, body: details.body ? new Uint8Array(details.body) : new Uint8Array() };
 }
 
 export async function sendPushToPerson(
   personId: string,
-  payload: Pick<NudgePushPayload, 'groupId'>
+  payload: Pick<NudgePushPayload, 'groupId'> & {
+    kind?: 'nudge' | 'settlement_pending' | 'expense_confirm' | 'member_recovery_issued';
+  }
 ): Promise<{ enabled: boolean; sent: number; pruned: number }> {
   const cfg = getVapidConfig();
   if (!cfg.enabled || !cfg.publicKey || !cfg.privateKey) {
     return { enabled: false, sent: 0, pruned: 0 };
   }
 
-  const safePayload = buildNudgePushPayload(payload.groupId);
+  // Always rebuild from a fixed template so callers can never leak amounts/PII into a push.
+  const safePayload =
+    payload.kind === 'settlement_pending'
+      ? buildSettlementPendingPushPayload(payload.groupId)
+      : payload.kind === 'expense_confirm'
+        ? buildExpenseConfirmPushPayload(payload.groupId)
+        : payload.kind === 'member_recovery_issued'
+          ? buildMemberRecoveryIssuedPushPayload(payload.groupId)
+          : buildNudgePushPayload(payload.groupId);
   const person = await Person.findById(personId).select('+pushSubscriptions').lean();
   const subs = Array.isArray(person?.pushSubscriptions) ? person.pushSubscriptions : [];
   if (subs.length === 0) {
@@ -288,22 +497,19 @@ export async function sendPushToPerson(
   for (const sub of subs) {
     if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) continue;
     try {
-      const authHeader = createVapidAuthHeader(sub.endpoint, {
-        publicKey: cfg.publicKey,
-        privateKey: cfg.privateKey,
-        subject: cfg.subject,
-      });
-      const body = encryptWebPushPayload(sub, serializedPayload);
-      const result = await webPushTransport.send(sub.endpoint, {
-        headers: {
-          Authorization: authHeader,
-          'Content-Encoding': 'aes128gcm',
-          'Content-Type': 'application/octet-stream',
-          TTL: '86400',
-          Urgency: 'normal',
-        },
-        body,
-      });
+      const request = buildWebPushRequest(
+        { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } },
+        serializedPayload,
+        { publicKey: cfg.publicKey, privateKey: cfg.privateKey, subject: cfg.subject },
+        {
+          ttlSeconds: 86400,
+          // Security alerts should wake the device; everything else can wait for
+          // the push service's normal (battery-friendly) delivery.
+          urgency: safePayload.kind === 'member_recovery_issued' ? 'high' : 'normal',
+          topic: pushTopicFor(safePayload.kind, safePayload.groupId),
+        }
+      );
+      const result = await webPushTransport.send(sub.endpoint, request);
 
       if (result.status === 404 || result.status === 410) {
         expiredEndpoints.push(sub.endpoint);

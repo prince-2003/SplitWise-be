@@ -11,6 +11,7 @@ import {
   ensureDirectGroupHandler,
   getGroupHandler,
   getInviteSecretHandler,
+  inviteMemberHandler,
   joinGroupHandler,
   kickMemberHandler,
   leaveGroupHandler,
@@ -106,14 +107,17 @@ groupRouter.post(
   claimMemberTokenHandler
 );
 
-// Signed self-rename: only the member who proves ownership via ECDSA signature can rename themselves
+// Signed self-rename: only the member who proves ownership via ECDSA signature can rename themselves.
+// Person.name is global (shared by every group), so group-only keys (trustedForAccount: false —
+// e.g. claim-link or owner-recovered keys) must not be able to change it.
 groupRouter.patch(
   '/:groupId/me',
   validateObjectIdParams('groupId'),
   authenticateGroupDevice,
   requireGroupMember,
-  enforceIdempotency,
+  requireTrustedDevice,
   validateBody(renameMeSchema),
+  enforceIdempotency,
   updateMyNameHandler
 );
 
@@ -181,6 +185,16 @@ groupRouter.post(
   requireGroupOwner,
   enforceIdempotency,
   recoverMemberDeviceHandler
+);
+
+// Any member can re-issue a fresh one-time claim link for a teammate who has not claimed yet
+groupRouter.post(
+  '/:groupId/members/:personId/invite',
+  validateObjectIdParams('groupId', 'personId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
+  inviteMemberHandler
 );
 
 // Group Owner Kick: remove a settled member from the group

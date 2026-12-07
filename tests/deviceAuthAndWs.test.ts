@@ -5,6 +5,7 @@ import mongoose from 'mongoose';
 import WebSocket from 'ws';
 import {
   authorizeKeyAcrossAllGroups,
+  cancelAccountLinks,
   completeAccountLink,
   createAccountLink,
   getDeviceApprovalStatus,
@@ -118,6 +119,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     const alreadyRegRes = await requestDeviceApproval('a@example.com', kp.publicKeyJwk, 'Chrome');
     assert.equal(alreadyRegRes.requiresApproval, false);
     assert.equal(alreadyRegRes.hasRegisteredDevices, true);
+    assert.equal((alreadyRegRes as any).personId, personId);
 
     // User with Balance.publicKeys -> Balance.exists query checks publicKeys.0
     t.mock.method(Person, 'findOne', () => createQueryMock({ _id: personId, publicKeys: [] }));
@@ -164,13 +166,23 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       return null;
     });
 
-    // New request blocked when pendingCount >= MAX_PENDING_APPROVALS (5)
+    // pendingCount >= MAX_PENDING_APPROVALS (5) -> synthetic-looking response (no DB record, no
+    // distinguishable 400) so the cap cannot be used to confirm that the account exists
     t.mock.method(DeviceAuthRequest, 'findOne', async () => null);
     t.mock.method(DeviceAuthRequest, 'countDocuments', async () => 5);
-    await assert.rejects(
-      () => requestDeviceApproval('a@example.com', kp.publicKeyJwk, 'Another'),
-      /Too many pending sign-in requests/
-    );
+    const createsBeforeCap = dbApprovalCreates;
+    const capRes: any = await requestDeviceApproval('a@example.com', kp.publicKeyJwk, 'Another');
+    assert.equal(capRes.requiresApproval, true);
+    assert.equal(capRes.hasRegisteredDevices, true);
+    assert.match(capRes.requestId, /^[a-f0-9]{24}$/);
+    assert.match(capRes.code, /^\d{6}$/);
+    assert.ok(capRes.pollToken);
+    assert.deepEqual(Object.keys(capRes).sort(), Object.keys(unknownRes).sort());
+    assert.equal(dbApprovalCreates, createsBeforeCap);
+    t.mock.method(DeviceAuthRequest, 'findById', () => createQueryMock(null));
+    assert.deepEqual(await getDeviceApprovalStatus(capRes.requestId, capRes.pollToken), {
+      status: 'pending',
+    });
     assert.equal(balanceExistsCalled, false);
 
     // New request succeeds when pendingCount < 5
@@ -184,6 +196,46 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     assert.equal(freshRes.requiresApproval, true);
     assert.match(freshRes.code!, /^\d{6}$/);
     assert.ok(freshRes.pollToken);
+  });
+
+  it('requestDeviceApproval applies the same per-email 429 to unknown and real accounts (keyed on the email hash)', async (t) => {
+    const kp = generateTestKeyPair();
+    const personId = newObjectId();
+    const { getCoordinationAdapter } = await import('@/utils/coordination');
+    const windowKeys: string[] = [];
+    let count = 0;
+    t.mock.method(getCoordinationAdapter(), 'incrementWindow', async (key: string) => {
+      windowKeys.push(key);
+      count += 1;
+      return count;
+    });
+
+    // Unknown email: 10 synthetic responses, then 429 — before any account lookup
+    let lookups = 0;
+    t.mock.method(Person, 'findOne', () => {
+      lookups += 1;
+      return createQueryMock(null);
+    });
+    for (let i = 0; i < 10; i++) {
+      const res: any = await requestDeviceApproval(' Ghost@Example.com ', kp.publicKeyJwk);
+      assert.equal(res.requiresApproval, true);
+    }
+    let unknownErr: any;
+    await requestDeviceApproval('ghost@example.com', kp.publicKeyJwk).catch((e) => (unknownErr = e));
+    assert.equal(unknownErr?.statusCode, 429);
+    assert.equal(lookups, 10, 'rate limit must short-circuit before the account lookup');
+    assert.ok(windowKeys.every((k) => k === `otp-req:${sha256Hex('ghost@example.com')}`));
+    assert.ok(windowKeys.every((k) => !k.includes('ghost@')));
+
+    // Real account with a registered device: identical 429 status + message
+    count = 10;
+    t.mock.method(Person, 'findOne', () =>
+      createQueryMock({ _id: personId, publicKeys: [{ kid: 'other', jwk: kp.publicKeyJwk }] })
+    );
+    let realErr: any;
+    await requestDeviceApproval('real@example.com', kp.publicKeyJwk).catch((e) => (realErr = e));
+    assert.equal(realErr?.statusCode, 429);
+    assert.equal(realErr?.message, unknownErr?.message);
   });
 
   it('getDeviceApprovalStatus accepts previousPollTokenHash, applies 60s retry grace window, and handles 403/expired', async (t) => {
@@ -281,6 +333,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       async save() {},
     };
     t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
+    t.mock.method(DeviceAuthRequest, 'findOne', () => createQueryMock({ ...pendingDoc, code: '123456' }));
     t.mock.method(DeviceAuthRequest, 'findOneAndUpdate', async () => {
       claimCount += 1;
       return claimCount === 1 ? pendingDoc : null;
@@ -296,17 +349,17 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     t.mock.method(Balance, 'bulkWrite', async () => ({}));
     t.mock.method(IdempotencyRecord, 'updateOne', async () => ({}));
 
-    const req1 = createMockReq({ params: { requestId: reqId, groupId }, body: { action: 'approve' } });
+    const req1 = createMockReq({ params: { requestId: reqId, groupId }, body: { action: 'approve', code: '123456' } });
     const res1 = createMockRes();
     res1.locals.verifiedPersonId = personId;
     const req2 = createMockReq({ params: { requestId: reqId, groupId }, body: { action: 'deny' } });
     const res2 = createMockRes();
     res2.locals.verifiedPersonId = personId;
 
-    await Promise.all([
-      respondToDeviceApprovalHandler(req1, res1 as any),
-      respondToDeviceApprovalHandler(req2, res2 as any),
-    ]);
+    // Approve verifies the code (one extra async read) before claiming, so start it first
+    const approving = respondToDeviceApprovalHandler(req1, res1 as any);
+    await new Promise((r) => setImmediate(r));
+    await Promise.all([approving, respondToDeviceApprovalHandler(req2, res2 as any)]);
 
     assert.equal(res1.statusCode, 200);
     assert.equal(res1.body.status, 'approved');
@@ -325,7 +378,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       revertedStatus = update.$set.status;
       return {};
     });
-    await assert.rejects(() => respondToDeviceApproval(reqId, personId, 'approve'));
+    await assert.rejects(() => respondToDeviceApproval(reqId, personId, 'approve', undefined, '123456'));
     assert.equal(revertedStatus, 'pending');
   });
 
@@ -551,13 +604,31 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     assert.equal(tokenConsumed, false);
     const personId = newObjectId();
     let stored: any;
+    const calls: string[] = [];
+    let cancelFilter: any;
+    let cancelUpdate: any;
+    t.mock.method(DeviceAuthRequest, 'updateMany', async (filter: any, update: any) => {
+      calls.push('cancel');
+      cancelFilter = filter;
+      cancelUpdate = update;
+      return { modifiedCount: 1 } as any;
+    });
     t.mock.method(DeviceAuthRequest, 'create', async (doc: any) => {
+      calls.push('create');
       stored = doc;
       return { _id: newObjectId(), ...doc };
     });
     const { accountLinkToken } = await createAccountLink(personId);
     assert.equal(stored.kind, 'account_link');
     assert.equal(stored.tokenHash, sha256Hex(accountLinkToken));
+    // Older still-usable links are cancelled BEFORE the new one is issued
+    assert.deepEqual(calls, ['cancel', 'create']);
+    assert.deepEqual(cancelFilter, { person: personId, kind: 'account_link', status: 'pending' });
+    assert.deepEqual(cancelUpdate, { $set: { status: 'cancelled' } });
+
+    // Explicit cancel (pairing screen closed) reports how many were killed
+    const res = await cancelAccountLinks(personId);
+    assert.deepEqual(res, { cancelled: 1 });
   });
 
   it('authorizeKeyAcrossAllGroups and revokeAccountDevice roll back all writes and suppress WS events on tx abort', async (t) => {

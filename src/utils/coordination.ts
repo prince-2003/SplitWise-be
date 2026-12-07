@@ -153,25 +153,43 @@ function tryParseResp(buf: Buffer, offset = 0): RespParseResult | null {
   return null;
 }
 
+export const DEFAULT_REDIS_COMMAND_TIMEOUT_MS = 2000;
+
+/** `REDIS_COMMAND_TIMEOUT_MS` (default 2000, clamped to 50..60000). Also bounds connect+AUTH. */
+export function getRedisCommandTimeoutMs(): number {
+  const raw = Number(process.env.REDIS_COMMAND_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_REDIS_COMMAND_TIMEOUT_MS;
+  return Math.min(60_000, Math.max(50, Math.floor(raw)));
+}
+
+interface PendingReply {
+  resolve: (v: any) => void;
+  reject: (e: Error) => void;
+  timer: NodeJS.Timeout | null;
+}
+
 export class MinimalRedisConnection {
   private socket: net.Socket | tls.TLSSocket | null = null;
   private buffer: Buffer = Buffer.alloc(0);
-  private pending: { resolve: (v: any) => void; reject: (e: Error) => void }[] = [];
+  private pending: PendingReply[] = [];
   private connectPromise: Promise<void> | null = null;
   private closed = false;
   private onPush?: (msg: any[]) => void;
   private onConnect?: () => Promise<void> | void;
   private onClose?: () => void;
+  private readonly commandTimeoutMs: number;
 
   constructor(
     private readonly urlStr: string,
     onPush?: (msg: any[]) => void,
     onConnect?: () => Promise<void> | void,
-    onClose?: () => void
+    onClose?: () => void,
+    options: { commandTimeoutMs?: number } = {}
   ) {
     this.onPush = onPush;
     this.onConnect = onConnect;
     this.onClose = onClose;
+    this.commandTimeoutMs = options.commandTimeoutMs ?? getRedisCommandTimeoutMs();
   }
 
   isConnected(): boolean {
@@ -180,6 +198,26 @@ export class MinimalRedisConnection {
 
   async connect(): Promise<void> {
     return this.ensureConnected();
+  }
+
+  /**
+   * Tears down `sock` if it is still the active socket: rejects every in-flight waiter (so a
+   * late reply can never be matched to the wrong command), destroys the socket and notifies
+   * onClose. The next command transparently reconnects. No-op for stale sockets.
+   */
+  private failConnection(sock: net.Socket | tls.TLSSocket, err: Error): void {
+    if (this.socket !== sock) return;
+    this.socket = null;
+    this.connectPromise = null;
+    this.buffer = Buffer.alloc(0);
+    const waiters = this.pending;
+    this.pending = [];
+    for (const w of waiters) {
+      if (w.timer) clearTimeout(w.timer);
+      w.reject(err);
+    }
+    sock.destroy();
+    this.onClose?.();
   }
 
   private async ensureConnected(): Promise<void> {
@@ -203,33 +241,27 @@ export class MinimalRedisConnection {
       this.buffer = Buffer.alloc(0);
       let settled = false;
 
-      const failAll = (err: Error) => {
-        while (this.pending.length > 0) {
-          this.pending.shift()?.reject(err);
-        }
-      };
-
-      sock.on('error', (err) => {
-        this.connectPromise = null;
-        failAll(err);
+      const fail = (err: Error) => {
+        clearTimeout(connectTimer);
         if (!settled) {
           settled = true;
           reject(err);
         }
-      });
+        this.failConnection(sock, err);
+      };
 
-      sock.on('close', () => {
-        this.connectPromise = null;
-        this.socket = null;
-        failAll(new Error('Redis socket closed'));
-        if (!settled) {
-          settled = true;
-          reject(new Error('Redis socket closed'));
-        }
-        this.onClose?.();
-      });
+      // Bounds TCP/TLS handshake + AUTH + onConnect so a black-holed Redis cannot hang callers.
+      const connectTimer = setTimeout(
+        () => fail(new Error('Redis connect timed out')),
+        this.commandTimeoutMs * 2
+      );
+      connectTimer.unref?.();
+
+      sock.on('error', (err) => fail(err));
+      sock.on('close', () => fail(new Error('Redis socket closed')));
 
       sock.on('data', (chunk: Buffer) => {
+        if (this.socket !== sock) return;
         this.buffer = Buffer.concat([this.buffer, chunk]);
         while (this.buffer.length > 0) {
           const res = tryParseResp(this.buffer, 0);
@@ -246,13 +278,14 @@ export class MinimalRedisConnection {
           }
           const waiter = this.pending.shift();
           if (waiter) {
+            if (waiter.timer) clearTimeout(waiter.timer);
             if (res.value instanceof Error) waiter.reject(res.value);
             else waiter.resolve(res.value);
           }
         }
       });
 
-      sock.once('connect', async () => {
+      sock.once(isTls ? 'secureConnect' : 'connect', async () => {
         try {
           if (password) {
             await this.rawSend(username ? ['AUTH', username, password] : ['AUTH', password]);
@@ -260,18 +293,17 @@ export class MinimalRedisConnection {
           if (this.onConnect) {
             await this.onConnect();
           }
+          if (this.socket !== sock) throw new Error('Redis socket closed');
+          clearTimeout(connectTimer);
           this.connectPromise = null;
           settled = true;
           resolve();
         } catch (err: any) {
-          this.connectPromise = null;
           coordLogger.error('coordination.redis.connect_failed', {
             error: serializeError(err),
           });
-          if (!settled) {
-            settled = true;
-            reject(err instanceof Error ? err : new Error('Redis connect failed'));
-          }
+          // Never leave a half-initialised (e.g. unauthenticated) socket in service.
+          fail(err instanceof Error ? err : new Error('Redis connect failed'));
         }
       });
     });
@@ -280,14 +312,36 @@ export class MinimalRedisConnection {
   }
 
   rawSend(args: (string | number)[]): Promise<any> {
-    return new Promise((resolve, reject) => {
-      if (!this.socket || this.socket.destroyed) {
-        reject(new Error('Redis socket not connected'));
-        return;
-      }
-      this.pending.push({ resolve, reject });
-      this.socket.write(encodeRespCommand(args));
-    });
+    return this.rawSendMany([args])[0];
+  }
+
+  /**
+   * Writes several commands in one synchronous write (so no other caller's command can be
+   * interleaved, e.g. inside MULTI/EXEC) and returns one promise per reply. Each reply is
+   * bounded by the command timeout; on timeout the whole connection is torn down.
+   */
+  rawSendMany(commands: (string | number)[][]): Promise<any>[] {
+    const sock = this.socket;
+    if (!sock || sock.destroyed) {
+      return commands.map(() => Promise.reject(new Error('Redis socket not connected')));
+    }
+    const promises = commands.map(
+      () =>
+        new Promise<any>((resolve, reject) => {
+          const waiter: PendingReply = { resolve, reject, timer: null };
+          waiter.timer = setTimeout(() => {
+            waiter.timer = null;
+            this.failConnection(
+              sock,
+              new Error(`Redis command timed out after ${this.commandTimeoutMs}ms`)
+            );
+          }, this.commandTimeoutMs);
+          waiter.timer.unref?.();
+          this.pending.push(waiter);
+        })
+    );
+    sock.write(Buffer.concat(commands.map((c) => encodeRespCommand(c))));
+    return promises;
   }
 
   async command(args: (string | number)[]): Promise<any> {
@@ -302,9 +356,33 @@ export class MinimalRedisConnection {
 
   async close(): Promise<void> {
     this.closed = true;
-    this.socket?.destroy();
-    this.socket = null;
+    if (this.socket) this.failConnection(this.socket, new Error('Redis connection closed'));
   }
+}
+
+/** Atomic fixed-window counter: INCR, and set the TTL whenever the key has none. */
+export const INCR_WINDOW_LUA =
+  "local c = redis.call('INCR', KEYS[1]) " +
+  "if c == 1 or redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end " +
+  'return c';
+
+const WARN_THROTTLE_MS = 10_000;
+const lastWarnAt = new Map<string, { at: number; suppressed: number }>();
+
+/** Logs a Redis degradation warning at most once per WARN_THROTTLE_MS per event name. */
+function warnThrottled(event: string, err: unknown, extra: Record<string, unknown> = {}): void {
+  const now = Date.now();
+  const entry = lastWarnAt.get(event);
+  if (entry && now - entry.at < WARN_THROTTLE_MS) {
+    entry.suppressed += 1;
+    return;
+  }
+  lastWarnAt.set(event, { at: now, suppressed: 0 });
+  coordLogger.warn(event, {
+    ...extra,
+    suppressedSinceLastLog: entry?.suppressed ?? 0,
+    error: serializeError(err),
+  });
 }
 
 class RedisCoordinationAdapter implements CoordinationAdapter {
@@ -364,9 +442,7 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
             this.reconnectTimer = null;
             if (this.closed || this.subs.size === 0) return;
             void this.subClient.connect().catch((err) => {
-              coordLogger.warn('coordination.redis.reconnect_failed', {
-                error: serializeError(err),
-              });
+              warnThrottled('coordination.redis.reconnect_failed', err);
             });
           }, 250);
           this.reconnectTimer.unref?.();
@@ -387,6 +463,12 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
     }
   }
 
+  /**
+   * Replay-nonce consumption FAILS CLOSED: if Redis is configured but unreachable/slow we
+   * cannot prove the nonce is unused across instances, so the nonce is treated as already
+   * consumed (callers reject the request). A per-instance memory fallback would let the same
+   * signed request be replayed once against every other instance.
+   */
   async consumeNonce(key: string, ttlMs: number): Promise<boolean> {
     try {
       const res = await this.cmdClient.command([
@@ -399,25 +481,33 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
       ]);
       return res === 'OK';
     } catch (err) {
-      coordLogger.warn('coordination.redis.consume_nonce_fallback', {
-        error: serializeError(err),
-      });
-      return this.fallback.consumeNonce(key, ttlMs);
+      warnThrottled('coordination.redis.consume_nonce_failed_closed', err);
+      return false;
     }
   }
 
+  /**
+   * Fixed-window counter. INCR + PEXPIRE run inside one Lua script, so they are atomic: a
+   * crash/timeout can never leave a counter without a TTL (which would lock an IP/email out
+   * forever). The `PTTL < 0` branch also self-heals keys left TTL-less by older versions.
+   * EVAL is available on every Redis >= 2.6 (incl. 6.x/7.x); unlike `PEXPIRE ... NX` it does
+   * not require Redis 7, and unlike MULTI it needs one round-trip and no transaction state.
+   * Fails OPEN to per-instance memory counters (availability over strictness).
+   */
   async incrementWindow(key: string, windowMs: number): Promise<number> {
     try {
-      const redisKey = `rl:${key}`;
-      const count = Number(await this.cmdClient.command(['INCR', redisKey]));
-      if (count === 1) {
-        await this.cmdClient.command(['PEXPIRE', redisKey, Math.max(1000, windowMs)]);
-      }
+      const res = await this.cmdClient.command([
+        'EVAL',
+        INCR_WINDOW_LUA,
+        1,
+        `rl:${key}`,
+        Math.max(1000, windowMs),
+      ]);
+      const count = Number(res);
+      if (!Number.isFinite(count)) throw new Error('Unexpected INCR window reply');
       return count;
     } catch (err) {
-      coordLogger.warn('coordination.redis.increment_window_fallback', {
-        error: serializeError(err),
-      });
+      warnThrottled('coordination.redis.increment_window_fallback', err);
       return this.fallback.incrementWindow(key, windowMs);
     }
   }
@@ -426,10 +516,7 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
     try {
       await this.cmdClient.command(['PUBLISH', channel, JSON.stringify(payload)]);
     } catch (err) {
-      coordLogger.warn('coordination.redis.publish_fallback', {
-        channel,
-        error: serializeError(err),
-      });
+      warnThrottled('coordination.redis.publish_fallback', err, { channel });
       await this.fallback.publish(channel, payload);
     }
   }
@@ -444,10 +531,7 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
     set.add(handler);
     if (isNewChannel) {
       void this.ensureSubChannel(channel).catch((err) => {
-        coordLogger.warn('coordination.redis.subscribe_failed', {
-          channel,
-          error: serializeError(err),
-        });
+        warnThrottled('coordination.redis.subscribe_failed', err, { channel });
       });
     }
     const unsubFallback = this.fallback.subscribe(channel, handler);

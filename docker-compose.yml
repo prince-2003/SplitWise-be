@@ -54,30 +54,76 @@ services:
       retries: 10
       start_period: 15s
 
+  redis:
+    image: redis:7-alpine
+    container_name: splitr-redis
+    restart: unless-stopped
+    init: true
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+    # Password comes from the environment (not argv-visible in compose files); AOF persistence on.
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - splitr_redis_data:/data
+    networks:
+      - splitr-internal
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   backend:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: splitr-backend
     restart: unless-stopped
+    # Dockerfile already runs tini as PID 1; no compose-level init needed.
     depends_on:
       mongo:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
+      NODE_ENV: production
       PORT: 3000
       MONGODB_URI: mongodb://${MONGO_APP_USER:-splitr_app}:${MONGO_APP_PASSWORD:?Set MONGO_APP_PASSWORD}@mongo:27017/${MONGO_DB:-splitwise}?replicaSet=rs0&authSource=${MONGO_DB:-splitwise}
-      CORS_ORIGINS: http://localhost,http://localhost:80,http://localhost:8080
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379
+      # nginx in the frontend container is exactly one proxy hop in front of the API.
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,http://localhost:80,http://localhost:8080}
+      WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-localhost}
+      WEBAUTHN_RP_NAME: ${WEBAUTHN_RP_NAME:-Splitr}
+      WEBAUTHN_ORIGINS: ${WEBAUTHN_ORIGINS:-http://localhost,http://localhost:80,http://localhost:8080}
+      # Optional web push: set both keys or neither (partial config fails startup validation).
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      # Required: HMAC pepper for backup recovery code hashes (>=32 chars, keep stable).
+      RECOVERY_CODE_PEPPER: ${RECOVERY_CODE_PEPPER:?Set RECOVERY_CODE_PEPPER (>=32 chars)}
     networks:
       - splitr-internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/readyz >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   frontend:
     build:
-      context: ../DevDynamics-fe
+      context: ../Splitr
       dockerfile: Dockerfile
       args:
+        # Same-origin API: nginx proxies /api/* (and /api/ws) to the backend.
         VITE_API_URL: /api
     container_name: splitr-frontend
     restart: unless-stopped
+    init: true
     depends_on:
       backend:
         condition: service_healthy
@@ -89,6 +135,8 @@ services:
 volumes:
   splitr_mongo_data:
     name: splitr_mongo_data
+  splitr_redis_data:
+    name: splitr_redis_data
 
 networks:
   splitr-internal:

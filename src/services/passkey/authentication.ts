@@ -148,7 +148,8 @@ export async function verifyPasskeyLogin(
       credentialId,
       error: serializeError(err),
     });
-    throw new UnauthorizedError(err?.message || 'Passkey authentication failed.');
+    // Never echo @simplewebauthn internals (origin/RP/challenge details) to the client.
+    throw new UnauthorizedError('Passkey verification failed.');
   }
 
   if (!verification.verified) {

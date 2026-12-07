@@ -9,6 +9,8 @@ export interface IBalance extends Document {
   publicKeys?: Record<string, any>[];
   /** One-time public claim token; cleared as soon as the member claims their seat. */
   claimToken?: string | null;
+  /** When the claimToken stops being accepted; null on legacy tokens (lazily stamped on first use). */
+  claimTokenExpiresAt?: Date | null;
   /** Short-lived one-time token for linking a second device (5-min TTL). */
   deviceLinkToken?: string | null;
   deviceLinkExpiresAt?: Date | null;
@@ -28,6 +30,7 @@ const balanceSchema = new Schema<IBalance>({
   },
   publicKeys: { type: [Schema.Types.Mixed], default: [] },
   claimToken: { type: String, default: null },
+  claimTokenExpiresAt: { type: Date, default: null },
   deviceLinkToken: { type: String, default: null },
   deviceLinkExpiresAt: { type: Date, default: null },
   deviceLinkTrusted: { type: Boolean, default: false },

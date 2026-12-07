@@ -10,13 +10,11 @@ import {
   archiveGroup,
   claimMemberToken,
   completeDeviceLink,
-  createDeviceLinkToken,
   createGroup,
   createMemberRecoveryToken,
   ensureDirectGroup,
   getGroupById,
   joinGroup,
-  kickMember,
   leaveGroup,
   listMyDevices,
   revokeMyDevice,
@@ -29,7 +27,6 @@ import {
   claimMemberTokenHandler,
   completeDeviceLinkHandler,
   createGroupHandler,
-  ensureDirectGroupHandler,
   joinGroupHandler,
   kickMemberHandler,
   recoverMemberDeviceHandler,
@@ -42,6 +39,8 @@ import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Person } from '@/models/user';
 import { IdempotencyRecord } from '@/models/idempotency';
+import { Settlement } from '@/models/settlement';
+import { Expense } from '@/models/expenses';
 import { initDeviceAuthWs } from '@/ws/deviceAuthWs';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import {
@@ -244,6 +243,36 @@ describe('services/group & controllers/group', () => {
     assert.equal('groupSecret' in safe, false);
   });
 
+  it('getGroupById flags each member as claimed (device key on Balance or account credentials) without leaking keys', async (t) => {
+    const groupId = newObjectId();
+    const keyed = newObjectId();
+    const account = newObjectId();
+    const pending = newObjectId();
+    t.mock.method(Group, 'findById', () =>
+      createQueryMock({
+        _id: groupId,
+        name: 'House',
+        members: [
+          { _id: keyed, name: 'Keyed' },
+          { _id: account, name: 'Account' },
+          { _id: pending, name: 'Pending' },
+        ],
+      })
+    );
+    const balanceFind = t.mock.method(Balance, 'find', () =>
+      createQueryMock([{ person: keyed, publicKeys: [{ kid: 'secret-kid' }] }])
+    );
+    const personFind = t.mock.method(Person, 'find', () => createQueryMock([{ _id: account }]));
+
+    const safe: any = await getGroupById(groupId);
+    const byName = Object.fromEntries(safe.members.map((m: any) => [m.name, m.claimed]));
+    assert.deepEqual(byName, { Keyed: true, Account: true, Pending: false });
+    // Batched: one Balance query + one Person query regardless of member count.
+    assert.equal(balanceFind.mock.callCount(), 1);
+    assert.equal(personFind.mock.callCount(), 1);
+    assert.equal(JSON.stringify(safe).includes('secret-kid'), false);
+  });
+
   it('addMember and issueOneTimeClaimToken handle new members, kicked member re-addition, and already-keyed members', async (t) => {
     const groupId = newObjectId();
     const aliceId = newObjectId();
@@ -256,6 +285,9 @@ describe('services/group & controllers/group', () => {
         members: [{ _id: aliceId, name: 'Alice', email: 'alice@example.com' }],
       })
     );
+    // Bob has no account-level credentials (no device keys, passkeys or recovery codes),
+    // so he remains eligible for a claimToken.
+    t.mock.method(Person, 'exists', () => createQueryMock(null));
 
     // Duplicate email rejected with 409 in controller
     const reqDup = createMockReq({
@@ -319,7 +351,9 @@ describe('services/group & controllers/group', () => {
     });
 
     // 1. Even for a user with 0 existing devices, claimMemberToken grants strictly group-only access (trustedForAccount: false)
-    t.mock.method(Balance, 'findOne', () => createQueryMock({ person: personId }));
+    t.mock.method(Balance, 'findOne', () =>
+      createQueryMock({ person: personId, claimTokenExpiresAt: new Date(Date.now() + 86_400_000) })
+    );
     t.mock.method(Person, 'findById', () =>
       createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', publicKeys: [] })
     );
@@ -427,10 +461,14 @@ describe('services/group & controllers/group', () => {
       return Array.isArray(docOrDocs) ? items : items[0];
     });
     t.mock.method(Person, 'findById', () => createQueryMock({ _id: joinerId, publicKeys: [] }));
+    // Pristine-person check: brand-new joiner has no balances, groups, or device-auth requests.
+    t.mock.method(Balance, 'exists', () => createQueryMock(null));
+    t.mock.method(Group, 'exists', () => createQueryMock(null));
+    t.mock.method(DeviceAuthRequest, 'exists', () => createQueryMock(null));
     let personKeysUpdated: any[] | null = null;
     t.mock.method(Person, 'updateOne', async (_f: any, u: any) => {
       personKeysUpdated = u.$set.publicKeys;
-      return {};
+      return { matchedCount: 1, modifiedCount: 1 };
     });
 
     const resOk = createMockRes();
@@ -462,6 +500,7 @@ describe('services/group & controllers/group', () => {
     t.mock.method(Balance, 'findOne', (filter: any) =>
       createQueryMock(filter?.['publicKeys.0'] ? { _id: newObjectId() } : null)
     );
+    t.mock.method(Balance, 'exists', () => createQueryMock({ _id: newObjectId() }));
     await joinGroup(groupId, {
       name: 'Bob',
       email: 'bob@example.com',
@@ -676,6 +715,9 @@ describe('services/group & controllers/group', () => {
     const targetId = newObjectId();
     const kp = generateTestKeyPair();
     const entry = { kid: kp.kid, label: 'Target', jwk: kp.publicKeyJwk, trustedForAccount: true };
+    // Departure cleanup of pending ledger items (no pending items in this scenario).
+    t.mock.method(Settlement, 'updateMany', async () => ({ matchedCount: 0, modifiedCount: 0 }));
+    t.mock.method(Expense, 'find', () => createQueryMock([]));
 
     const { messages, cleanup } = await connectAuthedWs(t, targetId, groupId, 'old-secret', kp, [entry]);
     try {
@@ -780,8 +822,9 @@ describe('services/group & controllers/group', () => {
     t.mock.method(Group, 'findByIdAndUpdate', () =>
       createQueryMock({ _id: groupId, groupSecret: 'rotated-uuid', members: [ownerId, memberId] })
     );
-    const newSecret = await rotateGroupInviteSecret(groupId, ownerId);
-    assert.equal(newSecret, 'rotated-uuid');
+    const rotated = await rotateGroupInviteSecret(groupId, ownerId);
+    assert.equal(rotated.groupSecret, 'rotated-uuid');
+    assert.ok(rotated.expiresAt.getTime() > Date.now());
     assert.deepEqual(invEvents[0], {
       ids: [ownerId, memberId],
       keys: [['group', groupId, 'invite']],
@@ -1241,7 +1284,8 @@ describe('services/group & controllers/group', () => {
       assert.ok(okJson.claimToken);
       assert.equal(groupCreateCount, 1);
 
-      // Replay with exact same nonce + payload returns cached 201 without calling Group.create again
+      // Replay with exact same nonce + payload: the response carried secrets (groupSecret/claimToken),
+      // which are never cached, so it is 409 replay_unavailable and Group.create is NOT called again.
       await waitFor(10);
       const replayRes = await fetch(`${baseUrl}/groups/direct`, {
         method: 'POST',
@@ -1254,10 +1298,10 @@ describe('services/group & controllers/group', () => {
         },
         body: okBody,
       });
-      assert.equal(replayRes.status, 201);
+      assert.equal(replayRes.status, 409);
       const replayJson: any = await replayRes.json();
-      assert.equal(replayJson.group._id, groupId);
-      assert.equal(replayJson.claimToken, okJson.claimToken);
+      assert.equal(replayJson.reason, 'replay_unavailable');
+      assert.equal(JSON.stringify(replayJson).includes(okJson.claimToken), false);
       assert.equal(groupCreateCount, 1);
 
       // Reusing same nonce with a different friendId -> 409
@@ -1604,7 +1648,7 @@ describe('services/group & controllers/group', () => {
       const ownerLeaveJson: any = await resOwnerLeave.json();
       assert.match(ownerLeaveJson.message, /Transfer ownership before leaving, or archive the group/);
 
-      await assert.rejects(() => leaveGroup(directGroupId, bobId), /Direct friend groups/);
+      await assert.rejects(() => leaveGroup(directGroupId, bobId), /1:1 ledgers/);
 
       const nBobLeaveFail = `nblf-${newObjectId()}`;
       const tsBobLeaveFail = String(Date.now());

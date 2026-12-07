@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import mongoose from 'mongoose';
 import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Expense } from '@/models/expenses';
@@ -8,7 +9,9 @@ import { Settlement } from '@/models/settlement';
 import { Person, IPerson } from '@/models/user';
 import { listAccountDevices } from '@/services/deviceAuth/devices';
 import { sanitizePasskeySummary } from '@/services/passkey/config';
+import { buildDeletedEmail, isDeletedAccountEmail } from '@/utils/accountConstants';
 import { runInTransaction } from '@/utils/db';
+import { newGroupInviteExpiry } from '@/utils/inviteExpiry';
 import { BadRequestError, ConflictError, NotFoundError } from '@/utils/errors';
 import { parsePublicKeyJwk } from '@/utils/deviceKeys';
 import { logger } from '@/utils/logger';
@@ -21,6 +24,26 @@ import {
 } from '@/ws/deviceAuthWs';
 
 const userLogger = logger.child({ component: 'user' });
+
+/**
+ * Picks the new owner after the current owner's account is deleted: the longest-standing
+ * remaining member, i.e. the earliest entry in `group.members` (append-ordered on join) whose
+ * account has not itself been deleted. `remainingMemberIds` must already exclude the deleting person.
+ */
+const pickLongestStandingSuccessorOwner = async (
+  remainingMemberIds: string[],
+  session: mongoose.ClientSession
+): Promise<string | null> => {
+  if (remainingMemberIds.length === 0) return null;
+  const people = await Person.find({ _id: { $in: remainingMemberIds } })
+    .select('email')
+    .session(session)
+    .lean();
+  const deleted = new Set(
+    people.filter((p: any) => isDeletedAccountEmail(p.email)).map((p: any) => String(p._id))
+  );
+  return remainingMemberIds.find((id) => !deleted.has(id)) ?? null;
+};
 
 export interface CreatePersonInput {
   name: string;
@@ -179,12 +202,15 @@ export const getMyGroups = async (personId: string, opts?: PaginationOptions) =>
   return { items, nextCursor, hasMore };
 };
 
+/** Public shape returned by a self-rename. Deliberately excludes every account-level field. */
+export type RenamedPerson = { _id: string; name: string };
+
 export const updatePersonName = async (
   personId: string,
   name: string,
   _groupId?: string,
   actor?: QueryInvalidationActor
-): Promise<IPerson | null> => {
+): Promise<RenamedPerson | null> => {
   const trimmed = name.trim();
   const lower = trimmed.toLowerCase();
 
@@ -207,8 +233,15 @@ export const updatePersonName = async (
     }
   }
 
-  const updated = await Person.findByIdAndUpdate(personId, { name: trimmed }, { new: true });
-  if (!updated) return null;
+  const doc = await Person.findByIdAndUpdate(
+    personId,
+    { name: trimmed },
+    { new: true, projection: { _id: 1, name: 1 } }
+  );
+  if (!doc) return null;
+  // Minimal projection only: this result is returned to (and idempotency-cached for) a group-scoped
+  // route, so it must never carry email, publicKeys, passkeys or recovery-code metadata.
+  const updated: RenamedPerson = { _id: String(doc._id), name: doc.name };
 
   const keysByMember = new Map<string, string[][]>();
   for (const g of groups) {
@@ -406,6 +439,7 @@ export const exportMyData = async (personId: string) => {
       },
       amount: fromPaise(readPaise(s)),
       note: s.note ?? null,
+      status: s.status ?? 'confirmed',
       settledAt: s.settledAt ?? null,
     }));
 
@@ -495,7 +529,7 @@ export const deleteMyAccount = async (
       {
         $set: {
           name: 'Deleted user',
-          email: `deleted_${personId}@deleted.splitr.local`,
+          email: buildDeletedEmail(personId),
           upiId: null,
           publicKeys: [],
           passkeys: [],
@@ -515,6 +549,7 @@ export const deleteMyAccount = async (
       }
       bal.publicKeys = [];
       bal.claimToken = null;
+      bal.claimTokenExpiresAt = null;
       bal.deviceLinkToken = null;
       bal.deviceLinkExpiresAt = null;
       bal.deviceLinkTrusted = false;
@@ -541,37 +576,20 @@ export const deleteMyAccount = async (
           group.kittyHolder = null;
         }
         group.groupSecret = randomUUID();
+        group.groupSecretExpiresAt = newGroupInviteExpiry();
 
         if (remainingMembers.length === 0) {
           group.archivedAt = group.archivedAt ?? new Date();
           group.owner = undefined;
         } else if (group.owner?.toString() === personId) {
-          const remainingIds = remainingMembers.map((m) => m.toString());
-          const [balDocs, personDocs] = await Promise.all([
-            Balance.find({ group: gid, person: { $in: remainingIds } })
-              .select('person publicKeys')
-              .session(session)
-              .lean(),
-            Person.find({ _id: { $in: remainingIds } })
-              .select('_id publicKeys')
-              .session(session)
-              .lean(),
-          ]);
-          const verifiedSet = new Set<string>();
-          for (const b of balDocs) {
-            if (Array.isArray(b.publicKeys) && b.publicKeys.length > 0) {
-              verifiedSet.add(b.person.toString());
-            }
+          // Ownership passes to the longest-standing remaining member (earliest in `members`).
+          const nextOwner = await pickLongestStandingSuccessorOwner(
+            remainingMembers.map((m) => m.toString()),
+            session
+          );
+          if (nextOwner) {
+            group.owner = remainingMembers.find((m) => m.toString() === nextOwner);
           }
-          for (const p of personDocs) {
-            if (Array.isArray(p.publicKeys) && p.publicKeys.length > 0) {
-              verifiedSet.add(p._id.toString());
-            }
-          }
-          const nextOwner =
-            remainingMembers.find((m) => verifiedSet.has(m.toString())) ??
-            remainingMembers[0];
-          group.owner = nextOwner;
         }
 
         await group.save({ session });
@@ -587,36 +605,17 @@ export const deleteMyAccount = async (
           const remainingMembers = group.members.filter(
             (m) => m.toString() !== personId
           );
-          if (remainingMembers.length > 0) {
-            const remainingIds = remainingMembers.map((m) => m.toString());
-            const [balDocs, personDocs] = await Promise.all([
-              Balance.find({ group: gid, person: { $in: remainingIds } })
-                .select('person publicKeys')
-                .session(session)
-                .lean(),
-              Person.find({ _id: { $in: remainingIds } })
-                .select('_id publicKeys')
-                .session(session)
-                .lean(),
-            ]);
-            const verifiedSet = new Set<string>();
-            for (const b of balDocs) {
-              if (Array.isArray(b.publicKeys) && b.publicKeys.length > 0) {
-                verifiedSet.add(b.person.toString());
-              }
-            }
-            for (const p of personDocs) {
-              if (Array.isArray(p.publicKeys) && p.publicKeys.length > 0) {
-                verifiedSet.add(p._id.toString());
-              }
-            }
-            group.owner =
-              remainingMembers.find((m) => verifiedSet.has(m.toString())) ??
-              remainingMembers[0];
+          const nextOwner = await pickLongestStandingSuccessorOwner(
+            remainingMembers.map((m) => m.toString()),
+            session
+          );
+          if (nextOwner) {
+            group.owner = remainingMembers.find((m) => m.toString() === nextOwner);
             modifiedUnsettled = true;
           }
         }
         group.groupSecret = randomUUID();
+        group.groupSecretExpiresAt = newGroupInviteExpiry();
         modifiedUnsettled = true;
         if (modifiedUnsettled) {
           await group.save({ session });

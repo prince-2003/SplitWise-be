@@ -14,6 +14,7 @@ import {
   RECOVERY_CODE_ALPHABET,
   RECOVERY_CODE_COUNT,
   generateFormattedRecoveryCode,
+  hashRecoveryCode,
   generateRecoveryCodesForPerson,
   getRecoveryCodesStatus,
   normalizeRecoveryCode,
@@ -139,6 +140,13 @@ function buildRealSignedAssertion(opts: {
   return { cosePublicKey, assertion };
 }
 
+
+/** Mongo `codeHash` matcher in recovery mocks: a plain value or `{ $in: [...] }`. */
+function hashMatcher(m: any): string[] {
+  if (m && typeof m === 'object' && Array.isArray(m.$in)) return m.$in;
+  return m === undefined ? [] : [m];
+}
+
 describe('services/recoveryCodes', () => {
   it('generates 8 unambiguous Crockford Base32 XXXX-XXXX-XXXX codes and normalizes inputs', () => {
     const allowedChars = new Set(RECOVERY_CODE_ALPHABET.split(''));
@@ -181,8 +189,9 @@ describe('services/recoveryCodes', () => {
     for (let i = 0; i < 8; i++) {
       assert.equal(
         savedSet.recoveryCodes[i].codeHash,
-        sha256Hex(normalizeRecoveryCode(genRes.codes[i]))
+        hashRecoveryCode(normalizeRecoveryCode(genRes.codes[i]))
       );
+      assert.ok(savedSet.recoveryCodes[i].codeHash.startsWith('h2:'));
       assert.equal(savedSet.recoveryCodes[i].usedAt, null);
     }
     assert.equal(invEvents.length, 1);
@@ -226,8 +235,8 @@ describe('services/recoveryCodes', () => {
       if (filter.email !== 'alice@example.com') {
         return createQueryMock(null);
       }
-      const targetHash = filter.recoveryCodes?.$elemMatch?.codeHash;
-      const entry = storedCodes.find((c) => c.codeHash === targetHash && c.usedAt === null);
+      const targetHashes = hashMatcher(filter.recoveryCodes?.$elemMatch?.codeHash);
+      const entry = storedCodes.find((c) => targetHashes.includes(c.codeHash) && c.usedAt === null);
       if (!entry) {
         return createQueryMock(null);
       }
@@ -559,6 +568,29 @@ describe('models & services/passkey', () => {
       (err: any) => err instanceof ConflictError && err.statusCode === 409
     );
 
+    // @simplewebauthn internals (origin/RP/challenge details) never reach the client
+    challengeConsumed = false;
+    t.mock.method(webauthnAdapter, 'verifyRegistrationResponse', async () => {
+      throw new Error('Unexpected registration response origin "https://evil.example", expected "http://localhost:5173"');
+    });
+    await assert.rejects(
+      () =>
+        verifyPasskeyRegistration(personId, {
+          challengeId: regOpts.challengeId,
+          response: {
+            id: 'new-cred-id',
+            rawId: 'new-cred-id',
+            type: 'public-key',
+            clientExtensionResults: {},
+            response: { clientDataJSON: 'e30', attestationObject: 'e30' },
+          },
+        }),
+      (err: any) =>
+        err instanceof BadRequestError &&
+        err.message === 'Passkey verification failed.' &&
+        !err.message.includes('evil')
+    );
+
     // listPasskeys & removePasskey
     t.mock.method(Person, 'findById', () =>
       createQueryMock({
@@ -601,7 +633,7 @@ describe('models & services/passkey', () => {
     const credentialId = toBase64Url(Buffer.from('real-test-cred-id-12345'));
 
     // 1. Discoverable login (no email or unknown email) -> empty allowCredentials, person: null
-    let savedChallenges: Record<string, any> = {};
+    const savedChallenges: Record<string, any> = {};
     t.mock.method(WebAuthnChallenge, 'create', async (doc: any) => {
       savedChallenges[doc.challengeId] = doc;
       return doc;
@@ -775,7 +807,10 @@ describe('models & services/passkey', () => {
           },
           'http://localhost:5173'
         ),
-      (err: any) => err instanceof UnauthorizedError && /verification/i.test(err.message)
+      (err: any) =>
+        err instanceof UnauthorizedError &&
+        err.message === 'Passkey verification failed.' &&
+        !/user could not be verified/i.test(err.message)
     );
 
     // 5. If completeTrustedDeviceRecovery throws unexpectedly, verifyPasskeyLogin restores challenge & recoverWithCode refunds code
@@ -821,7 +856,7 @@ describe('models & services/passkey', () => {
       return createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', recoveryCodes: refCodes });
     });
     t.mock.method(Person, 'updateOne', async (filter: any, update: any) => {
-      if (filter.recoveryCodes?.$elemMatch?.codeHash === refHash && update.$set?.['recoveryCodes.$.usedAt'] === null) {
+      if (hashMatcher(filter.recoveryCodes?.$elemMatch?.codeHash).includes(refHash) && update.$set?.['recoveryCodes.$.usedAt'] === null) {
         refCodes[0].usedAt = null;
       }
       return { modifiedCount: 1 };
@@ -960,8 +995,8 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
       // 5. Recovery flow over HTTP: invalid JWK -> 400 (does not burn), valid code -> 200, reuse -> 401, >10 attempts -> 429
       t.mock.method(Person, 'findOneAndUpdate', (filter: any, update: any) => {
         if (filter.email !== 'alice@example.com') return createQueryMock(null);
-        const targetHash = filter.recoveryCodes?.$elemMatch?.codeHash;
-        const entry = storedCodes.find((c) => c.codeHash === targetHash && c.usedAt === null);
+        const targetHashes = hashMatcher(filter.recoveryCodes?.$elemMatch?.codeHash);
+        const entry = storedCodes.find((c) => targetHashes.includes(c.codeHash) && c.usedAt === null);
         if (!entry) return createQueryMock(null);
         entry.usedAt = update.$set['recoveryCodes.$.usedAt'];
         return createQueryMock({
@@ -1241,9 +1276,16 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
         method: 'POST',
         headers: { 'x-person-id': personId, 'x-nonce': repNonce2, 'x-timestamp': gTs2, 'x-signature': gSig2 },
       });
-      assert.equal(repGen2.status, 200);
-      assert.deepEqual(((await repGen2.json()) as any).codes, repGenBody1.codes);
+      // Plaintext recovery codes are never cached for replay: same-nonce reuse → 409, no regeneration.
+      assert.ok(Array.isArray(repGenBody1.codes) && repGenBody1.codes.length > 0);
+      assert.equal(repGen2.status, 409);
+      assert.equal(((await repGen2.json()) as any).reason, 'replay_unavailable');
       assert.equal(genUpdates, 1);
+      for (const rec of idempStore.values()) {
+        for (const code of repGenBody1.codes) {
+          assert.equal(JSON.stringify(rec.responseBody ?? null).includes(code), false);
+        }
+      }
     } finally {
       if (prevPort === undefined) delete process.env.PORT;
       else process.env.PORT = prevPort;
@@ -1257,6 +1299,80 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
       if (capturedServer) {
         await new Promise<void>((resolve) => capturedServer!.close(() => resolve()));
       }
+    }
+  });
+
+  it('recovery codes: new hashes are peppered HMAC (h2:), legacy SHA-256 hashes still verify', async (t) => {
+    const prevPepper = process.env.RECOVERY_CODE_PEPPER;
+    try {
+      process.env.RECOVERY_CODE_PEPPER = 'pepper-A-0123456789-abcdefghijklmnopqrstuv';
+      const normalized = normalizeRecoveryCode('ABCD-EF23-GH45');
+      const h2 = hashRecoveryCode(normalized);
+      assert.match(h2, /^h2:[a-f0-9]{64}$/);
+      assert.notEqual(h2.slice(3), sha256Hex(normalized), 'must not be plain SHA-256');
+      process.env.RECOVERY_CODE_PEPPER = 'pepper-B-0123456789-abcdefghijklmnopqrstuv';
+      assert.notEqual(hashRecoveryCode(normalized), h2, 'hash depends on the server pepper');
+      process.env.RECOVERY_CODE_PEPPER = 'pepper-A-0123456789-abcdefghijklmnopqrstuv';
+
+      const personId = newObjectId();
+      const kp = generateTestKeyPair();
+      t.mock.method(wsMod, 'notifyTrustedQueryInvalidation', () => true);
+      t.mock.method(wsMod, 'notifyApprovalResolved', () => true);
+      t.mock.method(Group, 'find', () => createQueryMock([]));
+      t.mock.method(Balance, 'find', () => createQueryMock([]));
+      t.mock.method(DeviceAuthRequest, 'find', () => createQueryMock([]));
+      t.mock.method(Person, 'updateOne', async () => ({ modifiedCount: 1 }));
+
+      const stored = [
+        { codeHash: h2, usedAt: null as Date | null }, // new-format code
+        { codeHash: sha256Hex(normalizeRecoveryCode('WXYZ-2345-6789')), usedAt: null as Date | null }, // legacy
+      ];
+      const seenFilters: any[] = [];
+      t.mock.method(Person, 'findOneAndUpdate', (filter: any, update: any) => {
+        if (filter.recoveryCodes) seenFilters.push(filter.recoveryCodes.$elemMatch.codeHash);
+        if (!filter.recoveryCodes) {
+          return createQueryMock({ _id: personId, publicKeys: [] });
+        }
+        const hashes = hashMatcher(filter.recoveryCodes.$elemMatch.codeHash);
+        const entry = stored.find((c) => hashes.includes(c.codeHash) && c.usedAt === null);
+        if (!entry) return createQueryMock(null);
+        entry.usedAt = update.$set['recoveryCodes.$.usedAt'];
+        return createQueryMock({
+          _id: personId,
+          name: 'Alice',
+          email: 'alice@example.com',
+          recoveryCodes: stored.map((c) => ({ usedAt: c.usedAt })),
+        });
+      });
+
+      const newRes: any = await recoverWithCode({
+        email: 'alice@example.com',
+        code: 'abcd ef23 gh45',
+        publicKeyJwk: kp.publicKeyJwk,
+      }).catch((e) => e);
+      assert.ok(stored[0].usedAt instanceof Date, `h2 code must burn: ${newRes?.message ?? ''}`);
+      assert.ok(Array.isArray(seenFilters[0]?.$in) && seenFilters[0].$in.length === 2);
+
+      await recoverWithCode({
+        email: 'alice@example.com',
+        code: 'WXYZ-2345-6789',
+        publicKeyJwk: kp.publicKeyJwk,
+      }).catch(() => undefined);
+      assert.ok(stored[1].usedAt instanceof Date, 'legacy unprefixed SHA-256 code must still verify');
+
+      // Burned codes cannot be reused
+      await assert.rejects(
+        () =>
+          recoverWithCode({
+            email: 'alice@example.com',
+            code: 'WXYZ-2345-6789',
+            publicKeyJwk: kp.publicKeyJwk,
+          }),
+        (err: any) => err instanceof UnauthorizedError
+      );
+    } finally {
+      if (prevPepper === undefined) delete process.env.RECOVERY_CODE_PEPPER;
+      else process.env.RECOVERY_CODE_PEPPER = prevPepper;
     }
   });
 });

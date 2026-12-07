@@ -13,9 +13,17 @@ import {
   recordDeviceRevocations,
   upsertPersonPublicKey,
 } from "@/utils/deviceKeys";
+import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { BadRequestError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
+import { serializeError } from "@/utils/logger";
+import { sendPushToPerson } from "@/utils/webPush";
+import {
+  notifyMemberRecoveryIssued,
+  notifyQueryInvalidation,
+  QueryInvalidationActor,
+} from "@/ws/deviceAuthWs";
 import { groupLogger } from "./shared";
+import { UNTRUSTED_REVOKE_TRUSTED_MESSAGE } from '@contract/index';
 
 async function isKidActiveInOtherGroups(
   personId: string,
@@ -94,6 +102,7 @@ export const completeDeviceLink = async (
             deviceLinkExpiresAt: null,
             deviceLinkTrusted: false,
             claimToken: null,
+            claimTokenExpiresAt: null,
           },
         },
         { new: false, session }
@@ -236,13 +245,35 @@ export const listMyDevices = async (groupId: string, personId: string) => {
   });
 };
 
-/** Revokes a specific linked device key by its `kid`. */
+export { UNTRUSTED_REVOKE_TRUSTED_MESSAGE };
+
+async function isKidAccountTrusted(
+  personId: string,
+  kid: string,
+  session?: mongoose.ClientSession
+): Promise<boolean> {
+  const query = Person.findById(personId).select("publicKeys");
+  if (session) query.session(session);
+  const person: any = await query.lean();
+  const keys: any[] = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
+  return keys.some((e: any) => matchesKid(kid, e?.jwk || e, e?.kid));
+}
+
+/**
+ * Revokes a specific linked device key by its `kid`.
+ *
+ * `callerTrusted === false` (a group-only key, e.g. from a member-recovery link) may only remove
+ * group-only keys (`trustedForAccount === false`) in this group, and never touches
+ * `Person.publicKeys` or emits account-wide revocations.
+ */
 export const revokeMyDevice = async (
   groupId: string,
   personId: string,
   kid: string,
-  actor?: QueryInvalidationActor
+  actor?: QueryInvalidationActor,
+  options: { callerTrusted?: boolean } = {}
 ) => {
+  const callerTrusted = options.callerTrusted !== false;
   const { stillActiveElsewhere, notifications } = await runInTransaction(
     async (session) => {
       const balance = await Balance.findOne({
@@ -253,11 +284,15 @@ export const revokeMyDevice = async (
 
       const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
       let removedBalanceJwk: Record<string, any> | null = null;
+      let removesTrustedEntry = false;
       const filtered = existing.filter((e: any) => {
         const jwk = e.jwk || e;
         const match = matchesKid(kid, jwk, e.kid);
         if (match && !removedBalanceJwk && jwk?.x && jwk?.y) {
           removedBalanceJwk = jwk;
+        }
+        if (match && e?.trustedForAccount !== false) {
+          removesTrustedEntry = true;
         }
         return !match;
       });
@@ -266,9 +301,29 @@ export const revokeMyDevice = async (
         throw new NotFoundError("Device not found.");
       }
 
+      if (
+        !callerTrusted &&
+        (removesTrustedEntry || (await isKidAccountTrusted(personId, kid, session)))
+      ) {
+        throw new ForbiddenError(UNTRUSTED_REVOKE_TRUSTED_MESSAGE);
+      }
+
       balance.publicKeys = filtered;
       balance.markModified("publicKeys");
       await balance.save({ session });
+
+      if (!callerTrusted) {
+        // Group-only callers can only drop group-only keys from this group: no account-wide effects.
+        return {
+          stillActiveElsewhere: await isKidActiveInOtherGroups(
+            personId,
+            groupId,
+            kid,
+            session
+          ),
+          notifications: [] as DeviceRevocationNotification[],
+        };
+      }
 
       // Only kill the user's account-wide WS session & remove from Person.publicKeys if inactive in all other groups
       const activeElsewhere = await isKidActiveInOtherGroups(
@@ -345,9 +400,11 @@ export const createMemberRecoveryToken = async (
   }
 
   const targetPerson = await Person.findById(targetPersonId).select("email name").lean();
-  if (!targetPerson || targetPerson.email.endsWith("@deleted.local")) {
+  if (!targetPerson || isDeletedAccountEmail(targetPerson.email)) {
     throw new BadRequestError("Cannot create a recovery link for a deleted account.");
   }
+
+  const result = await createDeviceLinkToken(groupId, targetPersonId, false);
 
   groupLogger.info("group.member_recovery_token_created", {
     groupId,
@@ -355,5 +412,43 @@ export const createMemberRecoveryToken = async (
     targetPersonId,
   });
 
-  return createDeviceLinkToken(groupId, targetPersonId, false);
+  await notifyMemberOfRecoveryLink(group, ownerPersonId, targetPersonId);
+
+  return result;
 };
+
+/**
+ * Tells the target member that an owner minted a recovery link for their account (WS alert to
+ * their trusted devices + privacy-safe push), so a malicious or mistaken owner cannot silently
+ * attach a device. Best-effort: notification failures never block issuance.
+ */
+async function notifyMemberOfRecoveryLink(
+  group: { _id: any; name?: string | null },
+  ownerPersonId: string,
+  targetPersonId: string
+): Promise<void> {
+  const groupId = group._id.toString();
+  try {
+    const owner = await Person.findById(ownerPersonId).select("name").lean();
+    notifyMemberRecoveryIssued(targetPersonId, {
+      groupId,
+      ...(group.name ? { groupName: String(group.name).slice(0, 100) } : {}),
+      ...(owner?.name ? { issuedByName: String(owner.name).slice(0, 80) } : {}),
+    });
+  } catch (err) {
+    groupLogger.warn("group.member_recovery_notify_failed", {
+      groupId,
+      targetPersonId,
+      error: serializeError(err),
+    });
+  }
+  void sendPushToPerson(targetPersonId, { groupId, kind: "member_recovery_issued" }).catch(
+    (err) => {
+      groupLogger.warn("group.member_recovery_push_failed", {
+        groupId,
+        targetPersonId,
+        error: serializeError(err),
+      });
+    }
+  );
+}

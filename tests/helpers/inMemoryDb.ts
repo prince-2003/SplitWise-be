@@ -357,6 +357,13 @@ export class InMemoryMongoStore {
           setByPath(next, k, v);
         }
       }
+      if (update.$unset) {
+        for (const k of Object.keys(update.$unset)) {
+          const parts = k.split('.');
+          const parent = parts.length > 1 ? getByPath(next, parts.slice(0, -1).join('.')) : next;
+          if (parent && typeof parent === 'object') delete parent[parts[parts.length - 1]];
+        }
+      }
       if (isInsert && update.$setOnInsert) {
         for (const [k, v] of Object.entries(update.$setOnInsert)) {
           setByPath(next, k, v);
@@ -745,6 +752,17 @@ export class InMemoryMongoStore {
       store.collections[col][idx] = store.applyUpdate(before, update, false);
       store.assertUniqueConstraints(col);
       return { matchedCount: 1, modifiedCount: 1 };
+    });
+
+    t.mock.method(Model, 'updateMany', async (filter: Record<string, any> = {}, update: Record<string, any>) => {
+      let matched = 0;
+      store.collections[col] = store.collections[col].map((d) => {
+        if (!matchesFilter(d, filter)) return d;
+        matched++;
+        return store.applyUpdate(cloneValue(d), update, false);
+      });
+      store.assertUniqueConstraints(col);
+      return { matchedCount: matched, modifiedCount: matched };
     });
 
     t.mock.method(Model, 'deleteOne', async (filter: Record<string, any>) => {

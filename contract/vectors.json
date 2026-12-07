@@ -1,0 +1,149 @@
+{
+  "canonical": [
+    {
+      "method": "GET",
+      "apiPath": "/groups/abc?x=1&y=2",
+      "timestamp": "1700000000000",
+      "nonce": "n-1",
+      "body": "",
+      "bodyHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical": "GET:/groups/abc?x=1&y=2:1700000000000:n-1:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "method": "post",
+      "apiPath": "/groups/abc/expenses",
+      "timestamp": "1700000000123",
+      "nonce": "nonce-xyz",
+      "body": "{\"amount\":100}",
+      "bodyHash": "4d4bbe59c6aad22442cde199a6a8a5f034405fcd78fb5a81c24ef249de1c45f1",
+      "canonical": "POST:/groups/abc/expenses:1700000000123:nonce-xyz:4d4bbe59c6aad22442cde199a6a8a5f034405fcd78fb5a81c24ef249de1c45f1"
+    }
+  ],
+  "normalizePath": [
+    {
+      "input": "/groups/abc/",
+      "output": "/groups/abc"
+    },
+    {
+      "input": "/groups/abc/?a=b/",
+      "output": "/groups/abc?a=b/"
+    },
+    {
+      "input": "/",
+      "output": "/"
+    },
+    {
+      "input": "///?q=1",
+      "output": "/?q=1"
+    }
+  ],
+  "rupeesToPaise": [
+    {
+      "rupees": 0,
+      "paise": 0
+    },
+    {
+      "rupees": 10.5,
+      "paise": 1050
+    },
+    {
+      "rupees": 0.07,
+      "paise": 7
+    },
+    {
+      "rupees": 1.005,
+      "paise": 100
+    },
+    {
+      "rupees": 19.99,
+      "paise": 1999
+    },
+    {
+      "rupees": -2.5,
+      "paise": -250
+    }
+  ],
+  "paiseToRupees": [
+    {
+      "paise": 1050,
+      "rupees": 10.5
+    },
+    {
+      "paise": 7,
+      "rupees": 0.07
+    },
+    {
+      "paise": 0,
+      "rupees": 0
+    }
+  ],
+  "splitEven": [
+    {
+      "total": 10000,
+      "count": 3,
+      "shares": [
+        3334,
+        3333,
+        3333
+      ]
+    },
+    {
+      "total": 1,
+      "count": 3,
+      "shares": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "total": 100,
+      "count": 4,
+      "shares": [
+        25,
+        25,
+        25,
+        25
+      ]
+    },
+    {
+      "total": 1000,
+      "count": 7,
+      "shares": [
+        143,
+        143,
+        143,
+        143,
+        143,
+        143,
+        142
+      ]
+    },
+    {
+      "total": 0,
+      "count": 3,
+      "shares": []
+    }
+  ],
+  "splitEvenBasisPoints": [
+    {
+      "count": 3,
+      "shares": [
+        3334,
+        3333,
+        3333
+      ]
+    },
+    {
+      "count": 6,
+      "shares": [
+        1667,
+        1667,
+        1667,
+        1667,
+        1666,
+        1666
+      ]
+    }
+  ]
+}

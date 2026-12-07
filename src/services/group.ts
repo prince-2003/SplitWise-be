@@ -11,6 +11,7 @@ import { ensureDirectGroup } from "./group/directGroup";
 import {
   addMember,
   claimMemberToken,
+  inviteMember,
   joinGroup,
   kickMember,
   leaveGroup,
@@ -36,6 +37,7 @@ export {
   addMember,
   joinGroup,
   claimMemberToken,
+  inviteMember,
   getGroupInviteSecret,
   rotateGroupInviteSecret,
   createDeviceLinkToken,

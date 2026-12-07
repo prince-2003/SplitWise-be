@@ -2,7 +2,9 @@ import { Request, Response } from "express";
 import {
   addExpenseToGroup,
   clearExpenseDispute,
+  confirmExpense,
   disputeExpense,
+  rejectExpense,
   getExpensesForGroup,
   getBalances,
   getSettlements,
@@ -11,9 +13,11 @@ import {
   recordSettlement,
   getSettlementHistory,
   voidSettlement,
+  confirmSettlement,
+  rejectSettlement,
 } from "@/services/expenses";
 import { persistIdempotency } from "@/controllers/helpers";
-import { BadRequestError, sendErrorResponse } from "@/utils/errors";
+import { BadRequestError, ForbiddenError, sendErrorResponse } from "@/utils/errors";
 
 const handleError = (res: Response, error: unknown) => {
   return sendErrorResponse(res, error);
@@ -167,13 +171,26 @@ export const deleteExpenseHandler = async (req: Request, res: Response) => {
 export const recordSettlementHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const { to, amount, note } = req.body;
+    const { to, amount, note, from } = req.body;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
 
-    const settlement = await recordSettlement(groupId, verifiedPersonId, to, amount, note, {
-      personId: verifiedPersonId,
-      kid: res.locals.verifiedKeyKid,
-    });
+    // Default (and legacy/offline-queue) shape: {to, amount} — the caller is the debtor and the
+    // settlement is created pending until `to` confirms. A creditor recording a payment they
+    // received sends {from: debtorId, to: <self>, amount} and it is confirmed immediately.
+    const fromPersonId: string = from ?? verifiedPersonId;
+    if (fromPersonId !== verifiedPersonId && to !== verifiedPersonId) {
+      throw new ForbiddenError("You can only record payments you made or received.");
+    }
+
+    const settlement = await recordSettlement(
+      groupId,
+      fromPersonId,
+      to,
+      amount,
+      note,
+      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid },
+      verifiedPersonId
+    );
     await persistIdempotency(groupId, verifiedPersonId, res, 201, settlement);
     return res.status(201).json(settlement);
   } catch (error) {
@@ -191,6 +208,37 @@ export const voidSettlementHandler = async (req: Request, res: Response) => {
     });
     await persistIdempotency(groupId, verifiedPersonId, res, 204, null);
     return res.status(204).send();
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
+export const confirmSettlementHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, settlementId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const settlement = await confirmSettlement(groupId, settlementId, verifiedPersonId, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, settlement);
+    return res.status(200).json(settlement);
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
+export const rejectSettlementHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, settlementId } = req.params;
+    const { reason } = req.body ?? {};
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const settlement = await rejectSettlement(groupId, settlementId, verifiedPersonId, reason, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, settlement);
+    return res.status(200).json(settlement);
   } catch (error) {
     return handleError(res, error);
   }
@@ -232,6 +280,44 @@ export const clearExpenseDisputeHandler = async (req: Request, res: Response) =>
       personId: verifiedPersonId,
       kid: res.locals.verifiedKeyKid,
     });
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updated);
+    return res.status(200).json(updated);
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
+export const confirmExpenseHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, expenseId } = req.params;
+    const { expectedVersion } = req.body ?? {};
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+
+    const updated = await confirmExpense(groupId, expenseId, verifiedPersonId, expectedVersion, {
+      personId: verifiedPersonId,
+      kid: res.locals.verifiedKeyKid,
+    });
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, updated);
+    return res.status(200).json(updated);
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
+export const rejectExpenseHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, expenseId } = req.params;
+    const { reason, expectedVersion } = req.body ?? {};
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+
+    const updated = await rejectExpense(
+      groupId,
+      expenseId,
+      verifiedPersonId,
+      reason,
+      expectedVersion,
+      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid }
+    );
     await persistIdempotency(groupId, verifiedPersonId, res, 200, updated);
     return res.status(200).json(updated);
   } catch (error) {

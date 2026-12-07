@@ -50,6 +50,37 @@ describe('utils/logger & trace correlation', () => {
     assert.equal(redacted.nested.jwk.d, '[REDACTED]');
   });
 
+  it('redactSensitive keeps structured error codes but redacts OTP and recovery codes', () => {
+    const redacted = redactSensitive({
+      error: { name: 'MongoServerError', message: 'dup key', code: 11000 },
+      nodeError: { name: 'Error', message: 'boom', code: 'ERR_ASSERTION' },
+      netError: { name: 'Error', message: 'connect failed', code: 'ECONNREFUSED' },
+      appError: { code: 'UNSETTLED_BALANCES' },
+      wsError: { code: 'device_auth_failed' },
+      approval: { code: '123456', deviceLabel: 'Pixel' },
+      recovery: { code: 'ABCD-EFGH-IJKL' },
+      bareErrnoLike: { code: 'EABCDEFGH' },
+      codes: ['ABCD-EFGH-IJKL'],
+      recoveryCodes: ['ABCD-EFGH-IJKL'],
+      otp: '654321',
+      otpCode: '654321',
+    }) as Record<string, any>;
+
+    assert.equal(redacted.error.code, 11000);
+    assert.equal(redacted.nodeError.code, 'ERR_ASSERTION');
+    assert.equal(redacted.netError.code, 'ECONNREFUSED');
+    assert.equal(redacted.appError.code, 'UNSETTLED_BALANCES');
+    assert.equal(redacted.wsError.code, 'device_auth_failed');
+    assert.equal(redacted.approval.code, '[REDACTED]');
+    assert.equal(redacted.approval.deviceLabel, 'Pixel');
+    assert.equal(redacted.recovery.code, '[REDACTED]');
+    assert.equal(redacted.bareErrnoLike.code, '[REDACTED]');
+    assert.equal(redacted.codes, '[REDACTED]');
+    assert.equal(redacted.recoveryCodes, '[REDACTED]');
+    assert.equal(redacted.otp, '[REDACTED]');
+    assert.equal(redacted.otpCode, '[REDACTED]');
+  });
+
   it('propagates AsyncLocalStorage trace context across async awaits and emits redacted JSON', async (t) => {
     const prevLevel = process.env.LOG_LEVEL;
     process.env.LOG_LEVEL = 'debug';

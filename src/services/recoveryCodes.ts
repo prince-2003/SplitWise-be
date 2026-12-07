@@ -1,4 +1,4 @@
-import { randomBytes } from 'crypto';
+import { createHmac, randomBytes } from 'crypto';
 import mongoose from 'mongoose';
 import { Person } from '@/models/user';
 import { completeTrustedDeviceRecovery } from '@/services/deviceAuth';
@@ -19,6 +19,45 @@ export const RECOVERY_CODE_COUNT = 8;
 
 const REJECTION_LIMIT =
   Math.floor(256 / RECOVERY_CODE_ALPHABET.length) * RECOVERY_CODE_ALPHABET.length;
+
+/** Version prefix for peppered HMAC-SHA256 hashes; unprefixed hashes are legacy plain SHA-256. */
+export const RECOVERY_CODE_HASH_PREFIX = 'h2:';
+const MIN_PEPPER_LENGTH = 32;
+// Fixed, public development pepper: only used outside production (config.ts refuses to start
+// production without RECOVERY_CODE_PEPPER).
+const DEV_RECOVERY_CODE_PEPPER = 'splitr-dev-only-recovery-code-pepper-do-not-use-in-prod';
+let warnedDevPepper = false;
+
+function getRecoveryCodePepper(): string {
+  const configured = process.env.RECOVERY_CODE_PEPPER?.trim();
+  if (configured && configured.length >= MIN_PEPPER_LENGTH) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('RECOVERY_CODE_PEPPER must be set (>=32 chars) in production.');
+  }
+  if (!warnedDevPepper) {
+    warnedDevPepper = true;
+    recoveryLogger.warn('recovery_codes.dev_pepper_in_use', {
+      reason: configured ? 'pepper_too_short' : 'pepper_unset',
+    });
+  }
+  return DEV_RECOVERY_CODE_PEPPER;
+}
+
+/**
+ * Hash stored for newly generated codes: HMAC-SHA256 keyed with a server-side pepper, so a
+ * leaked database alone cannot be brute-forced offline (codes carry ~59 bits of entropy).
+ */
+export function hashRecoveryCode(normalizedCode: string): string {
+  const mac = createHmac('sha256', getRecoveryCodePepper()).update(normalizedCode).digest('hex');
+  return `${RECOVERY_CODE_HASH_PREFIX}${mac}`;
+}
+
+/** Every stored-hash form a code may match: current peppered HMAC plus legacy plain SHA-256. */
+export function recoveryCodeHashCandidates(normalizedCode: string): string[] {
+  return [hashRecoveryCode(normalizedCode), sha256Hex(normalizedCode)];
+}
 
 /** Strips non-alphanumeric characters (including spaces and hyphens) and uppercases. */
 export function normalizeRecoveryCode(input: string): string {
@@ -75,7 +114,7 @@ export async function generateRecoveryCodesForPerson(
   const codes = Array.from(codeSet);
   const generatedAt = new Date();
   const hashedEntries = codes.map((code) => ({
-    codeHash: sha256Hex(normalizeRecoveryCode(code)),
+    codeHash: hashRecoveryCode(normalizeRecoveryCode(code)),
     usedAt: null,
   }));
 
@@ -136,11 +175,13 @@ export async function recoverWithCode(input: {
   }
 
   const usedAt = new Date();
-  const codeHash = sha256Hex(normalizedCode);
+  // Accept both the peppered (h2:) hash and legacy unsalted SHA-256 hashes so codes issued
+  // before the HMAC switch keep working until the user regenerates them. Burn stays atomic.
+  const codeHashes = recoveryCodeHashCandidates(normalizedCode);
   const person = await Person.findOneAndUpdate(
     {
       email: normalizedEmail,
-      recoveryCodes: { $elemMatch: { codeHash, usedAt: null } },
+      recoveryCodes: { $elemMatch: { codeHash: { $in: codeHashes }, usedAt: null } },
     },
     { $set: { 'recoveryCodes.$.usedAt': usedAt } },
     { new: true }
@@ -177,7 +218,7 @@ export async function recoverWithCode(input: {
         await Person.updateOne(
           {
             _id: person._id,
-            recoveryCodes: { $elemMatch: { codeHash, usedAt } },
+            recoveryCodes: { $elemMatch: { codeHash: { $in: codeHashes }, usedAt } },
           },
           { $set: { 'recoveryCodes.$.usedAt': null } }
         );

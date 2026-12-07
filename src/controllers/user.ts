@@ -28,6 +28,12 @@ export const createPersonHandler = async (req: Request, res: Response) => {
         Array.isArray(newPerson.publicKeys) &&
         newPerson.publicKeys.some((k: any) => k?.kid === reqKid)
     );
+    if (!keyRegistered) {
+      // Existing account (or keyless request): never echo the stored _id/name/email, otherwise this
+      // unauthenticated endpoint becomes an email -> personId/PII oracle. The browser continues with
+      // POST /users/device-auth/request and learns its personId only once a trusted device approves.
+      return res.status(201).json({ keyRegistered: false });
+    }
     return res.status(201).json({
       _id: newPerson._id,
       name: newPerson.name,
@@ -36,7 +42,30 @@ export const createPersonHandler = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     if (error?.name === 'ValidationError') {
-      return res.status(400).json({ message: error.message });
+      return res.status(400).json({ message: 'Invalid input.' });
+    }
+    return sendErrorResponse(res, error);
+  }
+};
+
+/**
+ * Authenticated contact resolution used by "Add friend": finds (or creates a placeholder for) the
+ * person behind an email and returns their id with the caller-supplied name/email echoed back —
+ * never stored PII. Requires a trusted account device, so it is not an anonymous oracle.
+ */
+export const resolveContactHandler = async (req: Request, res: Response) => {
+  try {
+    const verifiedPersonId: string =
+      res.locals.auth?.personId ?? res.locals.verifiedPersonId;
+    const name = String(req.body?.name ?? '').trim();
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const person = await createPerson({ name, email });
+    const body = { _id: person._id, name, email };
+    await persistIdempotency(null, verifiedPersonId, res, 200, body);
+    return res.status(200).json(body);
+  } catch (error: any) {
+    if (error?.name === 'ValidationError') {
+      return res.status(400).json({ message: 'Invalid input.' });
     }
     return sendErrorResponse(res, error);
   }

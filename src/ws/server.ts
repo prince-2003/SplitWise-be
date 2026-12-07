@@ -31,6 +31,7 @@ import {
   sendJson,
   userSockets,
 } from "./rooms";
+import { WS_SERVER_EVENTS, WS_CLIENT_EVENTS, WS_AUTH_ERROR_CODES } from "@contract/index";
 
 const DEFAULT_WS_AUTH_TIMEOUT_MS = Number(process.env.WS_AUTH_TIMEOUT_MS) || 10_000;
 const DEFAULT_WS_MAX_CONNS_PER_IP = Number(process.env.WS_MAX_CONNS_PER_IP) || 50;
@@ -215,7 +216,7 @@ export function initDeviceAuthWs(
                 cost: 1,
               });
               sendJson(ws, {
-                type: "rate_limited",
+                type: WS_SERVER_EVENTS.RATE_LIMITED,
                 message: "Too many WebSocket messages",
               });
               if (rateViolations >= WS_BUCKET_MAX_VIOLATIONS) {
@@ -232,7 +233,7 @@ export function initDeviceAuthWs(
           }
 
           const cost =
-            msg?.type === "auth_device" || msg?.type === "watch_request" ? 2 : 1;
+            msg?.type === WS_CLIENT_EVENTS.AUTH_DEVICE || msg?.type === WS_CLIENT_EVENTS.WATCH_REQUEST ? 2 : 1;
           if (bucketTokens < cost) {
             rateViolations += 1;
             wsLogger.warn("ws.rate_limit.exceeded", {
@@ -241,7 +242,7 @@ export function initDeviceAuthWs(
               cost,
             });
             sendJson(ws, {
-              type: "rate_limited",
+              type: WS_SERVER_EVENTS.RATE_LIMITED,
               message: "Too many WebSocket messages",
             });
             if (rateViolations >= WS_BUCKET_MAX_VIOLATIONS) {
@@ -252,7 +253,7 @@ export function initDeviceAuthWs(
           bucketTokens -= cost;
 
           try {
-            if (msg?.type === "auth_device") {
+            if (msg?.type === WS_CLIENT_EVENTS.AUTH_DEVICE) {
               const verified = await verifyWsDeviceAuth(msg);
               if (!verified) {
                 wsLogger.warn("ws.auth_device.failed", {
@@ -265,8 +266,8 @@ export function initDeviceAuthWs(
                     : {}),
                 });
                 sendJson(ws, {
-                  type: "auth_error",
-                  code: "device_auth_failed",
+                  type: WS_SERVER_EVENTS.AUTH_ERROR,
+                  code: WS_AUTH_ERROR_CODES.DEVICE_AUTH_FAILED,
                   message: "Invalid device signature",
                 });
                 return;
@@ -302,7 +303,7 @@ export function initDeviceAuthWs(
                   revokedRequestId: verified.revokedRequestId,
                 });
                 sendJson(ws, {
-                  type: "device:revoked",
+                  type: WS_SERVER_EVENTS.DEVICE_REVOKED,
                   kid: verified.kid,
                   requestId: verified.revokedRequestId,
                 });
@@ -326,12 +327,12 @@ export function initDeviceAuthWs(
                 trustedForAccount: verified.trustedForAccount,
                 scope: verified.groupId ? "group" : "account",
               });
-              sendJson(ws, { type: "auth_ok", personId: verified.personId });
+              sendJson(ws, { type: WS_SERVER_EVENTS.AUTH_OK, personId: verified.personId });
               if (!verified.groupId && verified.trustedForAccount) {
                 await replayPendingApprovalsToSocket(verified.personId, ws);
               }
             } else if (
-              msg?.type === "device:revoked_ack" &&
+              msg?.type === WS_CLIENT_EVENTS.DEVICE_REVOKED_ACK &&
               ws.personId &&
               isHexObjectId(msg.requestId)
             ) {
@@ -343,18 +344,18 @@ export function initDeviceAuthWs(
                 ws.close(4001, "Device revoked");
               }
             } else if (
-              msg?.type === "device_auth:ack" &&
+              msg?.type === WS_CLIENT_EVENTS.DEVICE_AUTH_ACK &&
               ws.personId &&
               !ws.groupId &&
               ws.trustedForAccount !== false &&
               isHexObjectId(msg.requestId)
             ) {
-              sendJson(ws, { type: "device_auth:acked", requestId: msg.requestId });
-            } else if (msg?.type === "watch_request") {
+              sendJson(ws, { type: WS_SERVER_EVENTS.DEVICE_AUTH_ACKED, requestId: msg.requestId });
+            } else if (msg?.type === WS_CLIENT_EVENTS.WATCH_REQUEST) {
               if (!isHexObjectId(msg.requestId)) {
                 sendJson(ws, {
-                  type: "auth_error",
-                  code: "invalid_request_id",
+                  type: WS_SERVER_EVENTS.AUTH_ERROR,
+                  code: WS_AUTH_ERROR_CODES.INVALID_REQUEST_ID,
                   message: "Invalid requestId",
                 });
                 ws.close(4000, "Invalid requestId");
@@ -380,7 +381,7 @@ export function initDeviceAuthWs(
                     requestId: msg.requestId,
                   });
                   sendJson(ws, {
-                    type: "auth_error",
+                    type: WS_SERVER_EVENTS.AUTH_ERROR,
                     code: "poll_token_invalid",
                     message: "Invalid pollToken",
                   });
@@ -395,7 +396,7 @@ export function initDeviceAuthWs(
                   status: "expired",
                 });
                 sendJson(ws, {
-                  type: "device_auth:resolved",
+                  type: WS_SERVER_EVENTS.DEVICE_AUTH_RESOLVED,
                   requestId: msg.requestId,
                   status: "expired",
                 });
@@ -409,7 +410,7 @@ export function initDeviceAuthWs(
                   status: doc.status,
                 });
                 sendJson(ws, {
-                  type: "device_auth:resolved",
+                  type: WS_SERVER_EVENTS.DEVICE_AUTH_RESOLVED,
                   requestId: msg.requestId,
                   status: doc.status,
                 });
@@ -440,7 +441,7 @@ export function initDeviceAuthWs(
                 releaseIpSocket(ws);
                 if (ws.readyState === WebSocket.OPEN) {
                   sendJson(ws, {
-                    type: "device_auth:resolved",
+                    type: WS_SERVER_EVENTS.DEVICE_AUTH_RESOLVED,
                     requestId: msg.requestId,
                     status: "expired",
                   });
@@ -456,14 +457,15 @@ export function initDeviceAuthWs(
 
               if (doc?.status === "approved") {
                 sendJson(ws, {
-                  type: "device_auth:resolved",
+                  type: WS_SERVER_EVENTS.DEVICE_AUTH_RESOLVED,
                   requestId: msg.requestId,
                   status: "approved",
                   groups: doc.approvedGroupSecrets || [],
+                  ...(doc.person ? { personId: doc.person.toString() } : {}),
                 });
               }
             } else if (
-              msg?.type === "device_auth:resolved_ack" &&
+              msg?.type === WS_CLIENT_EVENTS.DEVICE_AUTH_RESOLVED_ACK &&
               isHexObjectId(msg.requestId)
             ) {
               const doc = await DeviceAuthRequest.findById(msg.requestId)

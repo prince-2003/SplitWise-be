@@ -126,7 +126,7 @@ export async function authorizeKeyAcrossAllGroups(
         bulkOps.push({
           updateOne: {
             filter: { _id: balanceDoc._id },
-            update: { $set: { publicKeys: keys, claimToken: null } },
+            update: { $set: { publicKeys: keys, claimToken: null, claimTokenExpiresAt: null } },
           },
         });
       } else {
@@ -134,7 +134,7 @@ export async function authorizeKeyAcrossAllGroups(
           updateOne: {
             filter: { person: personId, group: g._id },
             update: {
-              $set: { publicKeys: keys, claimToken: null },
+              $set: { publicKeys: keys, claimToken: null, claimTokenExpiresAt: null },
               $setOnInsert: { amount: 0, amountPaise: 0 },
             },
             upsert: true,

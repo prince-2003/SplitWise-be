@@ -6,8 +6,17 @@ import { getCoordinationAdapter } from '@/utils/coordination';
 import { sha256Hex } from '@/utils/crypto';
 import { extractKidInfo, findMatchingKeyEntry } from '@/utils/deviceKeys';
 import { logger, serializeError, updateTraceContext } from '@/utils/logger';
+import {
+  HEADER_NONCE,
+  HEADER_PERSON_ID,
+  HEADER_SIGNATURE,
+  HEADER_TIMESTAMP,
+  TIMESTAMP_WINDOW_MS as CONTRACT_TIMESTAMP_WINDOW_MS,
+  buildCanonicalRequest,
+  normalizeSignedPath,
+} from '@contract/index';
 
-export const TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;
+export const TIMESTAMP_WINDOW_MS = CONTRACT_TIMESTAMP_WINDOW_MS;
 
 const authLogger = logger.child({ component: 'auth' });
 
@@ -24,11 +33,7 @@ export interface ParsedDeviceHeaders {
 
 export function buildSignedApiPath(req: Request): string {
   if (typeof req.originalUrl === 'string' && req.originalUrl) {
-    const qIdx = req.originalUrl.indexOf('?');
-    const rawPath = qIdx >= 0 ? req.originalUrl.slice(0, qIdx) : req.originalUrl;
-    const rawQuery = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
-    const normalizedPath = rawPath.replace(/\/+$/, '') || '/';
-    return `${normalizedPath}${rawQuery}`;
+    return normalizeSignedPath(req.originalUrl);
   }
   const normalizedPath = `${req.baseUrl}${req.path}`.replace(/\/+$/, '') || '/';
   const entries = Object.entries(req.query || {}).filter(([, v]) => v !== undefined);
@@ -38,10 +43,10 @@ export function buildSignedApiPath(req: Request): string {
 }
 
 export function parseDeviceHeaders(req: Request, res: Response): ParsedDeviceHeaders | null {
-  const personId = req.headers['x-person-id'] as string | undefined;
-  const nonce = req.headers['x-nonce'] as string | undefined;
-  const timestamp = req.headers['x-timestamp'] as string | undefined;
-  const signature = req.headers['x-signature'] as string | undefined;
+  const personId = req.headers[HEADER_PERSON_ID] as string | undefined;
+  const nonce = req.headers[HEADER_NONCE] as string | undefined;
+  const timestamp = req.headers[HEADER_TIMESTAMP] as string | undefined;
+  const signature = req.headers[HEADER_SIGNATURE] as string | undefined;
 
   if (!personId || !nonce || !timestamp || !signature) {
     authLogger.warn('auth.device_headers.missing', {
@@ -80,7 +85,7 @@ export function parseDeviceHeaders(req: Request, res: Response): ParsedDeviceHea
   const apiPath = buildSignedApiPath(req);
   const rawBody: Buffer = (req as any).rawBody ?? Buffer.from('');
   const bodyHash = sha256Hex(rawBody);
-  const canonical = `${method}:${apiPath}:${timestamp}:${nonce}:${bodyHash}`;
+  const canonical = buildCanonicalRequest({ method, apiPath, timestamp, nonce, bodyHash });
 
   return { personId, nonce, timestamp, signature, method, apiPath, bodyHash, canonical };
 }

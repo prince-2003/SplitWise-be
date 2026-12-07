@@ -1,0 +1,70 @@
+import { ExpenseStatus, IExpense } from "@/models/expenses";
+import { sendPushToPerson } from "@/utils/webPush";
+import { logger, serializeError } from "@/utils/logger";
+import { fromPaise, readPaise } from "@/utils/money";
+
+export const expensesLogger = logger.child({ component: "expenses" });
+
+export type ExpenseMutationInput = Partial<Omit<IExpense, "expenseDate">> & {
+  expenseDate?: Date | string | null;
+};
+
+/** Legacy documents (written before payer confirmation existed) have no status: they are active. */
+export const readExpenseStatus = (
+  expense: { status?: string | null } | null | undefined
+): ExpenseStatus =>
+  expense?.status === "pending" || expense?.status === "rejected" ? expense.status : "active";
+
+export const idOf = (value: any): string | undefined => {
+  const raw = value?._id ?? value;
+  return raw === undefined || raw === null ? undefined : raw.toString();
+};
+
+export const notifyPendingPayers = (groupId: string, pendingPayerIds: string[]) => {
+  for (const payerId of pendingPayerIds) {
+    void sendPushToPerson(payerId, { groupId, kind: "expense_confirm" }).catch((err) => {
+      expensesLogger.warn("expense.confirm_push_failed", {
+        groupId,
+        payerId,
+        error: serializeError(err),
+      });
+    });
+  }
+};
+
+export const EXPENSE_INVALIDATION_KEYS = (groupId: string): string[][] => [
+  ["group", groupId, "expenses"],
+  ["group", groupId, "balances"],
+  ["group", groupId, "settlements"],
+];
+
+export const populateExpenseQuery = <Q extends { populate: (...args: any[]) => any }>(query: Q): Q =>
+  query
+    .populate("paid_by", "name")
+    .populate("created_by", "name")
+    .populate("last_edited_by", "name")
+    .populate("rejectedBy", "name")
+    .populate("disputes.person", "name")
+    .populate("split_details.id", "name");
+
+export const formatExpenseRow = (expense: any) => ({
+  ...expense,
+  amount: fromPaise(readPaise(expense)),
+  kind: expense.kind ?? "standard",
+  source: expense.source ?? "personal",
+  status: readExpenseStatus(expense),
+  pendingPayerIds: Array.isArray(expense.pendingPayerIds)
+    ? expense.pendingPayerIds.map((id: any) => idOf(id)).filter(Boolean)
+    : [],
+  split_details: (expense.split_details || []).map((split: any) => ({
+    id: split.id?._id ?? split.id,
+    name: split.id?.name ?? "Former member",
+    share: fromPaise(readPaise(split)),
+  })),
+});
+
+export interface PaginationQuery {
+  paginated?: boolean;
+  limit?: number;
+  before?: string;
+}

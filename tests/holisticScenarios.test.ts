@@ -356,6 +356,16 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         note: 'Penny test',
       });
       assert.equal(stl1.status, 201);
+      // Debtor-recorded settlements are pending until the creditor (Alice) confirms them.
+      assert.equal(stl1.json.status, 'pending');
+      const stl1Confirm = await signedFetch(
+        baseUrl,
+        'POST',
+        `/groups/${groupId}/settlements/${stl1.json._id}/confirm`,
+        alice
+      );
+      assert.equal(stl1Confirm.status, 200);
+      assert.equal(stl1Confirm.json.status, 'confirmed');
 
       const stlInv = await daveWs.waitForMessage(
         (m) =>
@@ -391,6 +401,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       assert.equal(histRes.status, 200);
       assert.equal(histRes.json.length, 1);
       assert.equal(histRes.json[0].amount, 0.01);
+      assert.equal(histRes.json[0].status, 'confirmed');
 
       aliceWs.ws.terminate();
       bobWs.ws.terminate();
@@ -581,7 +592,6 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       });
       assert.equal(gRes.status, 201);
       const gJson: any = gRes.json;
-      const groupId = gJson.group._id;
       assert.equal(gJson.claimTokens[aliceId], undefined);
 
       const phoneWs = await openAuthenticatedWs(wsUrl, alicePhone);
@@ -638,7 +648,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         'POST',
         `/users/device-auth/${reqAppJson.requestId}/respond`,
         alicePhone,
-        { action: 'approve' }
+        { action: 'approve', code: reqAppJson.code }
       );
       assert.equal(approveRes.status, 200);
       assert.equal(approveRes.json.status, 'approved');
@@ -788,14 +798,20 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       ).json as any;
       const g2Id = g2Res.group._id;
 
-      // 1. Alice claims Group 2 on an untrusted Cafe Browser -> trustedForAccount: false
+      // Alice is a registered account, so Dave (the inviter) is never handed a claimToken for her slot.
+      assert.equal(g2Res.claimTokens[aliceId], undefined);
+
+      // 1. Alice gets a group-only key for Group 2 on an untrusted Cafe Browser via an owner-issued
+      //    recovery link -> trustedForAccount: false
       const cafeKp = generateTestKeyPair();
+      const cafeLink = await signedFetch(baseUrl, 'POST', `/groups/${g2Id}/members/${aliceId}/recover`, dave4);
+      assert.equal(cafeLink.status, 200);
       const cafeClaim = await (
-        await fetch(`${baseUrl}/groups/${g2Id}/claim`, {
+        await fetch(`${baseUrl}/groups/${g2Id}/devices/complete`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-group-secret': g2Res.groupSecret },
           body: JSON.stringify({
-            claimToken: g2Res.claimTokens[aliceId],
+            linkToken: cafeLink.json.linkToken,
             publicKeyJwk: cafeKp.publicKeyJwk,
             deviceLabel: 'Cafe Browser',
           }),
@@ -962,6 +978,16 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         amount: 5,
       });
       assert.equal(settleRes.status, 201);
+      // A pending settlement settles nothing: kick is still blocked until Bob confirms.
+      const kickWhilePending = await signedFetch(baseUrl, 'DELETE', `/groups/${groupId}/members/${bobId}`, alice);
+      assert.equal(kickWhilePending.status, 400);
+      const settleConfirm = await signedFetch(
+        baseUrl,
+        'POST',
+        `/groups/${groupId}/settlements/${settleRes.json._id}/confirm`,
+        bob
+      );
+      assert.equal(settleConfirm.status, 200);
 
       const kickOk = await signedFetch(baseUrl, 'DELETE', `/groups/${groupId}/members/${bobId}`, alice);
       assert.equal(kickOk.status, 204);
@@ -994,13 +1020,17 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       const bobRejoined: ActorClient = { ...bob, keyPair: bobNewKp };
       assert.equal((await signedFetch(baseUrl, 'GET', `/groups/${groupId}/expenses`, bobRejoined)).status, 200);
 
-      // 4. Carol tries renaming herself to "Alice" -> 409; renaming to "Carol Danvers" -> 200 + WS invalidation
-      const dupRename = await signedFetch(baseUrl, 'PATCH', `/groups/${groupId}/me`, carol, { name: ' alice ' });
+      // 4. Carol's claim-link key is group-only -> she cannot rename her global Person.name (403).
+      //    Alice (account-trusted) renaming herself to "Carol" -> 409; to "Alice Cooper" -> 200 + WS invalidation
+      const groupOnlyRename = await signedFetch(baseUrl, 'PATCH', `/groups/${groupId}/me`, carol, { name: 'Carol Danvers' });
+      assert.equal(groupOnlyRename.status, 403);
+
+      const dupRename = await signedFetch(baseUrl, 'PATCH', `/groups/${groupId}/me`, alice, { name: ' carol ' });
       assert.equal(dupRename.status, 409);
 
-      const okRename = await signedFetch(baseUrl, 'PATCH', `/groups/${groupId}/me`, carol, { name: 'Carol Danvers' });
+      const okRename = await signedFetch(baseUrl, 'PATCH', `/groups/${groupId}/me`, alice, { name: 'Alice Cooper' });
       assert.equal(okRename.status, 200);
-      assert.equal(okRename.json.name, 'Carol Danvers');
+      assert.deepEqual(okRename.json, { _id: alice.personId, name: 'Alice Cooper' });
 
       const renameInv = await carolWs.waitForMessage(
         (m) =>
@@ -1058,6 +1088,13 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         amount: 10,
       });
       assert.equal(badSettle.status, 201);
+      const badSettleConfirm = await signedFetch(
+        baseUrl,
+        'POST',
+        `/groups/${groupId}/settlements/${badSettle.json._id}/confirm`,
+        bobRejoined
+      );
+      assert.equal(badSettleConfirm.status, 200);
       const voidRes = await signedFetch(
         baseUrl,
         'DELETE',

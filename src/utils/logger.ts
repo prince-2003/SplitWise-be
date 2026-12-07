@@ -31,13 +31,17 @@ const SENSITIVE_KEY_EXACT = new Set([
   "accountlinktoken",
   "recoverycode",
   "recoverycodes",
+  "codes",
+  "otp",
+  "otpcode",
+  "verificationcode",
+  "approvalcode",
   "authorization",
   "x-group-secret",
   "x-poll-token",
   "x-signature",
   "password",
   "signature",
-  "code",
   "token",
   "secret",
   "email",
@@ -78,12 +82,33 @@ export function updateTraceContext(patch: Partial<TraceContext>): void {
   Object.assign(current, patch);
 }
 
+const EMAIL_IN_TEXT = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// 32+ char hex / base64 / base64url runs: token hashes, poll tokens, group secrets, key material.
+const LONG_SECRET_RUN = /[A-Za-z0-9+/_-]{32,}={0,2}/g;
+
+/**
+ * Scrubs free-form error text before it is logged: driver messages (e.g. Mongo E11000
+ * `dup key: { email: "a@b.com" }` or `{ pollTokenHash: "<64 hex>" }`) would otherwise
+ * bypass key-based redaction because they arrive inside `message`.
+ */
+export function redactLogText(text: string): string {
+  if (typeof text !== "string" || text.length === 0) return text;
+  return text.replace(EMAIL_IN_TEXT, "[EMAIL]").replace(LONG_SECRET_RUN, "[REDACTED]");
+}
+
 export function serializeError(error: unknown): Record<string, unknown> {
   if (error instanceof Error) {
+    const rawMessage = typeof error.message === "string" ? error.message : "";
+    const message = redactLogText(rawMessage);
+    // Only rewrite the message portion embedded in the stack; frame paths stay intact.
+    const stack =
+      typeof error.stack === "string" && rawMessage && message !== rawMessage
+        ? error.stack.split(rawMessage).join(message)
+        : error.stack;
     const out: Record<string, unknown> = {
       name: error.name,
-      message: error.message,
-      ...(error.stack ? { stack: error.stack } : {}),
+      message,
+      ...(stack ? { stack } : {}),
     };
     const extra = error as unknown as Record<string, unknown>;
     if (extra.statusCode !== undefined) out.statusCode = extra.statusCode;
@@ -105,8 +130,32 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function shouldRedactKey(key: string, parentJwkLike: boolean): boolean {
+/**
+ * `code` is ambiguous: device-approval OTPs ("123456") and recovery codes ("ABCD-EFGH-IJKL")
+ * must never be logged, but structured error codes (Mongo `11000`, Node `ERR_ASSERTION`,
+ * errno `ECONNREFUSED`, app codes like `UNSETTLED_BALANCES` / `device_auth_failed`) are
+ * essential for debugging. Only values that cannot be an OTP/recovery code are kept.
+ */
+const ERROR_CODE_IDENTIFIER = /^[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+$/;
+const ERRNO_CODE = /^E[A-Z]{2,15}$/;
+
+function isStructuredErrorCode(value: unknown, container: Record<string, unknown>): boolean {
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "string") return false;
+  if (ERROR_CODE_IDENTIFIER.test(value)) return true;
+  // Bare errno-style codes only when the surrounding object is clearly an error.
+  const errorLike = typeof container.message === "string" || typeof container.name === "string";
+  return errorLike && ERRNO_CODE.test(value);
+}
+
+function shouldRedactKey(
+  key: string,
+  parentJwkLike: boolean,
+  value?: unknown,
+  container?: Record<string, unknown>
+): boolean {
   const lower = key.toLowerCase();
+  if (lower === "code") return !isStructuredErrorCode(value, container || {});
   if (SENSITIVE_KEY_EXACT.has(lower)) return true;
   if (parentJwkLike && lower === "d") return true;
   return (
@@ -150,7 +199,7 @@ export function redactSensitive<T = unknown>(
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) {
     const isPresenceFlag = k.startsWith("has") && typeof v === "boolean";
-    if (!isPresenceFlag && shouldRedactKey(k, jwkLike)) {
+    if (!isPresenceFlag && shouldRedactKey(k, jwkLike, v, value)) {
       out[k] = "[REDACTED]";
     } else {
       out[k] = redactSensitive(v, seen, k, depth + 1);

@@ -6,11 +6,13 @@ import {
   getVapidKeyHandler,
   listMyNudgesHandler,
   markNudgeReadHandler,
+  resolveContactHandler,
   subscribePushHandler,
   unsubscribePushHandler,
   updateMyUpiHandler,
 } from '@/controllers/user';
 import {
+  cancelAccountLinksHandler,
   completeAccountLinkHandler,
   createAccountLinkHandler,
   getDeviceApprovalStatusHandler,
@@ -46,6 +48,17 @@ const userRouter = Router();
 
 // Note: GET /users and GET /users/:personId are intentionally disabled to prevent PII/balance enumeration.
 userRouter.post('/', validateBody(createUserSchema), createPersonHandler);
+
+// Authenticated email -> personId resolution for "Add friend" (POST /users no longer returns ids
+// of existing accounts to anonymous callers).
+userRouter.post(
+  '/me/contacts',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(createUserSchema),
+  enforceIdempotency,
+  resolveContactHandler
+);
 
 userRouter.get(
   '/me/groups',
@@ -168,6 +181,14 @@ userRouter.post(
   requireTrustedDevice,
   enforceIdempotency,
   createAccountLinkHandler
+);
+// Cancel every still-usable pairing link (pairing screen closed / QR hidden)
+userRouter.delete(
+  '/device-auth/account-link',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  enforceIdempotency,
+  cancelAccountLinksHandler
 );
 userRouter.post(
   '/device-auth/unlock-invited',

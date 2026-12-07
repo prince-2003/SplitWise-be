@@ -5,6 +5,7 @@ import { Group, GROUP_CATEGORIES } from "@/models/group";
 import { Person, IPerson } from "@/models/user";
 import { generateToken } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
+import { newClaimTokenExpiry, newGroupInviteExpiry } from "@/utils/inviteExpiry";
 import {
   BadRequestError,
   ConflictError,
@@ -16,8 +17,10 @@ import { resolveCallerDirectDeviceEntries } from "./directGroup";
 import {
   emitGroupAndMembersInvalidation,
   findOrCreatePerson,
+  findClaimedMemberIds,
   formatSafeGroup,
   groupLogger,
+  personHasAccountCredentials,
 } from "./shared";
 
 export const createGroup = async (
@@ -97,12 +100,14 @@ export const createGroup = async (
           members: memberIds,
           owner: ownerId,
           category,
+          groupSecretExpiresAt: newGroupInviteExpiry(),
         },
       ],
       { session }
     );
 
     const claimTokens: Record<string, string> = {};
+    const claimTokenExpiresAt = newClaimTokenExpiry();
     const balanceDocs = memberDocs.map((doc) => {
       const docIdStr = doc._id!.toString();
       if (
@@ -116,7 +121,24 @@ export const createGroup = async (
           amount: 0,
           amountPaise: 0,
           claimToken: null,
+          claimTokenExpiresAt: null,
           publicKeys: callerDeviceEntries,
+        };
+      }
+      // The authenticated creator is exempt (they prove ownership with their trusted device, so a
+      // claimToken for their own slot is no impersonation risk). Any OTHER member who already owns
+      // account-level credentials must not get a claimToken handed to the creator: they unlock the
+      // group from their own trusted device via POST /users/device-auth/unlock-invited instead.
+      const isCreator = Boolean(callerIdStr) && docIdStr === callerIdStr;
+      if (!isCreator && personHasAccountCredentials(doc)) {
+        return {
+          person: doc._id,
+          group: newGroup._id,
+          amount: 0,
+          amountPaise: 0,
+          claimToken: null,
+          claimTokenExpiresAt: null,
+          publicKeys: [],
         };
       }
       const ct = generateToken();
@@ -127,6 +149,7 @@ export const createGroup = async (
         amount: 0,
         amountPaise: 0,
         claimToken: ct,
+        claimTokenExpiresAt,
         publicKeys: [],
       };
     });
@@ -135,7 +158,9 @@ export const createGroup = async (
     return {
       group: newGroup,
       groupSecret: newGroup.groupSecret,
+      groupSecretExpiresAt: newGroup.groupSecretExpiresAt,
       claimTokens,
+      claimTokenExpiresAt,
     };
   });
 
@@ -164,14 +189,67 @@ export const getGroupById = async (groupId: string) => {
 
   if (!group) return null;
 
-  return formatSafeGroup(group);
+  const safe = formatSafeGroup(group);
+  const claimed = await findClaimedMemberIds(
+    groupId,
+    safe.members.map((m: any) => m._id.toString())
+  );
+  return {
+    ...safe,
+    members: safe.members.map((m: any) => ({ ...m, claimed: claimed.has(m._id.toString()) })),
+  };
 };
 
-/** Returns the group's invite secret for an already-verified member. */
-export const getGroupInviteSecret = async (groupId: string): Promise<string> => {
+/**
+ * Returns the group's invite secret and its expiry for an already-verified member.
+ * An expired (or legacy, unstamped-and-expired) secret is rotated automatically so members
+ * always receive a usable link.
+ */
+export const getGroupInviteSecret = async (
+  groupId: string,
+  actor?: QueryInvalidationActor
+): Promise<{ groupSecret: string; expiresAt: Date }> => {
   const group = await Group.findById(groupId).select("+groupSecret").lean();
   if (!group) throw new NotFoundError("Group not found.");
-  return group.groupSecret;
+
+  const now = Date.now();
+  let expiresAt = group.groupSecretExpiresAt ? new Date(group.groupSecretExpiresAt) : null;
+  if (!expiresAt) {
+    // Legacy group: stamp lazily so existing links keep working for one more TTL.
+    expiresAt = newGroupInviteExpiry(now);
+    await Group.updateOne(
+      { _id: groupId, groupSecretExpiresAt: { $in: [null, undefined] } },
+      { $set: { groupSecretExpiresAt: expiresAt } }
+    );
+    return { groupSecret: group.groupSecret, expiresAt };
+  }
+  if (expiresAt.getTime() > now) return { groupSecret: group.groupSecret, expiresAt };
+
+  const newSecret = randomUUID();
+  const newExpiry = newGroupInviteExpiry(now);
+  const updated = await Group.findOneAndUpdate(
+    { _id: groupId, groupSecret: group.groupSecret },
+    { $set: { groupSecret: newSecret, groupSecretExpiresAt: newExpiry } },
+    { new: true }
+  )
+    .select("+groupSecret members")
+    .lean();
+  if (!updated) {
+    // Lost a rotation race; return whatever is current.
+    const fresh = await Group.findById(groupId).select("+groupSecret").lean();
+    if (!fresh) throw new NotFoundError("Group not found.");
+    return {
+      groupSecret: fresh.groupSecret,
+      expiresAt: fresh.groupSecretExpiresAt ? new Date(fresh.groupSecretExpiresAt) : newExpiry,
+    };
+  }
+  notifyQueryInvalidation(
+    (updated.members || group.members || []).map((m: any) => m.toString()),
+    [["group", groupId, "invite"]],
+    actor
+  );
+  groupLogger.info("group.invite_secret_auto_rotated", { groupId });
+  return { groupSecret: newSecret, expiresAt: newExpiry };
 };
 
 /** Rotates the group's invite secret (owner-only; invalidates old shared links, Google Drive style). */
@@ -179,7 +257,7 @@ export const rotateGroupInviteSecret = async (
   groupId: string,
   ownerPersonId: string,
   actor?: QueryInvalidationActor
-): Promise<string> => {
+): Promise<{ groupSecret: string; expiresAt: Date }> => {
   const group = await Group.findById(groupId).lean();
   if (!group) throw new NotFoundError("Group not found.");
 
@@ -189,9 +267,10 @@ export const rotateGroupInviteSecret = async (
   }
 
   const newSecret = randomUUID();
+  const newExpiry = newGroupInviteExpiry();
   const updated = await Group.findByIdAndUpdate(
     groupId,
-    { groupSecret: newSecret },
+    { groupSecret: newSecret, groupSecretExpiresAt: newExpiry },
     { new: true }
   )
     .select("+groupSecret members")
@@ -208,7 +287,7 @@ export const rotateGroupInviteSecret = async (
     ownerPersonId,
   });
 
-  return updated.groupSecret;
+  return { groupSecret: updated.groupSecret, expiresAt: newExpiry };
 };
 
 /**

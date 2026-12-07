@@ -30,6 +30,20 @@ import {
   TTL_MS,
 } from "./shared";
 
+type TrustedApprovalItem = Parameters<typeof notifyNewApprovalRequest>[1];
+
+/**
+ * Builds the `device_auth:pending` item pushed to trusted devices. The 6-digit code is
+ * deliberately omitted so the approver has to read it from the new device's screen.
+ */
+function trustedApprovalItem(item: {
+  _id: string;
+  deviceLabel: string;
+  createdAt: string;
+}): TrustedApprovalItem {
+  return item as TrustedApprovalItem;
+}
+
 /**
  * Cancels any open 6-digit OTP approval requests for `personId` once the user
  * authenticates via another trusted recovery door (Account Link, Passkey, or
@@ -165,8 +179,27 @@ export const requestDeviceApproval = async (
   deviceLabel?: string
 ) => {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
+  const normalizedEmail = email.trim().toLowerCase();
 
-  const person = await Person.findOne({ email: email.trim().toLowerCase() }).lean();
+  // Per-email flood limit across all source IPs, applied BEFORE the account lookup and keyed on
+  // the email hash (not the personId) so unknown, keyless, and real accounts all hit an identical
+  // 429 — the response must never reveal whether the email has an account.
+  const emailHash = sha256Hex(normalizedEmail);
+  const reqCount = await getCoordinationAdapter().incrementWindow(
+    `otp-req:${emailHash}`,
+    OTP_EMAIL_WINDOW_MS
+  );
+  if (reqCount > MAX_OTP_REQUESTS_PER_EMAIL) {
+    deviceAuthLogger.warn("device_auth.approval_request_rate_limited", {
+      emailHash: emailHash.slice(0, 16),
+      reqCount,
+    });
+    throw new TooManyRequestsError(
+      "Too many sign-in approval requests for this account. Please wait a few minutes and try again."
+    );
+  }
+
+  const person = await Person.findOne({ email: normalizedEmail }).lean();
   if (!person) {
     return createSyntheticApprovalResponse();
   }
@@ -186,31 +219,19 @@ export const requestDeviceApproval = async (
     return createSyntheticApprovalResponse();
   }
 
-  // Per-email flood limit across all source IPs (prevents approval-popup DoS against known emails)
-  const reqCount = await getCoordinationAdapter().incrementWindow(
-    `otp-req:${personId}`,
-    OTP_EMAIL_WINDOW_MS
-  );
-  if (reqCount > MAX_OTP_REQUESTS_PER_EMAIL) {
-    deviceAuthLogger.warn("device_auth.approval_request_rate_limited", {
-      personId,
-      reqCount,
-    });
-    throw new TooManyRequestsError(
-      "Too many sign-in approval requests for this account. Please wait a few minutes and try again."
-    );
-  }
-
   // If this exact key is already registered on Person.publicKeys[], no approval is needed
   if (
     hasPersonDevice &&
     Array.isArray(person.publicKeys) &&
     person.publicKeys.some((k: any) => k?.kid === kid)
   ) {
+    // The caller presented a public key already registered on this account (same trust level
+    // as POST /users returning keyRegistered:true), so echoing the personId leaks nothing new.
     return {
       requiresApproval: false,
       hasRegisteredDevices: true,
       alreadyRegistered: true,
+      personId,
     };
   }
 
@@ -235,12 +256,14 @@ export const requestDeviceApproval = async (
       ? new Date((existing as any).createdAt).getTime()
       : 0;
     if (Date.now() - createdMs > OTP_RESEND_COOLDOWN_MS) {
-      notifyNewApprovalRequest(personId, {
-        _id: reqId,
-        code: existing.code!,
-        deviceLabel: existing.deviceLabel,
-        createdAt: ((existing as any).createdAt || new Date()).toISOString(),
-      });
+      notifyNewApprovalRequest(
+        personId,
+        trustedApprovalItem({
+          _id: reqId,
+          deviceLabel: existing.deviceLabel,
+          createdAt: ((existing as any).createdAt || new Date()).toISOString(),
+        })
+      );
       emitAccountInvalidation(personId, { personId, kid });
     }
     deviceAuthLogger.info("device_auth.approval_request_reused", {
@@ -264,13 +287,13 @@ export const requestDeviceApproval = async (
     expiresAt: { $gt: new Date() },
   });
   if (pendingCount >= MAX_PENDING_APPROVALS) {
+    // Answer with a synthetic-looking response instead of a distinguishable 400: unknown emails
+    // never reach this cap, so an error here would confirm the account exists.
     deviceAuthLogger.warn("device_auth.approval_max_pending_reached", {
       personId,
       pendingCount,
     });
-    throw new BadRequestError(
-      "Too many pending sign-in requests. Approve or wait for existing requests to expire."
-    );
+    return createSyntheticApprovalResponse();
   }
 
   const code = String(randomInt(100000, 1000000));
@@ -288,12 +311,14 @@ export const requestDeviceApproval = async (
   });
 
   const reqId = (reqDoc._id as any).toString();
-  notifyNewApprovalRequest(personId, {
-    _id: reqId,
-    code,
-    deviceLabel: reqDoc.deviceLabel,
-    createdAt: ((reqDoc as any).createdAt || new Date()).toISOString(),
-  });
+  notifyNewApprovalRequest(
+    personId,
+    trustedApprovalItem({
+      _id: reqId,
+      deviceLabel: reqDoc.deviceLabel,
+      createdAt: ((reqDoc as any).createdAt || new Date()).toISOString(),
+    })
+  );
   emitAccountInvalidation(personId, { personId, kid });
 
   deviceAuthLogger.info("device_auth.approval_requested", {
@@ -360,7 +385,13 @@ export const getDeviceApprovalStatus = async (
         { $set: { expiresAt: graceExpiry } }
       );
     }
-    return { status: "approved" as const, groups: doc.approvedGroupSecrets || [] };
+    // personId is only revealed to the poll-token holder after the account owner approved this
+    // device; POST /users no longer returns it for existing accounts.
+    return {
+      status: "approved" as const,
+      groups: doc.approvedGroupSecrets || [],
+      personId: doc.person ? String(doc.person) : undefined,
+    };
   }
   return { status: doc.status };
 };
@@ -373,26 +404,98 @@ export const listPendingDeviceApprovals = async (personId: string) => {
     expiresAt: { $gt: new Date() },
   })
     .sort({ createdAt: -1 })
-    .select("code deviceLabel createdAt expiresAt")
+    .select("deviceLabel createdAt expiresAt")
     .lean();
+  // `code` is deliberately not selected: the approver must read it off the new device.
   return docs;
 };
+
+export const MAX_APPROVAL_CODE_ATTEMPTS = 5;
+export const INCORRECT_APPROVAL_CODE_MESSAGE =
+  "Incorrect code. Enter the 6-digit code shown on the new device.";
+
+const pendingApprovalFilter = (requestId: string, personId: string) => ({
+  _id: requestId,
+  person: personId,
+  kind: "approval",
+  status: "pending",
+  expiresAt: { $gt: new Date() },
+});
+
+/**
+ * Verifies the 6-digit code typed on the trusted device against the code shown on the new
+ * device (constant-time). Wrong codes are counted atomically; the 5th wrong code cancels the
+ * request and notifies the waiting device exactly like a deny.
+ */
+async function verifyApprovalCode(
+  requestId: string,
+  verifiedPersonId: string,
+  code: string | undefined,
+  actor?: QueryInvalidationActor
+): Promise<void> {
+  const doc = await DeviceAuthRequest.findOne(
+    pendingApprovalFilter(requestId, verifiedPersonId)
+  )
+    .select("code")
+    .lean();
+  if (!doc) {
+    throw new NotFoundError("Sign-in request not found or expired.");
+  }
+  const provided = typeof code === "string" ? code.trim() : "";
+  const stored = typeof (doc as any).code === "string" ? (doc as any).code : "";
+  if (/^\d{6}$/.test(provided) && stored && safeStringEqual(provided, stored)) {
+    return;
+  }
+
+  const bumped = await DeviceAuthRequest.findOneAndUpdate(
+    pendingApprovalFilter(requestId, verifiedPersonId),
+    { $inc: { failedCodeAttempts: 1 } },
+    { new: true }
+  );
+  if (!bumped) {
+    throw new NotFoundError("Sign-in request not found or expired.");
+  }
+  const attempts = Number((bumped as any).failedCodeAttempts) || 0;
+  deviceAuthLogger.warn("device_auth.approval_code_mismatch", {
+    personId: verifiedPersonId,
+    requestId,
+    attempts,
+  });
+  if (attempts >= MAX_APPROVAL_CODE_ATTEMPTS) {
+    const cancelled = await DeviceAuthRequest.findOneAndUpdate(
+      { _id: requestId, person: verifiedPersonId, kind: "approval", status: "pending" },
+      { $set: { status: "denied" } },
+      { new: true }
+    );
+    if (cancelled) {
+      notifyApprovalResolved(requestId, { status: "denied" });
+      emitAccountInvalidation(verifiedPersonId, actor);
+      deviceAuthLogger.warn("device_auth.approval_code_locked", {
+        personId: verifiedPersonId,
+        requestId,
+      });
+    }
+    throw new BadRequestError(
+      "Too many incorrect codes. This sign-in request was cancelled; start again on the new device."
+    );
+  }
+  throw new BadRequestError(INCORRECT_APPROVAL_CODE_MESSAGE);
+}
 
 export const respondToDeviceApproval = async (
   requestId: string,
   verifiedPersonId: string,
   action: "approve" | "deny",
-  actor?: QueryInvalidationActor
+  actor?: QueryInvalidationActor,
+  code?: string
 ) => {
+  if (action === "approve") {
+    await verifyApprovalCode(requestId, verifiedPersonId, code, actor);
+  }
+
   // Atomically claim the pending request to prevent concurrent approve/deny races
   const claimed = await DeviceAuthRequest.findOneAndUpdate(
-    {
-      _id: requestId,
-      person: verifiedPersonId,
-      kind: "approval",
-      status: "pending",
-      expiresAt: { $gt: new Date() },
-    },
+    pendingApprovalFilter(requestId, verifiedPersonId),
     { $set: { status: action === "deny" ? "denied" : "processing" } },
     { new: true }
   );
@@ -434,7 +537,11 @@ export const respondToDeviceApproval = async (
     throw err;
   }
 
-  notifyApprovalResolved(requestId, { status: "approved", groups: secrets });
+  notifyApprovalResolved(requestId, {
+    status: "approved",
+    groups: secrets,
+    personId: verifiedPersonId,
+  });
   emitAccountInvalidation(verifiedPersonId, actor);
   deviceAuthLogger.info("device_auth.approval_approved", {
     personId: verifiedPersonId,
