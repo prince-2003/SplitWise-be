@@ -63,6 +63,44 @@ const isPristinePerson = async (
   return true;
 };
 
+/**
+ * An invitee's first device may become account-trusted when it claims its personal
+ * invite link, but only if the account holds nothing beyond this one invite: no
+ * account keys, passkeys or recovery codes, no device keys or membership in any
+ * other group, and no device-auth request. The claim token is a one-time secret
+ * held by the invitee (and the inviter who issued it), so trusting the claimant
+ * can never expose another group's data. Anything more (e.g. invited to a second
+ * group, or already has a device) stays group-only until a trusted device approves.
+ */
+const isFirstDeviceForInvitee = async (
+  person: Pick<IPerson, "publicKeys" | "passkeys" | "recoveryCodes"> & { _id?: any },
+  groupId: string,
+  session: mongoose.ClientSession
+): Promise<boolean> => {
+  const hasAny = (v: unknown) => Array.isArray(v) && v.length > 0;
+  if (hasAny(person.publicKeys) || hasAny(person.passkeys) || hasAny(person.recoveryCodes)) {
+    return false;
+  }
+  // Sequential (not Promise.all): operations sharing one transaction session must not run concurrently.
+  if (
+    await Balance.exists({ person: person._id, group: { $ne: groupId } }).session(session)
+  ) {
+    return false;
+  }
+  if (
+    await Balance.exists({ person: person._id, "publicKeys.0": { $exists: true } }).session(
+      session
+    )
+  ) {
+    return false;
+  }
+  if (await Group.exists({ members: person._id, _id: { $ne: groupId } }).session(session)) {
+    return false;
+  }
+  if (await DeviceAuthRequest.exists({ person: person._id }).session(session)) return false;
+  return true;
+};
+
 export const addMember = async (
   groupId: string,
   memberDetails: IPerson,
@@ -449,39 +487,60 @@ export const claimMemberToken = async (
   }
 
   const personIdStr = existingDoc.person.toString();
-  const person = await Person.findById(personIdStr)
-    .select("name email")
-    .lean();
-
-  // One-time group invite claims are unauthenticated and must grant strictly group-only access.
-  const trustedForAccount = false;
-
   const addedAt = new Date().toISOString();
   const label = (deviceLabel || "Primary device").slice(0, 60);
-  const deviceEntry = buildDeviceEntry(safeJwk, {
-    kid,
-    label,
-    addedAt,
-    trustedForAccount,
-  });
 
-  const claimed = await Balance.findOneAndUpdate(
-    { group: groupId, claimToken, claimTokenExpiresAt: { $gt: new Date() } },
-    {
-      $set: { claimToken: null, claimTokenExpiresAt: null },
-      $push: {
-        publicKeys: {
-          $each: [deviceEntry],
-          $slice: -MAX_DEVICES,
+  const { claimed, person, trustedForAccount } = await runInTransaction(async (session) => {
+    const person = await Person.findById(personIdStr)
+      .select("name email publicKeys passkeys recoveryCodes")
+      .session(session)
+      .lean();
+
+    // The invitee's very first device becomes their account device (see
+    // isFirstDeviceForInvitee); otherwise the claim is strictly group-only.
+    let trusted = false;
+    if (person && (await isFirstDeviceForInvitee(person, groupId, session))) {
+      // Race-safe bind: only applies while the Person still has no account credentials.
+      const bound = await Person.updateOne(
+        {
+          _id: personIdStr,
+          "publicKeys.0": { $exists: false },
+          "passkeys.0": { $exists: false },
+          "recoveryCodes.0": { $exists: false },
+        },
+        { $set: { publicKeys: [{ kid, jwk: safeJwk, label, addedAt }] } },
+        { session }
+      );
+      trusted = (bound?.matchedCount ?? 0) > 0;
+    }
+
+    const deviceEntry = buildDeviceEntry(safeJwk, {
+      kid,
+      label,
+      addedAt,
+      trustedForAccount: trusted,
+    });
+
+    const claimed = await Balance.findOneAndUpdate(
+      { group: groupId, claimToken, claimTokenExpiresAt: { $gt: new Date() } },
+      {
+        $set: { claimToken: null, claimTokenExpiresAt: null },
+        $push: {
+          publicKeys: {
+            $each: [deviceEntry],
+            $slice: -MAX_DEVICES,
+          },
         },
       },
-    },
-    { new: true }
-  );
+      { new: true, session }
+    );
 
-  if (!claimed) {
-    throw new ForbiddenError("Invalid or already-claimed invite token.");
-  }
+    if (!claimed) {
+      // Aborts the transaction, so a Person key bound above is rolled back.
+      throw new ForbiddenError("Invalid or already-claimed invite token.");
+    }
+    return { claimed, person, trustedForAccount: trusted };
+  });
 
   notifyQueryInvalidation(
     [personIdStr],

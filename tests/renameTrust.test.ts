@@ -109,6 +109,19 @@ describe('PATCH /groups/:groupId/me requires an account-trusted device and retur
     try {
       const alice = await signup(baseUrl, 'Alice', 'alice-rt@splitr.app');
 
+      // Group 2 first: Alice + Bob + Dave. Bob is invited to two groups before claiming, so his
+      // group 1 claim link must stay group-only (trusting it would expose group 2 to group 1's inviter).
+      const g2 = await signedFetch(baseUrl, 'POST', '/groups', alice, {
+        name: 'Flat',
+        category: 'apartment',
+        members: [
+          { name: 'Alice', email: 'alice-rt@splitr.app' },
+          { name: 'Bob', email: 'bob-rt@splitr.app' },
+          { name: 'Dave', email: 'dave-rt@splitr.app' },
+        ],
+      });
+      assert.equal(g2.status, 201);
+
       // Group 1: Alice + Bob (Bob claims via the claim link -> trustedForAccount: false)
       const g1 = await signedFetch(baseUrl, 'POST', '/groups', alice, {
         name: 'Trip',
@@ -128,22 +141,12 @@ describe('PATCH /groups/:groupId/me requires an account-trusted device and retur
         body: JSON.stringify({ claimToken: g1.json.claimTokens[bobId], publicKeyJwk: bobKp.publicKeyJwk }),
       });
       assert.equal(claim.status, 200);
+      assert.equal(((await claim.json()) as any).trustedForAccount, false);
       const bob: Actor = { personId: bobId, keyPair: bobKp };
 
       // Sanity: Bob's claimed key is a working group key but not account-trusted
       assert.equal((await signedFetch(baseUrl, 'GET', `/groups/${g1Id}/expenses`, bob)).status, 200);
       assert.equal((await signedFetch(baseUrl, 'GET', '/users/me/groups', bob)).status, 403);
-
-      // Group 2: Alice + Dave (Dave only exists in group 2)
-      const g2 = await signedFetch(baseUrl, 'POST', '/groups', alice, {
-        name: 'Flat',
-        category: 'apartment',
-        members: [
-          { name: 'Alice', email: 'alice-rt@splitr.app' },
-          { name: 'Dave', email: 'dave-rt@splitr.app' },
-        ],
-      });
-      assert.equal(g2.status, 201);
 
       // 1. Group-only key cannot rename the global Person.name
       const bobRename = await signedFetch(baseUrl, 'PATCH', `/groups/${g1Id}/me`, bob, { name: 'Robert' });
