@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { Person, IPerson } from "@/models/user";
 import { generateToken } from "@/utils/crypto";
+import { newClaimTokenExpiry } from "@/utils/inviteExpiry";
 import { parsePublicKeyJwk } from "@/utils/deviceKeys";
 import { logger } from "@/utils/logger";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
@@ -104,17 +105,18 @@ export const personIdHasAccountCredentials = async (
  *    Handing that token to the inviter would let them bind their own key to a registered user's
  *    member slot and impersonate them; the real user unlocks the group from a trusted device instead.
  */
-export const issueOneTimeClaimToken = async (
+export const issueOneTimeClaimTokenWithExpiry = async (
   personId: string,
   groupId: string,
   session?: mongoose.ClientSession
-): Promise<string | null> => {
+): Promise<{ claimToken: string | null; expiresAt: Date | null }> => {
+  const none = { claimToken: null, expiresAt: null };
   const query = Balance.findOne({ person: personId, group: groupId });
   if (session) query.session(session);
   const existing = await query;
   if (existing) {
     const hasKey = Array.isArray(existing.publicKeys) && existing.publicKeys.length > 0;
-    if (hasKey) return null;
+    if (hasKey) return none;
   }
 
   const isRegistered = await personIdHasAccountCredentials(personId, session);
@@ -124,18 +126,34 @@ export const issueOneTimeClaimToken = async (
       // Invalidate any stale token (e.g. issued before the user registered) instead of returning it.
       if (existing.claimToken) {
         existing.claimToken = null;
+        existing.claimTokenExpiresAt = null;
         await existing.save(session ? { session } : undefined);
       }
-      return null;
+      return none;
     }
-    if (existing.claimToken) return existing.claimToken;
+    const now = Date.now();
+    if (existing.claimToken) {
+      const current = existing.claimTokenExpiresAt ? new Date(existing.claimTokenExpiresAt) : null;
+      if (!current) {
+        // Legacy token without expiry: stamp lazily so existing invites keep working for one TTL.
+        const stamped = newClaimTokenExpiry(now);
+        existing.claimTokenExpiresAt = stamped;
+        await existing.save(session ? { session } : undefined);
+        return { claimToken: existing.claimToken, expiresAt: stamped };
+      }
+      if (current.getTime() > now) return { claimToken: existing.claimToken, expiresAt: current };
+      // Expired: fall through and issue a fresh one.
+    }
     const newToken = generateToken();
+    const expiresAt = newClaimTokenExpiry(now);
     existing.claimToken = newToken;
+    existing.claimTokenExpiresAt = expiresAt;
     await existing.save(session ? { session } : undefined);
-    return newToken;
+    return { claimToken: newToken, expiresAt };
   }
 
   const claimToken = isRegistered ? null : generateToken();
+  const expiresAt = claimToken ? newClaimTokenExpiry() : null;
   await Balance.create(
     [
       {
@@ -144,13 +162,21 @@ export const issueOneTimeClaimToken = async (
         amount: 0,
         amountPaise: 0,
         claimToken,
+        claimTokenExpiresAt: expiresAt,
         publicKeys: [],
       },
     ],
     session ? { session } : undefined
   );
-  return claimToken;
+  return { claimToken, expiresAt };
 };
+
+export const issueOneTimeClaimToken = async (
+  personId: string,
+  groupId: string,
+  session?: mongoose.ClientSession
+): Promise<string | null> =>
+  (await issueOneTimeClaimTokenWithExpiry(personId, groupId, session)).claimToken;
 
 export const DIRECT_LEDGER_LEAVE_MESSAGE = "Leave isn't available for 1:1 ledgers.";
 export const DIRECT_LEDGER_KICK_MESSAGE = "Members can't be removed from a 1:1 ledger.";

@@ -8,6 +8,11 @@ import { Settlement } from "@/models/settlement";
 import { Person, IPerson } from "@/models/user";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { runInTransaction } from "@/utils/db";
+import {
+  CLAIM_TOKEN_EXPIRED_MESSAGE,
+  newClaimTokenExpiry,
+  newGroupInviteExpiry,
+} from "@/utils/inviteExpiry";
 import { MAX_DEVICES, parsePublicKeyJwk } from "@/utils/deviceKeys";
 import {
   BadRequestError,
@@ -30,7 +35,7 @@ import {
   findOrCreatePerson,
   formatSafeGroup,
   groupLogger,
-  issueOneTimeClaimToken,
+  issueOneTimeClaimTokenWithExpiry,
 } from "./shared";
 
 const DELETED_EMAIL_REJECTION = "This email cannot be used.";
@@ -103,7 +108,7 @@ export const addMember = async (
   const person = await findOrCreatePerson(memberDetails);
   const personIdStr = person._id!.toString();
 
-  const { updatedGroup, claimToken, memberIds, convertedFromDirect } = await runInTransaction(
+  const { updatedGroup, claimToken, claimTokenExpiresAt, memberIds, convertedFromDirect } = await runInTransaction(
     async (session) => {
       const existingGroup = await Group.findById(groupId)
         .populate("members", "name email")
@@ -148,7 +153,7 @@ export const addMember = async (
         { new: true, session }
       ).populate("members", "name upiId");
 
-      const token = await issueOneTimeClaimToken(
+      const issued = await issueOneTimeClaimTokenWithExpiry(
         personIdStr,
         groupId,
         session
@@ -161,7 +166,8 @@ export const addMember = async (
 
       return {
         updatedGroup: nextGroup,
-        claimToken: token,
+        claimToken: issued.claimToken,
+        claimTokenExpiresAt: issued.expiresAt,
         memberIds: ids,
         convertedFromDirect: Boolean(conversion),
       };
@@ -180,6 +186,7 @@ export const addMember = async (
   return {
     group: updatedGroup ? formatSafeGroup(updatedGroup) : updatedGroup,
     claimToken,
+    claimTokenExpiresAt,
     convertedFromDirect,
   };
 };
@@ -350,7 +357,7 @@ export const joinGroup = async (
         }
         await Balance.updateOne(
           { _id: existingBalance._id },
-          { $set: { publicKeys: keys, claimToken: null } },
+          { $set: { publicKeys: keys, claimToken: null, claimTokenExpiresAt: null } },
           { session }
         );
       } else {
@@ -363,6 +370,7 @@ export const joinGroup = async (
               amountPaise: 0,
               publicKeys: [deviceEntry],
               claimToken: null,
+              claimTokenExpiresAt: null,
             },
           ],
           { session }
@@ -425,10 +433,19 @@ export const claimMemberToken = async (
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
 
   const existingDoc = await Balance.findOne({ group: groupId, claimToken })
-    .select("person")
+    .select("person claimTokenExpiresAt")
     .lean();
   if (!existingDoc) {
     throw new ForbiddenError("Invalid or already-claimed invite token.");
+  }
+  if (!existingDoc.claimTokenExpiresAt) {
+    // Legacy token issued before expiry existed: stamp lazily so it keeps working for one TTL.
+    await Balance.updateOne(
+      { _id: existingDoc._id, claimToken, claimTokenExpiresAt: { $in: [null, undefined] } },
+      { $set: { claimTokenExpiresAt: newClaimTokenExpiry() } }
+    );
+  } else if (new Date(existingDoc.claimTokenExpiresAt).getTime() <= Date.now()) {
+    throw new ForbiddenError(CLAIM_TOKEN_EXPIRED_MESSAGE);
   }
 
   const personIdStr = existingDoc.person.toString();
@@ -449,9 +466,9 @@ export const claimMemberToken = async (
   });
 
   const claimed = await Balance.findOneAndUpdate(
-    { group: groupId, claimToken },
+    { group: groupId, claimToken, claimTokenExpiresAt: { $gt: new Date() } },
     {
-      $set: { claimToken: null },
+      $set: { claimToken: null, claimTokenExpiresAt: null },
       $push: {
         publicKeys: {
           $each: [deviceEntry],
@@ -596,6 +613,7 @@ export const kickMember = async (
     }
     // Rotate groupSecret so the removed member immediately loses read and enrollment access
     group.groupSecret = randomUUID();
+    group.groupSecretExpiresAt = newGroupInviteExpiry();
     // A stale pair key on a >2-member group (pre-conversion data) no longer describes a 1:1.
     if (group.directPairKey) group.directPairKey = undefined;
     await group.save({ session });
@@ -604,6 +622,7 @@ export const kickMember = async (
     if (balance) {
       balance.publicKeys = [];
       balance.claimToken = null;
+      balance.claimTokenExpiresAt = null;
       balance.deviceLinkToken = null;
       balance.deviceLinkExpiresAt = null;
       balance.markModified("publicKeys");
@@ -682,6 +701,7 @@ export const leaveGroup = async (
       group.kittyHolder = null;
     }
     group.groupSecret = randomUUID();
+    group.groupSecretExpiresAt = newGroupInviteExpiry();
     if (group.directPairKey) group.directPairKey = undefined;
     await group.save({ session });
     await closePendingLedgerItemsForDeparture(groupId, personId, session);
@@ -689,6 +709,7 @@ export const leaveGroup = async (
     if (balance) {
       balance.publicKeys = [];
       balance.claimToken = null;
+      balance.claimTokenExpiresAt = null;
       balance.deviceLinkToken = null;
       balance.deviceLinkExpiresAt = null;
       balance.markModified("publicKeys");
@@ -720,4 +741,45 @@ export const leaveGroup = async (
     groupId,
     personId,
   });
+};
+
+/**
+ * Issues a fresh one-time claim link token (new token, new expiry) for a member who has not
+ * claimed their seat yet. Any previously shared token for the slot stops working.
+ * Registered users get `claimToken: null`: they unlock the group from their own device instead.
+ */
+export const inviteMember = async (
+  groupId: string,
+  personId: string
+): Promise<{ claimToken: string | null; expiresAt: Date | null; message?: string }> => {
+  const group = await Group.findOne({ _id: groupId, members: personId }).select("_id").lean();
+  if (!group) throw new NotFoundError("Member not found in this group.");
+
+  const balance = await Balance.findOne({ person: personId, group: groupId })
+    .select("publicKeys")
+    .lean();
+  if (Array.isArray(balance?.publicKeys) && balance!.publicKeys!.length > 0) {
+    throw new ConflictError("This member has already claimed their seat.");
+  }
+
+  if (balance) {
+    await Balance.updateOne(
+      { _id: balance._id },
+      { $set: { claimToken: null, claimTokenExpiresAt: null } }
+    );
+  }
+  const issued = await issueOneTimeClaimTokenWithExpiry(personId, groupId);
+  groupLogger.info("group.member_invite_reissued", {
+    groupId,
+    personId,
+    issued: Boolean(issued.claimToken),
+  });
+  if (!issued.claimToken) {
+    return {
+      claimToken: null,
+      expiresAt: null,
+      message: "This member has an account and can unlock the group from their own device.",
+    };
+  }
+  return { claimToken: issued.claimToken, expiresAt: issued.expiresAt };
 };

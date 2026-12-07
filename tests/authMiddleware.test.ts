@@ -90,7 +90,12 @@ describe('middleware/auth — verifyInviteSecret', () => {
   it('calls next(), strips groupSecret from res.locals.group, and returns 500 on DB error', async (t) => {
     const groupId = newObjectId();
     t.mock.method(Group, 'findById', () =>
-      createQueryMock({ _id: groupId, name: 'Trip', groupSecret: 'valid-secret' })
+      createQueryMock({
+        _id: groupId,
+        name: 'Trip',
+        groupSecret: 'valid-secret',
+        groupSecretExpiresAt: new Date(Date.now() + 86_400_000),
+      })
     );
 
     const req = createMockReq({
@@ -612,7 +617,13 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     assert.equal(calls[0].filter.group, null);
 
     t.mock.method(Group, 'findById', () =>
-      createQueryMock({ _id: groupId, owner: ownerId, groupSecret: 'inv-sec', members: [ownerId, memberId] })
+      createQueryMock({
+        _id: groupId,
+        owner: ownerId,
+        groupSecret: 'inv-sec',
+        groupSecretExpiresAt: new Date(Date.now() + 86_400_000),
+        members: [ownerId, memberId],
+      })
     );
     t.mock.method(Balance, 'findOne', () =>
       createQueryMock({ group: groupId, person: memberId, publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk }] })

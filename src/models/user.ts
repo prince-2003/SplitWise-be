@@ -85,7 +85,7 @@ const personSchema = new Schema<IPerson>({
     unique: true,
     trim: true,
     lowercase: true,
-    match: [/.+\@.+\..+/, 'Please fill a valid email address']
+    match: [/.+@.+\..+/, 'Please fill a valid email address']
   },
   name: {
     type: String,

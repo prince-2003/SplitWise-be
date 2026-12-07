@@ -1,5 +1,6 @@
 import { Schema, model, Document, Types } from 'mongoose';
 import { randomUUID } from 'crypto';
+import { newGroupInviteExpiry } from '../utils/inviteExpiry';
 
 export const GROUP_CATEGORIES = [
   'trip', 'travel', 'vacation', 'rent', 'apartment', 'house',
@@ -13,6 +14,8 @@ export interface IGroup extends Document {
   members: Types.ObjectId[];
   owner?: Types.ObjectId;
   groupSecret: string; // shared secret embedded in the invite link
+  /** When the invite secret stops being accepted; absent on legacy groups (lazily stamped). */
+  groupSecretExpiresAt?: Date | null;
   directPairKey?: string;
   /** Set when a 1:1 ledger was converted into a normal group by adding a third person. */
   convertedFromDirectAt?: Date | null;
@@ -46,6 +49,10 @@ const groupSchema = new Schema<IGroup>({
     required: true,
     select: false,
     default: () => randomUUID(), // auto-generated, never changes unless rotated
+  },
+  groupSecretExpiresAt: {
+    type: Date,
+    default: () => newGroupInviteExpiry(),
   },
   directPairKey: {
     type: String,

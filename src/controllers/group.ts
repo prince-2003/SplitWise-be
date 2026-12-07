@@ -7,6 +7,7 @@ import {
   joinGroup,
   getGroupById,
   claimMemberToken,
+  inviteMember,
   getGroupInviteSecret,
   rotateGroupInviteSecret,
   createDeviceLinkToken,
@@ -42,7 +43,9 @@ export const createGroupHandler = async (req: Request, res: Response) => {
     const body = {
       group: result.group,
       groupSecret: result.groupSecret,
+      groupSecretExpiresAt: result.groupSecretExpiresAt,
       claimTokens: result.claimTokens,
+      claimTokenExpiresAt: result.claimTokenExpiresAt,
       message: "Share each member's one-time claimToken with them so they can claim their private rotating token.",
     };
     if (verifiedPersonId) {
@@ -112,6 +115,7 @@ export const addMemberToGroupHandler = async (req: Request, res: Response) => {
     const body = {
       group: result.group,
       claimToken: result.claimToken,
+      claimTokenExpiresAt: result.claimTokenExpiresAt,
       message: 'Share this one-time claimToken with the new member.',
     };
     if (verifiedPersonId) {
@@ -137,8 +141,14 @@ export const claimMemberTokenHandler = async (req: Request, res: Response) => {
 export const getInviteSecretHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const groupSecret = await getGroupInviteSecret(groupId);
-    return res.status(200).json({ groupSecret });
+    const verifiedPersonId: string | undefined = res.locals.verifiedPersonId;
+    const { groupSecret, expiresAt } = await getGroupInviteSecret(
+      groupId,
+      verifiedPersonId
+        ? { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid }
+        : undefined
+    );
+    return res.status(200).json({ groupSecret, expiresAt });
   } catch (error) {
     return sendErrorResponse(res, error);
   }
@@ -148,11 +158,11 @@ export const rotateInviteSecretHandler = async (req: Request, res: Response) => 
   try {
     const { groupId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
-    const groupSecret = await rotateGroupInviteSecret(groupId, verifiedPersonId, {
+    const { groupSecret, expiresAt } = await rotateGroupInviteSecret(groupId, verifiedPersonId, {
       personId: verifiedPersonId,
       kid: res.locals.verifiedKeyKid,
     });
-    const body = { groupSecret };
+    const body = { groupSecret, expiresAt };
     await persistIdempotency(groupId, verifiedPersonId, res, 200, body);
     return res.status(200).json(body);
   } catch (error) {
@@ -226,6 +236,18 @@ export const recoverMemberDeviceHandler = async (req: Request, res: Response) =>
     const result = await createMemberRecoveryToken(groupId, verifiedPersonId, personId);
     await persistIdempotency(groupId, verifiedPersonId, res, 200, result);
     return res.status(200).json(result);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+export const inviteMemberHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId, personId } = req.params;
+    const verifiedPersonId: string = res.locals.verifiedPersonId;
+    const body = await inviteMember(groupId, personId);
+    await persistIdempotency(groupId, verifiedPersonId, res, 200, body);
+    return res.status(200).json(body);
   } catch (error) {
     return sendErrorResponse(res, error);
   }

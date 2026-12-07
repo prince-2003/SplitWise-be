@@ -1,0 +1,502 @@
+import mongoose from "mongoose";
+import { Group } from "@/models/group";
+import { Balance } from "@/models/balance";
+import { Settlement, readSettlementStatus } from "@/models/settlement";
+import { sendPushToPerson } from "@/utils/webPush";
+import { runInTransaction } from "@/utils/db";
+import { serializeError } from "@/utils/logger";
+import { fromPaise, readPaise, toPaise } from "@/utils/money";
+import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
+import { PaginationQuery, expensesLogger } from "./shared";
+import { addDeltaPaise, applyBalanceDeltas, readNetPaise } from "./balances";
+
+export const getSettlements = async (groupId: string) => {
+  const rawBalancesQuery = Balance.find({ group: groupId }).populate('person', 'name');
+  if (typeof (rawBalancesQuery as any).limit === 'function') {
+    rawBalancesQuery.limit(200);
+  }
+  const rawBalances = await rawBalancesQuery.lean();
+
+  const debtors: { person: any; paise: number }[] = [];
+  const creditors: { person: any; paise: number }[] = [];
+
+  for (const b of rawBalances) {
+    const paise = readPaise(b);
+    if (paise < 0) {
+      debtors.push({ person: b.person, paise: -paise });
+    } else if (paise > 0) {
+      creditors.push({ person: b.person, paise });
+    }
+  }
+
+  const transactions: { from: any; to: any; amount: number }[] = [];
+
+  while (debtors.length > 0 && creditors.length > 0) {
+    let maxDebtorIdx = 0;
+    for (let i = 1; i < debtors.length; i++) {
+      if (debtors[i].paise > debtors[maxDebtorIdx].paise) maxDebtorIdx = i;
+    }
+    let maxCreditorIdx = 0;
+    for (let i = 1; i < creditors.length; i++) {
+      if (creditors[i].paise > creditors[maxCreditorIdx].paise) maxCreditorIdx = i;
+    }
+
+    const debtor = debtors[maxDebtorIdx];
+    const creditor = creditors[maxCreditorIdx];
+    const transferPaise = Math.min(debtor.paise, creditor.paise);
+
+    if (transferPaise > 0) {
+      transactions.push({
+        from: debtor.person,
+        to: creditor.person,
+        amount: fromPaise(transferPaise),
+      });
+    }
+
+    debtor.paise -= transferPaise;
+    creditor.paise -= transferPaise;
+
+    if (debtor.paise === 0) debtors.splice(maxDebtorIdx, 1);
+    if (creditor.paise === 0) creditors.splice(maxCreditorIdx, 1);
+  }
+  return transactions;
+};
+
+const settlementLogger = expensesLogger.child({ feature: "settlements" });
+
+const settlementInvalidationKeys = (groupId: string): string[][] => [
+  ["group", groupId, "settlements"],
+  ["group", groupId, "settlementsHistory"],
+  ["group", groupId, "balances"],
+];
+
+/** Settlement docs written before the confirmation flow are confirmed (they already moved balances). */
+const LEGACY_OR_CONFIRMED_FILTER = {
+  $or: [{ status: "confirmed" }, { status: { $exists: false } }],
+};
+
+/**
+ * Validates a settlement amount against CURRENT net balances: the payer must owe, the receiver must
+ * be owed, and the amount may not exceed either side. Returns an error message or null.
+ * `perspective` only changes the wording (the debtor recording their own payment sees "you").
+ */
+const checkSettlementAgainstBalances = (
+  fromNetPaise: number,
+  toNetPaise: number,
+  amountPaise: number,
+  perspective: "debtor" | "other"
+): string | null => {
+  const asDebtor = perspective === "debtor";
+  if (fromNetPaise >= 0) {
+    return asDebtor
+      ? "You do not have an outstanding debt to settle in this group."
+      : "The payer does not have an outstanding debt in this group.";
+  }
+  if (amountPaise > Math.abs(fromNetPaise)) {
+    return asDebtor
+      ? "Settlement amount cannot exceed your outstanding debt."
+      : "Settlement amount cannot exceed the payer's outstanding debt.";
+  }
+  if (toNetPaise <= 0) {
+    return "Recipient does not have a positive creditor balance in this group.";
+  }
+  if (amountPaise > toNetPaise) {
+    return "Settlement amount cannot exceed recipient's owed balance.";
+  }
+  return null;
+};
+
+const sumPendingPaise = async (
+  groupId: string,
+  fromPersonId: string,
+  toPersonId: string,
+  session: mongoose.ClientSession
+): Promise<number> => {
+  const pending = await Settlement.find({
+    group: groupId,
+    from: fromPersonId,
+    to: toPersonId,
+    status: "pending",
+  })
+    .select("amount amountPaise")
+    .session(session)
+    .lean();
+  return (pending || []).reduce((sum: number, s: any) => sum + readPaise(s), 0);
+};
+
+const applySettlementDeltas = async (
+  groupId: string,
+  fromPersonId: string | mongoose.Types.ObjectId,
+  toPersonId: string | mongoose.Types.ObjectId,
+  amountPaise: number,
+  session: mongoose.ClientSession
+) => {
+  // from pays to → from balance goes up (less owed), to balance goes down
+  const deltasPaise = new Map<string, number>();
+  addDeltaPaise(deltasPaise, fromPersonId, amountPaise);
+  addDeltaPaise(deltasPaise, toPersonId, -amountPaise);
+  await applyBalanceDeltas(groupId, deltasPaise, session);
+};
+
+/**
+ * Record that a debt has been paid between two people in a group.
+ *
+ * - Recorded by the debtor (`from`): created as `pending`; balances are NOT touched until the
+ *   creditor confirms. Pending totals to the same creditor may not exceed what is owed (409).
+ * - Recorded by the creditor (`to`, "payment received"): confirmed immediately and balances applied.
+ *
+ * `recordedById` defaults to the actor, then to `fromPersonId` (debtor-recorded).
+ */
+export const recordSettlement = async (
+  groupId: string,
+  fromPersonId: string,
+  toPersonId: string,
+  amount: number,
+  note?: string,
+  actor?: QueryInvalidationActor,
+  recordedById?: string
+) => {
+  const recordedBy = recordedById ?? actor?.personId ?? fromPersonId;
+  const creditorRecorded = recordedBy === toPersonId && recordedBy !== fromPersonId;
+
+  const { settlement, memberIds } = await runInTransaction(async (session) => {
+    const group = await Group.findById(groupId).session(session);
+    if (!group) throw new NotFoundError("Group not found.");
+    if (group.archivedAt) throw new BadRequestError("This group is archived.");
+
+    const memberIdsSet = new Set(group.members.map((id) => id.toString()));
+    if (!memberIdsSet.has(fromPersonId) || !memberIdsSet.has(toPersonId)) {
+      throw new BadRequestError("Both people must be members of this group.");
+    }
+
+    if (fromPersonId === toPersonId) {
+      throw new BadRequestError("You cannot record a settlement with yourself.");
+    }
+
+    if (recordedBy !== fromPersonId && recordedBy !== toPersonId) {
+      throw new ForbiddenError("You can only record payments you made or received.");
+    }
+
+    const amountPaise = toPaise(amount);
+    if (amountPaise <= 0) throw new BadRequestError("Settlement amount must be greater than zero.");
+
+    const fromNetPaise = await readNetPaise(groupId, fromPersonId, session);
+    const toNetPaise = await readNetPaise(groupId, toPersonId, session);
+    const problem = checkSettlementAgainstBalances(
+      fromNetPaise,
+      toNetPaise,
+      amountPaise,
+      creditorRecorded ? "other" : "debtor"
+    );
+    if (problem) throw new BadRequestError(problem);
+
+    const now = new Date();
+    if (creditorRecorded) {
+      await applySettlementDeltas(groupId, fromPersonId, toPersonId, amountPaise, session);
+    } else {
+      const pendingPaise = await sumPendingPaise(groupId, fromPersonId, toPersonId, session);
+      const capPaise = Math.min(Math.abs(fromNetPaise), toNetPaise);
+      if (pendingPaise + amountPaise > capPaise) {
+        throw new ConflictError(
+          `You already have ${fromPaise(pendingPaise).toFixed(2)} awaiting confirmation to this person; ` +
+            "this payment would take the pending total above what you owe.",
+          { pendingAmount: fromPaise(pendingPaise), maxAmount: fromPaise(Math.max(capPaise - pendingPaise, 0)) }
+        );
+      }
+    }
+
+    const created = await Settlement.create(
+      [{
+        group: groupId,
+        from: fromPersonId,
+        to: toPersonId,
+        amount: fromPaise(amountPaise),
+        amountPaise,
+        note,
+        status: creditorRecorded ? "confirmed" : "pending",
+        recordedBy,
+        confirmedAt: creditorRecorded ? now : null,
+        respondedBy: creditorRecorded ? recordedBy : null,
+        respondedAt: creditorRecorded ? now : null,
+      }],
+      { session }
+    );
+
+    return { settlement: created[0], memberIds: Array.from(memberIdsSet) };
+  });
+
+  notifyQueryInvalidation(memberIds, settlementInvalidationKeys(groupId), actor);
+
+  if (!creditorRecorded) {
+    // Privacy-safe push (fixed template, no amounts/names) asking the creditor to confirm.
+    void sendPushToPerson(toPersonId, { groupId, kind: "settlement_pending" }).catch((err) => {
+      settlementLogger.warn("settlement.push_dispatch_failed", {
+        groupId,
+        toPersonId,
+        error: serializeError(err),
+      });
+    });
+  }
+
+  settlementLogger.info(creditorRecorded ? "settlement.recorded_confirmed" : "settlement.recorded_pending", {
+    groupId,
+    settlementId: settlement._id?.toString(),
+    fromPersonId,
+    toPersonId,
+    recordedBy,
+    amount: settlement.amount,
+  });
+
+  return settlement;
+};
+
+const loadSettlementForUpdate = async (
+  groupId: string,
+  settlementId: string,
+  session: mongoose.ClientSession
+) => {
+  const [settlement, group] = await Promise.all([
+    Settlement.findOne({ _id: settlementId, group: groupId }).session(session),
+    Group.findById(groupId).session(session),
+  ]);
+  if (!settlement) throw new NotFoundError("Settlement not found.");
+  if (!group) throw new NotFoundError("Group not found.");
+  if (group.archivedAt) throw new BadRequestError("This group is archived.");
+  return { settlement, group, status: readSettlementStatus(settlement) };
+};
+
+/** Moves a pending settlement to a terminal status; throws 409 if it was resolved concurrently. */
+const transitionPending = async (
+  groupId: string,
+  settlementId: string,
+  set: Record<string, unknown>,
+  session: mongoose.ClientSession
+) => {
+  const res: any = await Settlement.updateOne(
+    { _id: settlementId, group: groupId, status: "pending" },
+    { $set: set },
+    { session }
+  );
+  if (!res || res.matchedCount === 0) {
+    throw new ConflictError("This payment is no longer pending.");
+  }
+};
+
+const fetchSettlementView = async (settlementId: string, session: mongoose.ClientSession) => {
+  const doc: any = await Settlement.findById(settlementId).session(session).lean();
+  return doc ? { ...doc, status: readSettlementStatus(doc), amount: fromPaise(readPaise(doc)) } : doc;
+};
+
+/**
+ * Creditor confirms a pending settlement. The amount is re-validated against CURRENT balances
+ * (they may have moved since the debtor recorded it) and applied atomically.
+ */
+export const confirmSettlement = async (
+  groupId: string,
+  settlementId: string,
+  verifiedPersonId: string,
+  actor?: QueryInvalidationActor
+) => {
+  const { view, memberIds } = await runInTransaction(async (session) => {
+    const { settlement, group, status } = await loadSettlementForUpdate(groupId, settlementId, session);
+    const fromId = settlement.from.toString();
+    const toId = settlement.to.toString();
+    if (toId !== verifiedPersonId) {
+      throw new ForbiddenError("Only the person who received this payment can confirm it.");
+    }
+    if (status !== "pending") {
+      throw new ConflictError(`This payment is already ${status}.`);
+    }
+    const members = new Set(group.members.map((m) => m.toString()));
+    if (!members.has(fromId) || !members.has(toId)) {
+      throw new ConflictError("This payment can no longer be confirmed: both people must still be members of this group.");
+    }
+
+    const amountPaise = readPaise(settlement);
+    const [fromNetPaise, toNetPaise] = [
+      await readNetPaise(groupId, fromId, session),
+      await readNetPaise(groupId, toId, session),
+    ];
+    const problem = checkSettlementAgainstBalances(fromNetPaise, toNetPaise, amountPaise, "other");
+    if (problem) {
+      throw new ConflictError(
+        `This payment can no longer be confirmed because balances have changed: ${problem} ` +
+          "Reject it and ask for a new one with the current amount."
+      );
+    }
+
+    const now = new Date();
+    await transitionPending(
+      groupId,
+      settlementId,
+      { status: "confirmed", confirmedAt: now, respondedBy: verifiedPersonId, respondedAt: now },
+      session
+    );
+    await applySettlementDeltas(groupId, fromId, toId, amountPaise, session);
+
+    return {
+      view: await fetchSettlementView(settlementId, session),
+      memberIds: Array.from(members),
+    };
+  });
+
+  notifyQueryInvalidation(memberIds, settlementInvalidationKeys(groupId), actor);
+  settlementLogger.info("settlement.confirmed", { groupId, settlementId, verifiedPersonId });
+  return view;
+};
+
+/** Creditor rejects a pending settlement. Balances are untouched. */
+export const rejectSettlement = async (
+  groupId: string,
+  settlementId: string,
+  verifiedPersonId: string,
+  reason?: string,
+  actor?: QueryInvalidationActor
+) => {
+  const { view, memberIds } = await runInTransaction(async (session) => {
+    const { settlement, group, status } = await loadSettlementForUpdate(groupId, settlementId, session);
+    if (settlement.to.toString() !== verifiedPersonId) {
+      throw new ForbiddenError("Only the person who received this payment can reject it.");
+    }
+    if (status !== "pending") {
+      throw new ConflictError(`This payment is already ${status}.`);
+    }
+    const now = new Date();
+    const trimmed = typeof reason === "string" ? reason.trim().slice(0, 200) : "";
+    await transitionPending(
+      groupId,
+      settlementId,
+      {
+        status: "rejected",
+        respondedBy: verifiedPersonId,
+        respondedAt: now,
+        rejectionReason: trimmed || null,
+      },
+      session
+    );
+    return {
+      view: await fetchSettlementView(settlementId, session),
+      memberIds: group.members.map((m) => m.toString()),
+    };
+  });
+
+  notifyQueryInvalidation(memberIds, settlementInvalidationKeys(groupId), actor);
+  settlementLogger.info("settlement.rejected", { groupId, settlementId, verifiedPersonId });
+  return view;
+};
+
+/**
+ * DELETE on a settlement.
+ * - pending:   the debtor (or group owner) cancels it → 'cancelled'; the creditor → 'rejected'.
+ *              Balances are untouched.
+ * - confirmed: participants or the group owner void it → balances reversed atomically and the
+ *              document is kept as a 'voided' tombstone.
+ */
+export const voidSettlement = async (
+  groupId: string,
+  settlementId: string,
+  verifiedPersonId: string,
+  actor?: QueryInvalidationActor
+): Promise<void> => {
+  const { memberIds, outcome } = await runInTransaction(async (session) => {
+    const { settlement, group, status } = await loadSettlementForUpdate(groupId, settlementId, session);
+    const fromId = settlement.from.toString();
+    const toId = settlement.to.toString();
+    const effectiveOwner = group.owner?.toString() || group.members[0]?.toString();
+    const members = group.members.map((m) => m.toString());
+    const now = new Date();
+
+    if (status === "pending") {
+      if (fromId !== verifiedPersonId && toId !== verifiedPersonId && effectiveOwner !== verifiedPersonId) {
+        throw new ForbiddenError("Only the person who recorded this payment can cancel it.");
+      }
+      const isCreditor = toId === verifiedPersonId && fromId !== verifiedPersonId;
+      await transitionPending(
+        groupId,
+        settlementId,
+        {
+          status: isCreditor ? "rejected" : "cancelled",
+          respondedBy: verifiedPersonId,
+          respondedAt: now,
+        },
+        session
+      );
+      return { memberIds: members, outcome: isCreditor ? "rejected" : "cancelled" };
+    }
+
+    if (status !== "confirmed") {
+      throw new ConflictError(`This payment was already ${status}.`);
+    }
+
+    const isAllowed =
+      fromId === verifiedPersonId || toId === verifiedPersonId || effectiveOwner === verifiedPersonId;
+    if (!isAllowed) {
+      throw new ForbiddenError("Only settlement participants or the group owner can void a settlement.");
+    }
+
+    const res: any = await Settlement.updateOne(
+      { _id: settlementId, group: groupId, ...LEGACY_OR_CONFIRMED_FILTER },
+      { $set: { status: "voided", voidedAt: now, voidedBy: verifiedPersonId } },
+      { session }
+    );
+    if (!res || res.matchedCount === 0) {
+      throw new ConflictError("This payment was already voided.");
+    }
+
+    // Reverse the original application: from owes again, to is owed again.
+    await applySettlementDeltas(groupId, fromId, toId, -readPaise(settlement), session);
+
+    return { memberIds: members, outcome: "voided" };
+  });
+
+  if (memberIds.length > 0) {
+    notifyQueryInvalidation(memberIds, settlementInvalidationKeys(groupId), actor);
+  }
+
+  settlementLogger.info(`settlement.${outcome}`, {
+    groupId,
+    settlementId,
+    verifiedPersonId,
+  });
+};
+
+/** Get all recorded settlement payments for a group */
+export const getSettlementHistory = async (
+  groupId: string,
+  opts?: PaginationQuery
+): Promise<any> => {
+  const filter: Record<string, any> = { group: groupId };
+  if (opts?.before !== undefined) {
+    if (!/^[a-f\d]{24}$/i.test(opts.before)) {
+      throw new BadRequestError("Invalid pagination cursor.");
+    }
+    filter._id = { $lt: opts.before };
+  }
+  const pageSize = Math.min(Math.max(opts?.limit || 50, 1), 100);
+  const query = Settlement.find(filter)
+    .populate('from', 'name')
+    .populate('to', 'name')
+    .sort({ settledAt: -1, _id: -1 });
+
+  if (opts?.paginated || opts?.limit !== undefined || opts?.before !== undefined) {
+    query.limit(pageSize + 1);
+  } else if (typeof (query as any).limit === 'function') {
+    query.limit(200);
+  }
+
+  const rows = (await query.lean()).map((row: any) => ({
+    ...row,
+    // Legacy rows (pre-confirmation flow) have no status and were applied immediately.
+    status: readSettlementStatus(row),
+    amount: fromPaise(readPaise(row)),
+  }));
+  if (!opts?.paginated && opts?.limit === undefined && opts?.before === undefined) {
+    return rows;
+  }
+
+  const hasMore = rows.length > pageSize;
+  const items = hasMore ? rows.slice(0, pageSize) : rows;
+  const nextCursor = hasMore && items.length > 0 ? String((items[items.length - 1] as any)._id) : null;
+  return { items, nextCursor, hasMore };
+};

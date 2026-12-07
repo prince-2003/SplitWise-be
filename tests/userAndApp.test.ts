@@ -5,7 +5,6 @@ import mongoose from 'mongoose';
 import {
   createPerson,
   getMyGroups,
-  updatePersonName,
 } from '@/services/user';
 import {
   createPersonHandler,

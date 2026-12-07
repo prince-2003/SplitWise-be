@@ -592,7 +592,6 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       });
       assert.equal(gRes.status, 201);
       const gJson: any = gRes.json;
-      const groupId = gJson.group._id;
       assert.equal(gJson.claimTokens[aliceId], undefined);
 
       const phoneWs = await openAuthenticatedWs(wsUrl, alicePhone);

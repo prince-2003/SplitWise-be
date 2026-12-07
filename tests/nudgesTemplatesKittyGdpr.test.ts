@@ -260,7 +260,7 @@ function decryptAes128GcmPayload(
   return JSON.parse(padded.subarray(0, padded.length - 1).toString('utf8'));
 }
 
-describe('Wave D backend deliverables', () => {
+describe('Nudges, recurring templates, kitty pool and GDPR', () => {
   it('Nudge inbox: validates debts >= 100 paise, enforces 24h cooldown, dispatches privacy-safe VAPID push & prunes 404/410 subscriptions', async (t) => {
     const db = new InMemoryMongoStore();
     const { baseUrl, close } = await bootRealApp(t, db);

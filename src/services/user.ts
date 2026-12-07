@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import mongoose from 'mongoose';
 import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Expense } from '@/models/expenses';
@@ -7,10 +8,10 @@ import { Nudge } from '@/models/nudge';
 import { Settlement } from '@/models/settlement';
 import { Person, IPerson } from '@/models/user';
 import { listAccountDevices } from '@/services/deviceAuth/devices';
-import { pickClaimedSuccessorOwner } from '@/services/group/shared';
 import { sanitizePasskeySummary } from '@/services/passkey/config';
-import { buildDeletedEmail } from '@/utils/accountConstants';
+import { buildDeletedEmail, isDeletedAccountEmail } from '@/utils/accountConstants';
 import { runInTransaction } from '@/utils/db';
+import { newGroupInviteExpiry } from '@/utils/inviteExpiry';
 import { BadRequestError, ConflictError, NotFoundError } from '@/utils/errors';
 import { parsePublicKeyJwk } from '@/utils/deviceKeys';
 import { logger } from '@/utils/logger';
@@ -23,6 +24,26 @@ import {
 } from '@/ws/deviceAuthWs';
 
 const userLogger = logger.child({ component: 'user' });
+
+/**
+ * Picks the new owner after the current owner's account is deleted: the longest-standing
+ * remaining member, i.e. the earliest entry in `group.members` (append-ordered on join) whose
+ * account has not itself been deleted. `remainingMemberIds` must already exclude the deleting person.
+ */
+const pickLongestStandingSuccessorOwner = async (
+  remainingMemberIds: string[],
+  session: mongoose.ClientSession
+): Promise<string | null> => {
+  if (remainingMemberIds.length === 0) return null;
+  const people = await Person.find({ _id: { $in: remainingMemberIds } })
+    .select('email')
+    .session(session)
+    .lean();
+  const deleted = new Set(
+    people.filter((p: any) => isDeletedAccountEmail(p.email)).map((p: any) => String(p._id))
+  );
+  return remainingMemberIds.find((id) => !deleted.has(id)) ?? null;
+};
 
 export interface CreatePersonInput {
   name: string;
@@ -528,6 +549,7 @@ export const deleteMyAccount = async (
       }
       bal.publicKeys = [];
       bal.claimToken = null;
+      bal.claimTokenExpiresAt = null;
       bal.deviceLinkToken = null;
       bal.deviceLinkExpiresAt = null;
       bal.deviceLinkTrusted = false;
@@ -554,15 +576,14 @@ export const deleteMyAccount = async (
           group.kittyHolder = null;
         }
         group.groupSecret = randomUUID();
+        group.groupSecretExpiresAt = newGroupInviteExpiry();
 
         if (remainingMembers.length === 0) {
           group.archivedAt = group.archivedAt ?? new Date();
           group.owner = undefined;
         } else if (group.owner?.toString() === personId) {
-          // Only a claimed member may inherit ownership; with none, the owner stays the
-          // (anonymized, key-less) deleted account so no claimToken holder can seize the group.
-          const nextOwner = await pickClaimedSuccessorOwner(
-            gid,
+          // Ownership passes to the longest-standing remaining member (earliest in `members`).
+          const nextOwner = await pickLongestStandingSuccessorOwner(
             remainingMembers.map((m) => m.toString()),
             session
           );
@@ -584,8 +605,7 @@ export const deleteMyAccount = async (
           const remainingMembers = group.members.filter(
             (m) => m.toString() !== personId
           );
-          const nextOwner = await pickClaimedSuccessorOwner(
-            gid,
+          const nextOwner = await pickLongestStandingSuccessorOwner(
             remainingMembers.map((m) => m.toString()),
             session
           );
@@ -595,6 +615,7 @@ export const deleteMyAccount = async (
           }
         }
         group.groupSecret = randomUUID();
+        group.groupSecretExpiresAt = newGroupInviteExpiry();
         modifiedUnsettled = true;
         if (modifiedUnsettled) {
           await group.save({ session });

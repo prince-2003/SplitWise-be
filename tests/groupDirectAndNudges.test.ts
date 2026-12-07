@@ -290,7 +290,7 @@ describe('nudge rate limits', () => {
 });
 
 describe('account deletion owner transfer', () => {
-  it('prefers a claimed member and never hands ownership to an unclaimed one', async (t) => {
+  it('hands ownership to the longest-standing remaining member (earliest in members), claimed or not', async (t) => {
     const { db } = setup(t);
     const ownerId = newObjectId();
     const unclaimedId = newObjectId();
@@ -300,7 +300,7 @@ describe('account deletion owner transfer', () => {
       { _id: unclaimedId, name: 'Una', email: 'una@del.test', publicKeys: [] },
       { _id: claimedId, name: 'Cleo', email: 'cleo@del.test', publicKeys: [] }
     );
-    const g1 = newObjectId(); // unclaimed listed before claimed
+    const g1 = newObjectId(); // unclaimed joined before claimed
     const g2 = newObjectId(); // only unclaimed remain
     db.collections.groups.push(
       { _id: g1, name: 'Trip', category: 'trip', owner: ownerId, members: [ownerId, unclaimedId, claimedId], groupSecret: 's1', archivedAt: null },
@@ -318,12 +318,35 @@ describe('account deletion owner transfer', () => {
     await deleteMyAccount(ownerId, { confirmEmail: 'olive@del.test' });
 
     const g1After = db.collections.groups.find((g) => g._id === g1);
-    assert.equal(String(g1After.owner), claimedId);
+    assert.equal(String(g1After.owner), unclaimedId);
     assert.equal(g1After.members.includes(ownerId), false);
 
     const g2After = db.collections.groups.find((g) => g._id === g2);
-    assert.notEqual(String(g2After.owner), unclaimedId);
+    assert.equal(String(g2After.owner), unclaimedId);
     assert.equal(g2After.members.includes(ownerId), false);
+    assert.ok(g2After.groupSecretExpiresAt, 'rotation stamps a fresh invite expiry');
+  });
+
+  it('skips already-deleted members and picks the earliest remaining one', async (t) => {
+    const { db } = setup(t);
+    const ownerId = newObjectId();
+    const goneId = newObjectId();
+    const earlyId = newObjectId();
+    const lateId = newObjectId();
+    db.collections.persons.push(
+      { _id: ownerId, name: 'Olive', email: 'olive2@del.test', publicKeys: [keyEntry()] },
+      { _id: goneId, name: 'Deleted user', email: 'deleted_gone@deleted.splitr.local', publicKeys: [] },
+      { _id: earlyId, name: 'Early', email: 'early@del.test', publicKeys: [] },
+      { _id: lateId, name: 'Late', email: 'late@del.test', publicKeys: [keyEntry()] }
+    );
+    const g = newObjectId();
+    db.collections.groups.push({
+      _id: g, name: 'Trip', category: 'trip', owner: ownerId,
+      members: [ownerId, goneId, earlyId, lateId], groupSecret: 's', archivedAt: null,
+    });
+    await deleteMyAccount(ownerId, { confirmEmail: 'olive2@del.test' });
+    const after = db.collections.groups.find((x) => x._id === g);
+    assert.equal(String(after.owner), earlyId);
   });
 });
 

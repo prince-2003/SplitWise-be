@@ -101,6 +101,7 @@ export const completeDeviceLink = async (
             deviceLinkExpiresAt: null,
             deviceLinkTrusted: false,
             claimToken: null,
+            claimTokenExpiresAt: null,
           },
         },
         { new: false, session }

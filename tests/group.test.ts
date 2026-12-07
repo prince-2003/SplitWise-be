@@ -10,13 +10,11 @@ import {
   archiveGroup,
   claimMemberToken,
   completeDeviceLink,
-  createDeviceLinkToken,
   createGroup,
   createMemberRecoveryToken,
   ensureDirectGroup,
   getGroupById,
   joinGroup,
-  kickMember,
   leaveGroup,
   listMyDevices,
   revokeMyDevice,
@@ -29,7 +27,6 @@ import {
   claimMemberTokenHandler,
   completeDeviceLinkHandler,
   createGroupHandler,
-  ensureDirectGroupHandler,
   joinGroupHandler,
   kickMemberHandler,
   recoverMemberDeviceHandler,
@@ -324,7 +321,9 @@ describe('services/group & controllers/group', () => {
     });
 
     // 1. Even for a user with 0 existing devices, claimMemberToken grants strictly group-only access (trustedForAccount: false)
-    t.mock.method(Balance, 'findOne', () => createQueryMock({ person: personId }));
+    t.mock.method(Balance, 'findOne', () =>
+      createQueryMock({ person: personId, claimTokenExpiresAt: new Date(Date.now() + 86_400_000) })
+    );
     t.mock.method(Person, 'findById', () =>
       createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', publicKeys: [] })
     );
@@ -793,8 +792,9 @@ describe('services/group & controllers/group', () => {
     t.mock.method(Group, 'findByIdAndUpdate', () =>
       createQueryMock({ _id: groupId, groupSecret: 'rotated-uuid', members: [ownerId, memberId] })
     );
-    const newSecret = await rotateGroupInviteSecret(groupId, ownerId);
-    assert.equal(newSecret, 'rotated-uuid');
+    const rotated = await rotateGroupInviteSecret(groupId, ownerId);
+    assert.equal(rotated.groupSecret, 'rotated-uuid');
+    assert.ok(rotated.expiresAt.getTime() > Date.now());
     assert.deepEqual(invEvents[0], {
       ids: [ownerId, memberId],
       keys: [['group', groupId, 'invite']],

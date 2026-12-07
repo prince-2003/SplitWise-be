@@ -633,7 +633,7 @@ describe('models & services/passkey', () => {
     const credentialId = toBase64Url(Buffer.from('real-test-cred-id-12345'));
 
     // 1. Discoverable login (no email or unknown email) -> empty allowCredentials, person: null
-    let savedChallenges: Record<string, any> = {};
+    const savedChallenges: Record<string, any> = {};
     t.mock.method(WebAuthnChallenge, 'create', async (doc: any) => {
       savedChallenges[doc.challengeId] = doc;
       return doc;

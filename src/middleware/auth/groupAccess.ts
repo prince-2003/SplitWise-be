@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Group } from '@/models/group';
 import { getSyntheticApproval } from '@/services/deviceAuth/approvals';
+import { GROUP_INVITE_EXPIRED_MESSAGE, newGroupInviteExpiry } from '@/utils/inviteExpiry';
 import { safeStringEqual, sha256Hex } from '@/utils/crypto';
 import { logger, serializeError, updateTraceContext } from '@/utils/logger';
 import { authenticateGroupDevice } from './deviceSignature';
@@ -46,6 +47,19 @@ export const verifyInviteSecret = async (
       res.status(403).json({
         message: 'Invalid group secret. Make sure you are using the correct invite link.',
       });
+      return;
+    }
+
+    // Invite links are time-limited. Legacy groups without an expiry are stamped lazily so
+    // existing links keep working for one more TTL. Member (ECDSA) access is unaffected.
+    if (!group.groupSecretExpiresAt) {
+      await Group.updateOne(
+        { _id: groupId, groupSecretExpiresAt: { $in: [null, undefined] } },
+        { $set: { groupSecretExpiresAt: newGroupInviteExpiry() } }
+      );
+    } else if (new Date(group.groupSecretExpiresAt).getTime() <= Date.now()) {
+      authLogger.warn('auth.invite_secret.expired', { groupId });
+      res.status(403).json({ message: GROUP_INVITE_EXPIRED_MESSAGE });
       return;
     }
 

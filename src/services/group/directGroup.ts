@@ -3,6 +3,7 @@ import { Balance } from "@/models/balance";
 import { Group } from "@/models/group";
 import { Person } from "@/models/user";
 import { generateToken, safeStringEqual } from "@/utils/crypto";
+import { newClaimTokenExpiry, newGroupInviteExpiry } from "@/utils/inviteExpiry";
 import { runInTransaction } from "@/utils/db";
 import { MAX_DEVICES, matchesKid } from "@/utils/deviceKeys";
 import { BadRequestError, ForbiddenError, NotFoundError } from "@/utils/errors";
@@ -118,7 +119,7 @@ export const mergeBalanceDeviceEntries = async (balance: any, entries: any[]) =>
   if (changed || balance.claimToken) {
     await Balance.updateOne(
       { _id: balance._id },
-      { $set: { publicKeys: keys, claimToken: null } }
+      { $set: { publicKeys: keys, claimToken: null, claimTokenExpiresAt: null } }
     );
   }
 };
@@ -246,6 +247,7 @@ export async function ensureDirectGroup(
       group: groupId,
     }).lean();
     if (!meBal) {
+      const meToken = meDeviceEntries.length > 0 ? null : generateToken();
       try {
         await Balance.create({
           person: meIdStr,
@@ -253,7 +255,8 @@ export async function ensureDirectGroup(
           amount: 0,
           amountPaise: 0,
           publicKeys: meDeviceEntries,
-          claimToken: meDeviceEntries.length > 0 ? null : generateToken(),
+          claimToken: meToken,
+          claimTokenExpiresAt: meToken ? newClaimTokenExpiry() : null,
         });
       } catch (err: any) {
         if (!isDuplicateKeyError(err)) throw err;
@@ -270,12 +273,14 @@ export async function ensureDirectGroup(
     }
 
     let friendClaimToken: string | null = null;
+    let friendClaimTokenExpiresAt: Date | null = null;
     const friendBal = await Balance.findOne({
       person: friendIdStr,
       group: groupId,
     }).lean();
     if (!friendBal) {
       friendClaimToken = issueFriendToken();
+      friendClaimTokenExpiresAt = friendClaimToken ? newClaimTokenExpiry() : null;
       try {
         await Balance.create({
           person: friendIdStr,
@@ -283,6 +288,7 @@ export async function ensureDirectGroup(
           amount: 0,
           amountPaise: 0,
           claimToken: friendClaimToken,
+          claimTokenExpiresAt: friendClaimTokenExpiresAt,
           publicKeys: [],
         });
       } catch (err: any) {
@@ -297,6 +303,9 @@ export async function ensureDirectGroup(
             retryFriendBal.publicKeys.length > 0;
           friendClaimToken =
             hasKey || friendIsRegistered ? null : retryFriendBal.claimToken || null;
+          friendClaimTokenExpiresAt = friendClaimToken
+            ? retryFriendBal.claimTokenExpiresAt ?? null
+            : null;
         }
       }
     } else {
@@ -308,16 +317,37 @@ export async function ensureDirectGroup(
             // Invalidate a stale token (issued before the friend registered) rather than return it.
             await Balance.updateOne(
               { _id: friendBal._id },
-              { $set: { claimToken: null } }
+              { $set: { claimToken: null, claimTokenExpiresAt: null } }
             );
           }
-        } else if (friendBal.claimToken) {
+        } else if (
+          friendBal.claimToken &&
+          (!friendBal.claimTokenExpiresAt ||
+            new Date(friendBal.claimTokenExpiresAt).getTime() > Date.now())
+        ) {
           friendClaimToken = friendBal.claimToken;
+          friendClaimTokenExpiresAt = friendBal.claimTokenExpiresAt
+            ? new Date(friendBal.claimTokenExpiresAt)
+            : newClaimTokenExpiry();
+          if (!friendBal.claimTokenExpiresAt) {
+            // Legacy token without expiry: stamp lazily so it keeps working for one TTL.
+            await Balance.updateOne(
+              { _id: friendBal._id },
+              { $set: { claimTokenExpiresAt: friendClaimTokenExpiresAt } }
+            );
+          }
         } else {
+          // No token yet, or the previous one expired: issue a fresh one.
           friendClaimToken = generateToken();
+          friendClaimTokenExpiresAt = newClaimTokenExpiry();
           await Balance.updateOne(
             { _id: friendBal._id },
-            { $set: { claimToken: friendClaimToken } }
+            {
+              $set: {
+                claimToken: friendClaimToken,
+                claimTokenExpiresAt: friendClaimTokenExpiresAt,
+              },
+            }
           );
         }
       }
@@ -332,7 +362,9 @@ export async function ensureDirectGroup(
     return {
       group: formatSafeGroup(existing),
       groupSecret: existing.groupSecret,
+      groupSecretExpiresAt: existing.groupSecretExpiresAt ?? null,
       claimToken: friendClaimToken,
+      claimTokenExpiresAt: friendClaimTokenExpiresAt,
       created: false as const,
     };
   };
@@ -343,6 +375,7 @@ export async function ensureDirectGroup(
   }
 
   const friendClaimToken = issueFriendToken();
+  const friendClaimTokenExpiresAt = friendClaimToken ? newClaimTokenExpiry() : null;
   const meClaimToken = meDeviceEntries.length > 0 ? null : generateToken();
 
   try {
@@ -355,6 +388,7 @@ export async function ensureDirectGroup(
             members: [meIdStr, friendIdStr],
             owner: meIdStr,
             directPairKey: pairKey,
+            groupSecretExpiresAt: newGroupInviteExpiry(),
           },
         ],
         { session }
@@ -369,6 +403,7 @@ export async function ensureDirectGroup(
             amountPaise: 0,
             publicKeys: meDeviceEntries,
             claimToken: meClaimToken,
+            claimTokenExpiresAt: meClaimToken ? newClaimTokenExpiry() : null,
           },
           {
             person: friendIdStr,
@@ -377,6 +412,7 @@ export async function ensureDirectGroup(
             amountPaise: 0,
             publicKeys: [],
             claimToken: friendClaimToken,
+            claimTokenExpiresAt: friendClaimTokenExpiresAt,
           },
         ],
         { session }
@@ -396,7 +432,9 @@ export async function ensureDirectGroup(
           createdAt: (newGroup as any).createdAt,
         }),
         groupSecret: newGroup.groupSecret,
+        groupSecretExpiresAt: newGroup.groupSecretExpiresAt ?? null,
         claimToken: friendClaimToken,
+        claimTokenExpiresAt: friendClaimTokenExpiresAt,
         created: true as const,
       };
     });

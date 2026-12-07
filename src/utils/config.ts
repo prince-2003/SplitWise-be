@@ -46,6 +46,8 @@ const envSchema = z.object({
   WS_AUTH_TIMEOUT_MS: optionalString,
   WS_MAX_CONNS_PER_IP: optionalString,
   RECOVERY_CODE_PEPPER: optionalString,
+  CLAIM_TOKEN_TTL_DAYS: optionalString,
+  GROUP_INVITE_TTL_DAYS: optionalString,
 });
 
 type ParsedEnv = z.infer<typeof envSchema>;
@@ -103,6 +105,12 @@ const schema = envSchema.superRefine((env: ParsedEnv, ctx) => {
     const raw = env[key];
     if (raw !== undefined && parseIntInRange(raw, 1, 86_400_000) === null) {
       fail(key, "must be a positive integer");
+    }
+  }
+  for (const key of ["CLAIM_TOKEN_TTL_DAYS", "GROUP_INVITE_TTL_DAYS"] as const) {
+    const raw = env[key];
+    if (raw !== undefined && parseIntInRange(raw, 1, 3650) === null) {
+      fail(key, "must be a positive integer (days)");
     }
   }
   if (env.REDIS_URL !== undefined && !/^rediss?:\/\//.test(env.REDIS_URL)) {

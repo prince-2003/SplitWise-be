@@ -11,6 +11,7 @@ import {
   ensureDirectGroupHandler,
   getGroupHandler,
   getInviteSecretHandler,
+  inviteMemberHandler,
   joinGroupHandler,
   kickMemberHandler,
   leaveGroupHandler,
@@ -184,6 +185,16 @@ groupRouter.post(
   requireGroupOwner,
   enforceIdempotency,
   recoverMemberDeviceHandler
+);
+
+// Any member can re-issue a fresh one-time claim link for a teammate who has not claimed yet
+groupRouter.post(
+  '/:groupId/members/:personId/invite',
+  validateObjectIdParams('groupId', 'personId'),
+  authenticateGroupDevice,
+  requireGroupMember,
+  enforceIdempotency,
+  inviteMemberHandler
 );
 
 // Group Owner Kick: remove a settled member from the group
