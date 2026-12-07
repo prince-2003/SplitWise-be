@@ -1,17 +1,32 @@
 # Splitr Platform — Holistic End-to-End Test Scenarios
 
-This playbook defines the full-platform scenarios used to validate `DevDynamics` (backend) and `DevDynamics-fe` (frontend) end-to-end across REST, ECDSA P-256 device cryptography, WebSocket real-time query invalidation, MongoDB transactions, and offline-first sync.
+This playbook defines the full-platform scenarios used to validate `DevDynamics` (backend) and `Splitr` (frontend, sibling repo `../Splitr`) end-to-end across REST, ECDSA P-256 device cryptography, WebSocket real-time query invalidation, MongoDB transactions, and offline-first sync.
 
 ---
 
 ## Part A: Automated Multi-Actor E2E Suite (`tests/holisticScenarios.test.ts`)
 
-Run directly with:
+Run the whole backend suite (`node:test`, all `tests/**/*.test.ts`) with:
 ```bash
 npm test
 ```
+Before it, CI also runs `npx tsc --noEmit` and `npm run lint`; `npm run contract:check` verifies the shared contract copy in `../Splitr`.
 
-The automated holistic suite boots the real Express server (`src/index.ts`), middleware pipeline, Zod validators, services, and `initDeviceAuthWs` WebSocket server against a stateful transactional in-memory MongoDB simulator (`tests/helpers/inMemoryDb.ts`):
+The automated holistic suite boots the real server (`src/index.ts`, which mounts `createApp()` from `src/app.ts`), middleware pipeline, Zod validators, services, and `initDeviceAuthWs` WebSocket server against a stateful transactional in-memory MongoDB simulator (`tests/helpers/inMemoryDb.ts`):
+
+### Backend Suite Index (`tests/`)
+
+| Area | Files |
+| --- | --- |
+| Full-stack scenarios (this Part A) | `holisticScenarios.test.ts`, `appRouting.test.ts`, `userAndApp.test.ts` |
+| Contract and crypto | `contract.test.ts` (canonical-string / money vectors shared with the frontend), `cryptoAndValidate.test.ts`, `authMiddleware.test.ts` |
+| Auth, devices, recovery | `deviceAuthAndWs.test.ts`, `approvalCode.test.ts`, `groupDeviceRevoke.test.ts`, `joinTrust.test.ts`, `renameTrust.test.ts`, `claimTokenIssuance.test.ts`, `recoveryAddons.test.ts` (recovery codes, passkeys) |
+| Links | `inviteExpiry.test.ts` (claim-token and group-invite expiry, resend) |
+| Ledger | `expenses.test.ts` (paise, backfill), `expenseConfirmation.test.ts`, `settlementConfirmation.test.ts` (also departure cleanup), `kittyRules.test.ts`, `transactionRetry.test.ts`, `idempotencySecrets.test.ts` |
+| Groups and account | `group.test.ts`, `groupDirectAndNudges.test.ts` (1:1 conversion, nudge limits, owner transfer on deletion), `nudgesTemplatesKittyGdpr.test.ts` (nudges, templates, kitty, GDPR), `privacyHardening.test.ts` |
+| Infra and ops | `config.test.ts`, `health.test.ts`, `proxyIp.test.ts`, `coordinationRedis.test.ts`, `loggerAndTrace.test.ts`, `webPushSsrf.test.ts`, `webPushLibrary.test.ts` |
+
+Frontend tests (`../Splitr`): `npm test` (vitest) under `src/core/__tests__`, `src/features/__tests__`, `src/contract/__tests__`.
 
 1. **Scenario 1 — Multi-User Onboarding, Anti-Hijack, Self-Join, Exact Cent Math & Real-Time WS Fan-Out**
    - `POST /users` signup registers `Person.publicKeys[]` (`keyRegistered: true`) for brand-new users.
@@ -42,7 +57,7 @@ The automated holistic suite boots the real Express server (`src/index.ts`), mid
 
 ---
 
-## Part B: Live Full-Stack Browser QA Checklist (`DevDynamics` + `DevDynamics-fe` + MongoDB Replica Set)
+## Part B: Live Full-Stack Browser QA Checklist (`DevDynamics` + `Splitr` + MongoDB Replica Set)
 
 Run this checklist with MongoDB `--replSet rs0` (`docker compose up` or local `mongod` + `npm run dev` on backend & frontend) using two separate browser profiles (e.g. Chrome Profile A = Alice, Chrome Incognito B = Bob):
 
@@ -53,14 +68,18 @@ Run this checklist with MongoDB `--replSet rs0` (`docker compose up` or local `m
 2. **Offline Queue + Conflict Resolution UI:**
    - In Profile A DevTools -> Network -> **Offline**, add an expense and edit an existing expense (`v1`). Verify optimistic items appear in the feed and the offline queue badge shows `2 pending`.
    - In Profile B (online), edit that same expense (`v1 -> v2`).
-   - Re-enable Network in Profile A. Verify `flushQueue()` uploads the new expense, surfaces the **Offline Sync Conflict** banner for the edited expense, and lets Alice choose **Keep Mine** or **Use Server Version**.
+   - Re-enable Network in Profile A. Verify `flushQueue()` uploads the new expense, surfaces the **Offline Sync Conflict** banner for the edited expense, and lets Alice choose **Keep Mine**, **Retry**, **Re-create as New** or **Discard**.
 3. **Device Approval, Eviction & Live Revocation:**
    - Sign in as Alice in a fresh Incognito window (Profile C) using Alice's email. Verify Profile C displays the 6-digit code and Profile A shows the incoming approval prompt immediately.
-   - Approve in Profile A -> Profile C automatically unlocks all of Alice's groups.
+   - Enter the code shown on Profile C and approve in Profile A -> Profile C automatically unlocks all of Alice's groups.
    - Open **Manage Account Devices** in Profile A and revoke Profile C. Verify Profile C receives `device:revoked`, clears its local auth state, and stops reconnecting.
 4. **Group-Only / Owner Recovery Isolation:**
    - On a clean browser (Profile D), have Alice issue an Owner Recovery link for Bob (`Group Members -> Recover`). Open the recovery link in Profile D.
    - Verify Bob can view and add expenses in that group, while **Link Another Device** and **Account Approvals** are hidden and no `403` network polling occurs in DevTools.
 5. **Invite Link Rotation & Kick:**
    - In Profile A (Owner), open **Share Group** -> **Reset Invite Link**. Verify Profile B stays operational and Profile B's **Share Group** modal fetches the newly rotated link when opened.
-   - Settle Bob to `$0.00` and kick Bob in Profile A. Verify Profile B immediately removes the group from its sidebar via `group:kicked` and cannot re-enter with the old invite URL.
+   - Settle Bob to zero and kick Bob in Profile A. Verify Profile B immediately removes the group from its sidebar via `group:kicked` and cannot re-enter with the old invite URL.
+6. **Confirmations, Links & Kitty (manual, covered by backend tests above):**
+   - Bob records a settlement to Alice: it shows as pending for both until Alice confirms (balances change only then). An expense Alice logs as paid by Bob stays pending until Bob confirms.
+   - Open a claim link older than `CLAIM_TOKEN_TTL_DAYS` (or set the var to `1` and wait): it shows an expired message, and any member can issue a new one with **Send new invite link** in the members modal. Opening an expired group invite rotates the secret.
+   - With Trip Kitty enabled, only the holder can spend from or refund the kitty; adding a person to a 1:1 ledger converts it to a normal group.
