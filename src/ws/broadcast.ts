@@ -8,6 +8,7 @@ import {
   sendJson,
   userSockets,
 } from "./rooms";
+import { WS_SERVER_EVENTS } from "@contract/index";
 
 export const WS_BROADCAST_CHANNEL = "splitr:ws:broadcast";
 
@@ -26,7 +27,7 @@ export function deliverNewApprovalRequestLocal(
   for (const ws of sockets) {
     if (ws.trustedForAccount === false) continue;
     sendJson(ws, {
-      type: "device_auth:pending",
+      type: WS_SERVER_EVENTS.DEVICE_AUTH_PENDING,
       requests: [reqItem],
       replay: false,
     });
@@ -47,7 +48,7 @@ export function deliverApprovalResolvedLocal(
   if (!sockets || sockets.size === 0) return false;
   for (const ws of sockets) {
     sendJson(ws, {
-      type: "device_auth:resolved",
+      type: WS_SERVER_EVENTS.DEVICE_AUTH_RESOLVED,
       requestId,
       ...payload,
     });
@@ -67,7 +68,7 @@ export function deliverDeviceRevokedLocal(
       const matchesSocket = !ws.kid || ws.kid === kid || ws.legacyKid === kid;
       if (matchesSocket) {
         sendJson(ws, {
-          type: "device:revoked",
+          type: WS_SERVER_EVENTS.DEVICE_REVOKED,
           kid,
           ...(requestId ? { requestId } : {}),
         });
@@ -98,7 +99,7 @@ export function deliverDeviceRevokedLocal(
 
 export function deliverGroupKickedLocal(personId: string, groupId: string): boolean {
   const payload = {
-    type: "group:kicked",
+    type: WS_SERVER_EVENTS.GROUP_KICKED,
     groupId,
   };
   let sent = false;
@@ -126,7 +127,7 @@ export function deliverAccountDeletedLocal(personId: string): boolean {
     for (const ws of sockets) {
       if (ws.readyState === WebSocket.OPEN) {
         sendJson(ws, {
-          type: "device:revoked",
+          type: WS_SERVER_EVENTS.DEVICE_REVOKED,
           reason: "account_deleted",
         });
         ws.close(4001, "Account deleted");
@@ -163,7 +164,7 @@ export function deliverMemberRecoveryIssuedLocal(
   event: MemberRecoveryIssuedEvent
 ): boolean {
   const payload = {
-    type: "group:member_recovery_issued",
+    type: WS_SERVER_EVENTS.GROUP_MEMBER_RECOVERY_ISSUED,
     groupId: event.groupId,
     ...(event.groupName ? { groupName: event.groupName } : {}),
     ...(event.issuedByName ? { issuedByName: event.issuedByName } : {}),
@@ -194,7 +195,7 @@ export function deliverQueryInvalidationLocal(
   if (!keys || keys.length === 0) return false;
   let sent = false;
   const payload = {
-    type: "query:invalidate",
+    type: WS_SERVER_EVENTS.QUERY_INVALIDATE,
     keys,
     ...(actor?.personId ? { actorPersonId: actor.personId } : {}),
     ...(actor?.kid ? { actorKid: actor.kid } : {}),
@@ -224,7 +225,7 @@ export function deliverQueryInvalidationLocal(
     }
     for (const [targetGroupId, groupKeys] of keysByGroup.entries()) {
       const groupPayload = {
-        type: "query:invalidate",
+        type: WS_SERVER_EVENTS.QUERY_INVALIDATE,
         keys: groupKeys,
         ...(actor?.personId ? { actorPersonId: actor.personId } : {}),
         ...(actor?.kid ? { actorKid: actor.kid } : {}),

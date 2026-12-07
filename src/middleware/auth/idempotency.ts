@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { sha256Hex } from '@/utils/crypto';
 import { logger, serializeError } from '@/utils/logger';
+import { REPLAY_UNAVAILABLE_MESSAGE, REPLAY_UNAVAILABLE_REASON } from '@contract/index';
 import { buildSignedApiPath } from './deviceSignature';
 
 const authLogger = logger.child({ component: 'auth' });
@@ -42,8 +43,8 @@ const MAX_SCAN_DEPTH = 32;
 export const REDACTED_RESPONSE_MARKER = Object.freeze({ __idempotencyRedacted: true });
 
 export const REPLAY_UNAVAILABLE_BODY = Object.freeze({
-  message: 'This request was already processed. Please retry the action.',
-  reason: 'replay_unavailable',
+  message: REPLAY_UNAVAILABLE_MESSAGE,
+  reason: REPLAY_UNAVAILABLE_REASON,
 });
 
 function normalizeBodyForScan(body: unknown): unknown {

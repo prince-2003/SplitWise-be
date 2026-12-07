@@ -8,6 +8,7 @@ RUN npm ci --no-audit --no-fund
 
 COPY tsconfig.json ./
 COPY src ./src
+COPY contract ./contract
 RUN npm run build
 
 # ── Stage 2: Production runtime ───────────────────────────────────────────────
@@ -36,4 +37,4 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
 
 ENTRYPOINT ["/sbin/tini", "--"]
 # Exec node directly (not `npm start`) so signals are delivered to the app process.
-CMD ["node", "-r", "module-alias/register", "dist/index.js"]
+CMD ["node", "-r", "module-alias/register", "dist/src/index.js"]

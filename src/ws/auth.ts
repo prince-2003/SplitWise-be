@@ -7,9 +7,10 @@ import { sha256Hex, verifyEcdsaSignature } from "@/utils/crypto";
 import { extractKidInfo, findMatchingKeyEntry } from "@/utils/deviceKeys";
 import { logger } from "@/utils/logger";
 import { AuthedSocket, sendJson } from "./rooms";
+import { TIMESTAMP_WINDOW_MS, WS_SERVER_EVENTS } from "@contract/index";
 
 const WS_NONCE_TTL_MS = 10 * 60 * 1000;
-const WS_TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;
+const WS_TIMESTAMP_WINDOW_MS = TIMESTAMP_WINDOW_MS;
 
 const wsAuthLogger = logger.child({ component: "ws" });
 
@@ -175,7 +176,7 @@ export async function replayPendingApprovalsToSocket(
     .lean();
 
   sendJson(ws, {
-    type: "device_auth:pending",
+    type: WS_SERVER_EVENTS.DEVICE_AUTH_PENDING,
     requests: pending,
     replay: true,
   });

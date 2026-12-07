@@ -276,6 +276,42 @@ export const pickClaimedSuccessorOwner = async (
   return candidateIds.find((id) => keyed.has(id)) ?? null;
 };
 
+/**
+ * Batch check (two queries total, no N+1) of which of `personIds` have claimed their slot in the
+ * group: a device public key on their Balance for this group, or account-level credentials on the
+ * Person. Only booleans leave this function; keys and tokens are never loaded.
+ */
+export const findClaimedMemberIds = async (
+  groupId: string,
+  personIds: string[]
+): Promise<Set<string>> => {
+  const claimed = new Set<string>();
+  if (personIds.length === 0) return claimed;
+  const balances = await Balance.find({
+    group: groupId,
+    person: { $in: personIds },
+    "publicKeys.0": { $exists: true },
+  })
+    .select("person")
+    .lean();
+  for (const b of balances as any[]) claimed.add(b.person.toString());
+  const remaining = personIds.filter((id) => !claimed.has(id));
+  if (remaining.length > 0) {
+    const people = await Person.find({
+      _id: { $in: remaining },
+      $or: [
+        { "publicKeys.0": { $exists: true } },
+        { "passkeys.0": { $exists: true } },
+        { "recoveryCodes.0": { $exists: true } },
+      ],
+    })
+      .select("_id")
+      .lean();
+    for (const p of people as any[]) claimed.add(p._id.toString());
+  }
+  return claimed;
+};
+
 export const isDuplicateKeyError = (err: any): boolean =>
   err?.code === 11000 || err?.cause?.code === 11000;
 

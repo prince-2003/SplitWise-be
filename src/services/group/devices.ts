@@ -23,6 +23,7 @@ import {
   QueryInvalidationActor,
 } from "@/ws/deviceAuthWs";
 import { groupLogger } from "./shared";
+import { UNTRUSTED_REVOKE_TRUSTED_MESSAGE } from '@contract/index';
 
 async function isKidActiveInOtherGroups(
   personId: string,
@@ -244,8 +245,7 @@ export const listMyDevices = async (groupId: string, personId: string) => {
   });
 };
 
-export const UNTRUSTED_REVOKE_TRUSTED_MESSAGE =
-  "Verify this device to remove a trusted device.";
+export { UNTRUSTED_REVOKE_TRUSTED_MESSAGE };
 
 async function isKidAccountTrusted(
   personId: string,

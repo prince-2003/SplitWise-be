@@ -5,6 +5,7 @@ import { getSyntheticApproval } from '@/services/deviceAuth/approvals';
 import { GROUP_INVITE_EXPIRED_MESSAGE, newGroupInviteExpiry } from '@/utils/inviteExpiry';
 import { safeStringEqual, sha256Hex } from '@/utils/crypto';
 import { logger, serializeError, updateTraceContext } from '@/utils/logger';
+import { TRUSTED_DEVICE_REQUIRED_MESSAGE } from '@contract/index';
 import { authenticateGroupDevice } from './deviceSignature';
 
 const authLogger = logger.child({ component: 'auth' });
@@ -249,7 +250,7 @@ export const requireTrustedDevice = (
       kid: res.locals.auth?.kid ?? res.locals.verifiedKeyKid,
     });
     res.status(403).json({
-      message: 'Verify this device from an existing trusted device before managing account-wide access.',
+      message: TRUSTED_DEVICE_REQUIRED_MESSAGE,
     });
     return;
   }

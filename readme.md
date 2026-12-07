@@ -99,7 +99,7 @@ values), when something is missing or malformed.
 **Health probes:** `GET /livez` (process up, no DB; use for liveness), `GET /readyz`
 (Mongo connected + ping; use for readiness/load balancers), `GET /health` (legacy, unchanged).
 
-**Docker:** the image runs `node -r module-alias/register dist/index.js` under `tini` as the
+**Docker:** the image runs `node -r module-alias/register dist/src/index.js` under `tini` as the
 non-root `node` user, so `SIGTERM` triggers the graceful shutdown. `docker-compose.yml` starts
 Mongo (replica set), Redis, the backend and the frontend (`../Splitr`, nginx serving the PWA and
 proxying `/api/*` and `/api/ws` to the backend):

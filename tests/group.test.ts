@@ -243,6 +243,36 @@ describe('services/group & controllers/group', () => {
     assert.equal('groupSecret' in safe, false);
   });
 
+  it('getGroupById flags each member as claimed (device key on Balance or account credentials) without leaking keys', async (t) => {
+    const groupId = newObjectId();
+    const keyed = newObjectId();
+    const account = newObjectId();
+    const pending = newObjectId();
+    t.mock.method(Group, 'findById', () =>
+      createQueryMock({
+        _id: groupId,
+        name: 'House',
+        members: [
+          { _id: keyed, name: 'Keyed' },
+          { _id: account, name: 'Account' },
+          { _id: pending, name: 'Pending' },
+        ],
+      })
+    );
+    const balanceFind = t.mock.method(Balance, 'find', () =>
+      createQueryMock([{ person: keyed, publicKeys: [{ kid: 'secret-kid' }] }])
+    );
+    const personFind = t.mock.method(Person, 'find', () => createQueryMock([{ _id: account }]));
+
+    const safe: any = await getGroupById(groupId);
+    const byName = Object.fromEntries(safe.members.map((m: any) => [m.name, m.claimed]));
+    assert.deepEqual(byName, { Keyed: true, Account: true, Pending: false });
+    // Batched: one Balance query + one Person query regardless of member count.
+    assert.equal(balanceFind.mock.callCount(), 1);
+    assert.equal(personFind.mock.callCount(), 1);
+    assert.equal(JSON.stringify(safe).includes('secret-kid'), false);
+  });
+
   it('addMember and issueOneTimeClaimToken handle new members, kicked member re-addition, and already-keyed members', async (t) => {
     const groupId = newObjectId();
     const aliceId = newObjectId();

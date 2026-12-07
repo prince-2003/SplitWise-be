@@ -17,6 +17,7 @@ import { resolveCallerDirectDeviceEntries } from "./directGroup";
 import {
   emitGroupAndMembersInvalidation,
   findOrCreatePerson,
+  findClaimedMemberIds,
   formatSafeGroup,
   groupLogger,
   personHasAccountCredentials,
@@ -188,7 +189,15 @@ export const getGroupById = async (groupId: string) => {
 
   if (!group) return null;
 
-  return formatSafeGroup(group);
+  const safe = formatSafeGroup(group);
+  const claimed = await findClaimedMemberIds(
+    groupId,
+    safe.members.map((m: any) => m._id.toString())
+  );
+  return {
+    ...safe,
+    members: safe.members.map((m: any) => ({ ...m, claimed: claimed.has(m._id.toString()) })),
+  };
 };
 
 /**

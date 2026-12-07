@@ -5,13 +5,15 @@
     // declared-but-uninitialised fields into own properties set to undefined (shadowing base/proto values).
     "useDefineForClassFields": false,
     "module": "commonjs", // Use the standard Node.js module system
-    "rootDir": "./src", // Where your TypeScript source code is
+    "rootDir": "./", // src/ and contract/ (shared wire contract) -> dist/src, dist/contract
     "outDir": "./dist", // Where the compiled JavaScript will go
     "esModuleInterop": true, // For better compatibility with JS libraries
     "strict": true, // Enables all strict type-checking options
      "baseUrl": "./",
     "paths": {
       "@/*": ["src/*"],
+      "@contract/*": ["contract/*"],
+      "@contract": ["contract/index"],
       "@models/*": ["src/models/*"],
       "@routers/*": ["src/routers/*"],
       "@controllers/*": ["src/controllers/*"],
@@ -19,5 +21,5 @@
       "@middleware/*": ["src/middleware/*"]
     }
   },
-  "include": ["src"]
+  "include": ["src", "contract"]
 }

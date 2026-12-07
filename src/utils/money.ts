@@ -1,3 +1,4 @@
+import { paiseToRupees, rupeesToPaise } from '@contract/index';
 import { BadRequestError } from '@/utils/errors';
 
 export interface MoneyFields {
@@ -15,20 +16,18 @@ export function toPaise(rupees: number): number {
   if (typeof rupees !== 'number' || !Number.isFinite(rupees)) {
     throw new BadRequestError('Invalid monetary amount.');
   }
-  const paise = Math.round(rupees * 100);
+  const paise = rupeesToPaise(rupees);
   if (!Number.isSafeInteger(paise)) {
     throw new BadRequestError('Monetary amount exceeds safe integer range.');
   }
-  return paise === 0 ? 0 : paise;
+  return paise;
 }
 
 /**
  * Converts integer paise back to a rupee number for HTTP responses and legacy field dual-writes.
  */
 export function fromPaise(paise: number): number {
-  const truncated = Math.trunc(paise);
-  const rupees = truncated / 100;
-  return rupees === 0 ? 0 : rupees;
+  return paiseToRupees(paise);
 }
 
 /**

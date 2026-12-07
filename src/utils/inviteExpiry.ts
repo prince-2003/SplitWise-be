@@ -16,7 +16,4 @@ export const groupInviteTtlMs = (): number => readDays("GROUP_INVITE_TTL_DAYS", 
 export const newClaimTokenExpiry = (now = Date.now()): Date => new Date(now + claimTokenTtlMs());
 export const newGroupInviteExpiry = (now = Date.now()): Date => new Date(now + groupInviteTtlMs());
 
-export const CLAIM_TOKEN_EXPIRED_MESSAGE =
-  "This invite link has expired. Ask a group member to send you a new one.";
-export const GROUP_INVITE_EXPIRED_MESSAGE =
-  "This invite link has expired. Ask a group member for a new link.";
+export { CLAIM_TOKEN_EXPIRED_MESSAGE, GROUP_INVITE_EXPIRED_MESSAGE } from '@contract/index';
