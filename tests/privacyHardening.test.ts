@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPersonHandler, resolveContactHandler } from '@/controllers/user';
 import { createMemberRecoveryToken } from '@/services/group';
+import { formatSafeGroup } from '@/services/group/shared';
 import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Group } from '@/models/group';
@@ -202,5 +203,23 @@ describe('privacy hardening: enumeration, error leakage, recovery-link alerts', 
       userSockets.delete(memberId);
       groupUserSockets.delete(groupRoomKey(groupId, memberId));
     }
+  });
+});
+
+describe('group member serialization', () => {
+  it('flags deleted accounts and never exposes member emails', () => {
+    const safe = formatSafeGroup({
+      _id: 'g1',
+      name: 'Trip',
+      members: [
+        { _id: 'p1', name: 'Asha', email: 'asha@example.com', upiId: null },
+        { _id: 'p2', name: 'Deleted user', email: 'deleted_p2@deleted.splitr.local' },
+      ],
+    });
+    assert.deepEqual(safe.members, [
+      { _id: 'p1', name: 'Asha', upiId: null, deleted: false },
+      { _id: 'p2', name: 'Deleted user', deleted: true },
+    ]);
+    assert.ok(!JSON.stringify(safe).includes('@'));
   });
 });

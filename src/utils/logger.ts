@@ -208,6 +208,14 @@ export function redactSensitive<T = unknown>(
   return out as T;
 }
 
+type ErrorReporter = (msg: string, payload: Record<string, unknown>) => void;
+let errorReporter: ErrorReporter | null = null;
+
+/** Registers a sink for error-level logs (receives the already-redacted payload). */
+export function setErrorReporter(fn: ErrorReporter | null): void {
+  errorReporter = fn;
+}
+
 function emitLog(
   level: Exclude<LogLevel, "silent">,
   msg: string,
@@ -215,7 +223,8 @@ function emitLog(
   meta?: Record<string, unknown>
 ): void {
   const threshold = getLogLevel();
-  if (LEVEL_PRIORITY[level] < LEVEL_PRIORITY[threshold]) {
+  const reportOnly = LEVEL_PRIORITY[level] < LEVEL_PRIORITY[threshold];
+  if (reportOnly && !(level === "error" && errorReporter)) {
     return;
   }
 
@@ -228,6 +237,15 @@ function emitLog(
     ...(bindings ? (redactSensitive(bindings) as Record<string, unknown>) : {}),
     ...(meta ? (redactSensitive(meta) as Record<string, unknown>) : {}),
   };
+
+  if (level === "error" && errorReporter) {
+    try {
+      errorReporter(msg, payload);
+    } catch {
+      // reporting must never break logging
+    }
+  }
+  if (reportOnly) return;
 
   const line = `${JSON.stringify(payload)}\n`;
   if (level === "error" || level === "warn") {

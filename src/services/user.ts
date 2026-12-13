@@ -10,6 +10,7 @@ import { Person, IPerson } from '@/models/user';
 import { listAccountDevices } from '@/services/deviceAuth/devices';
 import { sanitizePasskeySummary } from '@/services/passkey/config';
 import { buildDeletedEmail, isDeletedAccountEmail } from '@/utils/accountConstants';
+import { formatSafeMember } from '@/services/group/shared';
 import { runInTransaction } from '@/utils/db';
 import { newGroupInviteExpiry } from '@/utils/inviteExpiry';
 import { BadRequestError, ConflictError, NotFoundError } from '@/utils/errors';
@@ -161,6 +162,7 @@ export interface PaginationOptions {
 export const getMyGroups = async (personId: string, opts?: PaginationOptions) => {
   const mapGroup = (g: any) => ({
     ...g,
+    members: Array.isArray(g.members) ? g.members.map(formatSafeMember) : [],
     archivedAt: g.archivedAt ?? null,
     isDirect: Boolean(g.directPairKey),
     kittyEnabled: Boolean(g.kittyEnabled),
@@ -172,7 +174,7 @@ export const getMyGroups = async (personId: string, opts?: PaginationOptions) =>
   if (!usePagination) {
     const query = Group.find({ members: personId })
       .select('-groupSecret')
-      .populate('members', 'name _id upiId');
+      .populate('members', 'name _id upiId email');
     if (typeof (query as any).limit === 'function') {
       query.limit(200);
     }
@@ -192,7 +194,7 @@ export const getMyGroups = async (personId: string, opts?: PaginationOptions) =>
     .sort({ _id: -1 })
     .limit(pageSize + 1)
     .select('-groupSecret')
-    .populate('members', 'name _id upiId')
+    .populate('members', 'name _id upiId email')
     .lean();
 
   const list = (rows || []).map(mapGroup);

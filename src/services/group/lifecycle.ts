@@ -184,7 +184,7 @@ export const createGroup = async (
 export const getGroupById = async (groupId: string) => {
   // Only expose _id, name, category, owner, members: [{ _id, name, upiId? }], archivedAt, createdAt — never expose email or groupSecret
   const group = await Group.findById(groupId)
-    .populate("members", "name upiId")
+    .populate("members", "name upiId email")
     .lean();
 
   if (!group) return null;
@@ -339,7 +339,7 @@ export const transferOwnership = async (
 
     const populated = await Group.findById(groupId)
       .select("-groupSecret")
-      .populate("members", "name _id upiId")
+      .populate("members", "name _id upiId email")
       .session(session)
       .lean();
     const resolved = populated ?? group;
@@ -386,7 +386,7 @@ const mutateNonDirectGroupByOwner = async (
 
     const populated = await Group.findById(groupId)
       .select("-groupSecret")
-      .populate("members", "name _id upiId")
+      .populate("members", "name _id upiId email")
       .session(session)
       .lean();
     const resolved = populated ?? group;

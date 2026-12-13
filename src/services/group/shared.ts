@@ -5,26 +5,31 @@ import { generateToken } from "@/utils/crypto";
 import { newClaimTokenExpiry } from "@/utils/inviteExpiry";
 import { parsePublicKeyJwk } from "@/utils/deviceKeys";
 import { logger } from "@/utils/logger";
+import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 
 export const groupLogger = logger.child({ component: "group" });
+
+/**
+ * Public shape of a populated group member. Populate `email` alongside `name` so a deleted
+ * (anonymized) account can be flagged; the email itself never leaves this function.
+ */
+export const formatSafeMember = (m: any) =>
+  m && typeof m === "object" && "_id" in m
+    ? {
+        _id: m._id,
+        name: m.name,
+        ...(m.upiId !== undefined ? { upiId: m.upiId } : {}),
+        ...(m.email !== undefined ? { deleted: isDeletedAccountEmail(m.email) } : {}),
+      }
+    : { _id: m };
 
 export const formatSafeGroup = (group: any) => ({
   _id: group._id,
   name: group.name,
   category: group.category,
   owner: group.owner,
-  members: Array.isArray(group.members)
-    ? group.members.map((m: any) =>
-        m && typeof m === "object" && "_id" in m
-          ? {
-              _id: m._id,
-              name: m.name,
-              ...(m.upiId !== undefined ? { upiId: m.upiId } : {}),
-            }
-          : { _id: m }
-      )
-    : [],
+  members: Array.isArray(group.members) ? group.members.map(formatSafeMember) : [],
   archivedAt: group.archivedAt ?? null,
   isDirect: Boolean(group.directPairKey),
   kittyEnabled: Boolean(group.kittyEnabled),

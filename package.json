@@ -33,6 +33,7 @@
     "lint:anys": "eslint . -f json | node -e \"let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{let n=0;for(const f of JSON.parse(s))for(const m of f.messages)if(m.ruleId==='@typescript-eslint/no-explicit-any')n++;console.log('no-explicit-any warnings:',n)})\""
   },
   "dependencies": {
+    "@sentry/node": "^11.27.0",
     "@simplewebauthn/server": "^14.1.0",
     "cors": "^2.8.5",
     "dotenv": "^17.2.0",
