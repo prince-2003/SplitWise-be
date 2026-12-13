@@ -189,7 +189,7 @@ export const addMember = async (
         groupId,
         { $addToSet: { members: person._id }, ...(conversion ?? {}) },
         { new: true, session }
-      ).populate("members", "name upiId");
+      ).populate("members", "name upiId email");
 
       const issued = await issueOneTimeClaimTokenWithExpiry(
         personIdStr,
@@ -368,7 +368,7 @@ export const joinGroup = async (
         { new: true, session }
       )
         .select("-groupSecret")
-        .populate("members", "name upiId")
+        .populate("members", "name upiId email")
         .lean();
 
       const existingBalance = await Balance.findOne({

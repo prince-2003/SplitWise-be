@@ -5,6 +5,7 @@ import { Person } from "@/models/user";
 import { generateToken, safeStringEqual } from "@/utils/crypto";
 import { newClaimTokenExpiry, newGroupInviteExpiry } from "@/utils/inviteExpiry";
 import { runInTransaction } from "@/utils/db";
+import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { MAX_DEVICES, matchesKid } from "@/utils/deviceKeys";
 import { BadRequestError, ForbiddenError, NotFoundError } from "@/utils/errors";
 import { serializeError } from "@/utils/logger";
@@ -145,6 +146,9 @@ export async function ensureDirectGroup(
   if (!me || !friend) {
     throw new NotFoundError("Friend not found.");
   }
+  if (isDeletedAccountEmail(friend.email)) {
+    throw new BadRequestError("This account has been deleted.");
+  }
 
   const sharesGroup = Boolean(
     await Group.exists({ members: { $all: [meIdStr, friendIdStr] } })
@@ -186,7 +190,7 @@ export async function ensureDirectGroup(
       ],
     })
       .select("+groupSecret")
-      .populate("members", "name upiId")
+      .populate("members", "name upiId email")
       .lean();
 
   const isExactPair = (doc: any): boolean => {
