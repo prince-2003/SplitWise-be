@@ -73,7 +73,7 @@ const settlementInvalidationKeys = (groupId: string): string[][] => [
 
 /** Settlement docs written before the confirmation flow are confirmed (they already moved balances). */
 const LEGACY_OR_CONFIRMED_FILTER = {
-  $or: [{ status: "confirmed" }, { status: { $exists: false } }],
+  $or: [{ status: "confirmed" as const }, { status: { $exists: false } }],
 };
 
 /**

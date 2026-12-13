@@ -483,7 +483,7 @@ export const updateExpenseInGroup = async (
     const updated = await Expense.findByIdAndUpdate(
       expenseId,
       updatePayload,
-      { new: true, session }
+      { returnDocument: 'after', session }
     );
 
     return {
@@ -536,7 +536,7 @@ const mutateExpenseDisputes = async (
       Expense.findByIdAndUpdate(
         expenseId,
         { $set: { disputes: nextDisputes } },
-        { new: true, session }
+        { returnDocument: 'after', session }
       )
     ).lean();
 

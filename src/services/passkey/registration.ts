@@ -169,7 +169,7 @@ export async function verifyPasskeyRegistration(
         'passkeys.credentialId': { $ne: credential.id },
       },
       { $push: { passkeys: newPasskey } },
-      { new: true }
+      { returnDocument: 'after' }
     )
       .select('_id')
       .lean();
@@ -231,7 +231,7 @@ export async function removePasskey(
   const updated = await Person.findOneAndUpdate(
     { _id: personId, 'passkeys.credentialId': trimmedId },
     { $pull: { passkeys: { credentialId: trimmedId } } },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .select('_id')
     .lean();

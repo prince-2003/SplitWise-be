@@ -68,7 +68,7 @@ export const completeAccountLink = async (
       expiresAt: { $gt: new Date() },
     },
     { $set: { status: "completed" } },
-    { new: true }
+    { returnDocument: 'after' }
   );
   if (!doc) {
     deviceAuthLogger.warn("device_auth.account_link_invalid_or_expired");

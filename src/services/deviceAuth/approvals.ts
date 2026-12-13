@@ -76,7 +76,7 @@ export async function clearPendingApprovalsForPerson(
     const updated = await DeviceAuthRequest.findOneAndUpdate(
       { _id: (doc as any)._id, kind: "approval", status: "pending" },
       { $set: { status: "completed" } },
-      { new: true }
+      { returnDocument: 'after' }
     )
       .select("_id")
       .lean();
@@ -417,8 +417,8 @@ export const INCORRECT_APPROVAL_CODE_MESSAGE =
 const pendingApprovalFilter = (requestId: string, personId: string) => ({
   _id: requestId,
   person: personId,
-  kind: "approval",
-  status: "pending",
+  kind: "approval" as const,
+  status: "pending" as const,
   expiresAt: { $gt: new Date() },
 });
 
@@ -450,7 +450,7 @@ async function verifyApprovalCode(
   const bumped = await DeviceAuthRequest.findOneAndUpdate(
     pendingApprovalFilter(requestId, verifiedPersonId),
     { $inc: { failedCodeAttempts: 1 } },
-    { new: true }
+    { returnDocument: 'after' }
   );
   if (!bumped) {
     throw new NotFoundError("Sign-in request not found or expired.");
@@ -465,7 +465,7 @@ async function verifyApprovalCode(
     const cancelled = await DeviceAuthRequest.findOneAndUpdate(
       { _id: requestId, person: verifiedPersonId, kind: "approval", status: "pending" },
       { $set: { status: "denied" } },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (cancelled) {
       notifyApprovalResolved(requestId, { status: "denied" });
@@ -497,7 +497,7 @@ export const respondToDeviceApproval = async (
   const claimed = await DeviceAuthRequest.findOneAndUpdate(
     pendingApprovalFilter(requestId, verifiedPersonId),
     { $set: { status: action === "deny" ? "denied" : "processing" } },
-    { new: true }
+    { returnDocument: 'after' }
   );
   if (!claimed) {
     throw new NotFoundError("Sign-in request not found or expired.");

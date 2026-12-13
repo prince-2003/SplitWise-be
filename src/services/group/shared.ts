@@ -46,7 +46,7 @@ export const findOrCreatePerson = async (
     const person = await Person.findOneAndUpdate(
       { email },
       { $setOnInsert: { email, name } },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
     return person!;
   } catch (err: any) {

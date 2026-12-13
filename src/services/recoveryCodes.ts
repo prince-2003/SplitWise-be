@@ -126,7 +126,7 @@ export async function generateRecoveryCodesForPerson(
         recoveryCodesGeneratedAt: generatedAt,
       },
     },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .select('_id')
     .lean();
@@ -184,7 +184,7 @@ export async function recoverWithCode(input: {
       recoveryCodes: { $elemMatch: { codeHash: { $in: codeHashes }, usedAt: null } },
     },
     { $set: { 'recoveryCodes.$.usedAt': usedAt } },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .select('name email recoveryCodes.usedAt')
     .lean();

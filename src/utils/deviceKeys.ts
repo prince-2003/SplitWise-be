@@ -185,10 +185,10 @@ export async function recordDeviceRevocations(
     if (revJwk) {
       const revData = {
         person: personId,
-        kind: 'revocation',
+        kind: 'revocation' as const,
         kid: target.kid,
         publicKeyJwk: revJwk,
-        status: 'pending',
+        status: 'pending' as const,
         expiresAt: new Date(Date.now() + REVOCATION_TTL_MS),
       };
       const [revDoc] = await DeviceAuthRequest.create(

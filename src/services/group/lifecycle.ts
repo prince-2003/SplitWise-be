@@ -99,7 +99,7 @@ export const createGroup = async (
           name,
           members: memberIds,
           owner: ownerId,
-          category,
+          category: category as (typeof GROUP_CATEGORIES)[number],
           groupSecretExpiresAt: newGroupInviteExpiry(),
         },
       ],
@@ -218,7 +218,7 @@ export const getGroupInviteSecret = async (
     // Legacy group: stamp lazily so existing links keep working for one more TTL.
     expiresAt = newGroupInviteExpiry(now);
     await Group.updateOne(
-      { _id: groupId, groupSecretExpiresAt: { $in: [null, undefined] } },
+      { _id: groupId, groupSecretExpiresAt: { $in: [null] } },
       { $set: { groupSecretExpiresAt: expiresAt } }
     );
     return { groupSecret: group.groupSecret, expiresAt };
@@ -230,7 +230,7 @@ export const getGroupInviteSecret = async (
   const updated = await Group.findOneAndUpdate(
     { _id: groupId, groupSecret: group.groupSecret },
     { $set: { groupSecret: newSecret, groupSecretExpiresAt: newExpiry } },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .select("+groupSecret members")
     .lean();
@@ -271,7 +271,7 @@ export const rotateGroupInviteSecret = async (
   const updated = await Group.findByIdAndUpdate(
     groupId,
     { groupSecret: newSecret, groupSecretExpiresAt: newExpiry },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .select("+groupSecret members")
     .lean();

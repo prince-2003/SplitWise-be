@@ -228,7 +228,7 @@ export async function markNudgeRead(
   const updated = await Nudge.findOneAndUpdate(
     { _id: nudgeId, to: personId },
     { $set: { readAt: new Date() } },
-    { new: true }
+    { returnDocument: 'after' }
   )
     .populate('from', 'name')
     .populate('group', 'name')

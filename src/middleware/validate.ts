@@ -66,6 +66,10 @@ export const createUserSchema = z.object({
   email: z.string().trim().toLowerCase().email('Valid email is required.'),
   publicKeyJwk: ecPublicKeyJwkSchema.optional(),
   deviceLabel: z.string().trim().max(80).optional(),
+  acceptedTermsVersion: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'acceptedTermsVersion must be YYYY-MM-DD.')
+    .optional(),
 });
 
 export const createGroupSchema = z.object({
