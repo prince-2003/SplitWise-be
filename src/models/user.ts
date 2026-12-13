@@ -46,6 +46,9 @@ export interface IPerson extends Document {
   /** Hashed one-time backup recovery codes (8 per set). */
   recoveryCodes?: IPersonRecoveryCode[];
   recoveryCodesGeneratedAt?: Date | null;
+  /** Terms/Privacy version (YYYY-MM-DD) the account holder last accepted; null if never recorded. */
+  termsAcceptedVersion?: string | null;
+  termsAcceptedAt?: Date | null;
   /** Privacy-safe Web Push subscriptions (max 5, select: false). */
   pushSubscriptions?: IPushSubscription[];
 }
@@ -111,6 +114,14 @@ const personSchema = new Schema<IPerson>({
     default: []
   },
   recoveryCodesGeneratedAt: {
+    type: Date,
+    default: null
+  },
+  termsAcceptedVersion: {
+    type: String,
+    default: null
+  },
+  termsAcceptedAt: {
     type: Date,
     default: null
   },

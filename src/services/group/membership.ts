@@ -188,7 +188,7 @@ export const addMember = async (
       const nextGroup = await Group.findByIdAndUpdate(
         groupId,
         { $addToSet: { members: person._id }, ...(conversion ?? {}) },
-        { new: true, session }
+        { returnDocument: 'after', session }
       ).populate("members", "name upiId email");
 
       const issued = await issueOneTimeClaimTokenWithExpiry(
@@ -365,7 +365,7 @@ export const joinGroup = async (
       const nextGroup = await Group.findByIdAndUpdate(
         groupId,
         { $addToSet: { members: person._id }, ...(conversion ?? {}) },
-        { new: true, session }
+        { returnDocument: 'after', session }
       )
         .select("-groupSecret")
         .populate("members", "name upiId email")
@@ -479,7 +479,7 @@ export const claimMemberToken = async (
   if (!existingDoc.claimTokenExpiresAt) {
     // Legacy token issued before expiry existed: stamp lazily so it keeps working for one TTL.
     await Balance.updateOne(
-      { _id: existingDoc._id, claimToken, claimTokenExpiresAt: { $in: [null, undefined] } },
+      { _id: existingDoc._id, claimToken, claimTokenExpiresAt: { $in: [null] } },
       { $set: { claimTokenExpiresAt: newClaimTokenExpiry() } }
     );
   } else if (new Date(existingDoc.claimTokenExpiresAt).getTime() <= Date.now()) {
@@ -532,7 +532,7 @@ export const claimMemberToken = async (
           },
         },
       },
-      { new: true, session }
+      { returnDocument: 'after', session }
     );
 
     if (!claimed) {

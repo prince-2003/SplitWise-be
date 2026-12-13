@@ -1,0 +1,91 @@
+name: DB backup
+
+# Nightly encrypted MongoDB Atlas dump (the Atlas free tier has no backups of its own).
+#
+# SECURITY: this repository is PUBLIC and any GitHub-signed-in user can download workflow
+# artifacts. The dump is therefore encrypted with AES-256 (gpg, symmetric) while it is streamed
+# out of mongodump; no unencrypted dump ever touches disk. Never add a step that writes the raw
+# dump to a file or uploads it. Never add pull_request or push triggers: this job handles
+# production secrets and must only run from the default branch schedule or a manual dispatch.
+# Setup and restore instructions: docs/BACKUPS.md
+
+on:
+  schedule:
+    - cron: "30 20 * * *" # 02:00 IST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MONGODB_BACKUP_URI: ${{ secrets.MONGODB_BACKUP_URI }}
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+      # Pinned MongoDB Database Tools release (official download) and its SHA-256, computed from
+      # the official .deb. To upgrade: change both values together.
+      TOOLS_VERSION: "100.20.1"
+      TOOLS_SHA256: "96a9c32b5ea4492a2533151f420e41d5b762559951a1ec916eb3a72886734021"
+    steps:
+      - name: Check secrets are configured
+        run: |
+          set +x
+          missing=0
+          if [ -z "$MONGODB_BACKUP_URI" ]; then
+            echo "::error::Secret MONGODB_BACKUP_URI is not set (repo Settings > Secrets and variables > Actions). See docs/BACKUPS.md."
+            missing=1
+          fi
+          if [ -z "$BACKUP_PASSPHRASE" ]; then
+            echo "::error::Secret BACKUP_PASSPHRASE is not set (repo Settings > Secrets and variables > Actions). See docs/BACKUPS.md."
+            missing=1
+          fi
+          exit "$missing"
+
+      - name: Install MongoDB Database Tools
+        run: |
+          set -euo pipefail
+          deb="mongodb-database-tools-ubuntu2404-x86_64-${TOOLS_VERSION}.deb"
+          curl -fsSL -o "$RUNNER_TEMP/$deb" "https://fastdl.mongodb.org/tools/db/$deb"
+          echo "${TOOLS_SHA256}  $RUNNER_TEMP/$deb" | sha256sum -c -
+          sudo apt-get install -y "$RUNNER_TEMP/$deb"
+          mongodump --version
+
+      - name: Dump and encrypt
+        id: dump
+        run: |
+          set +x
+          set -euo pipefail
+          file="splitr-db-$(date -u +%Y-%m-%d).archive.gz.gpg"
+          mkdir -p "$RUNNER_TEMP/backup"
+          out="$RUNNER_TEMP/backup/$file"
+          # The dump is streamed straight into gpg; the passphrase goes in on fd 3 (never argv).
+          mongodump --uri "$MONGODB_BACKUP_URI" --archive --gzip --quiet \
+            | gpg --batch --yes --symmetric --cipher-algo AES256 \
+                --pinentry-mode loopback --passphrase-fd 3 \
+                --output "$out" 3<<<"$BACKUP_PASSPHRASE"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "path=$out" >> "$GITHUB_OUTPUT"
+
+      - name: Sanity check size
+        run: |
+          set -euo pipefail
+          size=$(stat -c%s "${{ steps.dump.outputs.path }}")
+          echo "Encrypted backup size: ${size} bytes"
+          if [ "$size" -lt 1024 ]; then
+            echo "::error::Backup is smaller than 1 KB (${size} bytes); the dump probably failed."
+            exit 1
+          fi
+
+      - name: Upload encrypted backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.dump.outputs.file }}
+          path: ${{ steps.dump.outputs.path }}
+          retention-days: 14
+          if-no-files-found: error

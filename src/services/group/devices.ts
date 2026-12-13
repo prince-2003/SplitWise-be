@@ -60,7 +60,7 @@ export const createDeviceLinkToken = async (
         deviceLinkTrusted: trusted,
       },
     },
-    { new: true }
+    { returnDocument: 'after' }
   );
   if (!updated) throw new NotFoundError("Member balance record not found.");
 

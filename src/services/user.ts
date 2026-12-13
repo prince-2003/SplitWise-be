@@ -51,7 +51,24 @@ export interface CreatePersonInput {
   email: string;
   publicKeyJwk?: Record<string, any>;
   deviceLabel?: string;
+  /** Terms version shown on the welcome screen; only persisted for a brand-new account. */
+  acceptedTermsVersion?: string;
 }
+
+/**
+ * Records that the account holder accepted `version` of the Terms. Monotonic: an equal or older
+ * version never overwrites a newer one. Callers must only invoke this when the request provably
+ * comes from the account holder (new account, or a verified trusted device key).
+ */
+export const recordTermsAcceptance = async (personId: string, version: string): Promise<void> => {
+  await Person.updateOne(
+    {
+      _id: personId,
+      $or: [{ termsAcceptedVersion: null }, { termsAcceptedVersion: { $lt: version } }],
+    },
+    { $set: { termsAcceptedVersion: version, termsAcceptedAt: new Date() } }
+  );
+};
 
 export const createPerson = async (personData: CreatePersonInput): Promise<IPerson> => {
   const email = personData.email.trim().toLowerCase();
@@ -72,16 +89,22 @@ export const createPerson = async (personData: CreatePersonInput): Promise<IPers
     : null;
 
   const setOnInsert: Record<string, any> = { name, email };
+  if (personData.acceptedTermsVersion) {
+    // $setOnInsert: only a request that just CREATED the account can set this; an anonymous
+    // request for an existing email never touches the stored acceptance.
+    setOnInsert.termsAcceptedVersion = personData.acceptedTermsVersion;
+    setOnInsert.termsAcceptedAt = new Date();
+  }
   if (entry) {
     setOnInsert.publicKeys = [entry];
   }
 
   let person: IPerson | null = null;
   try {
-    person = await Person.findOneAndUpdate(
+    person = await (Person as any).findOneAndUpdate(
       { email },
       { $setOnInsert: setOnInsert },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     );
   } catch (err: any) {
     if (err?.code === 11000) {
@@ -126,7 +149,7 @@ export const createPerson = async (personData: CreatePersonInput): Promise<IPers
             'recoveryCodes.0': { $exists: false },
           },
           { $push: { publicKeys: { $each: [entry], $slice: -5 } } },
-          { new: true }
+          { returnDocument: 'after' }
         );
         if (updated) {
           person = updated;
@@ -238,7 +261,7 @@ export const updatePersonName = async (
   const doc = await Person.findByIdAndUpdate(
     personId,
     { name: trimmed },
-    { new: true, projection: { _id: 1, name: 1 } }
+    { returnDocument: 'after', projection: { _id: 1, name: 1 } }
   );
   if (!doc) return null;
   // Minimal projection only: this result is returned to (and idempotency-cached for) a group-scoped
@@ -287,7 +310,7 @@ export const updatePersonUpi = async (
   const updated = await Person.findByIdAndUpdate(
     personId,
     { upiId: normalized },
-    { new: true }
+    { returnDocument: 'after' }
   );
   if (!updated) return null;
 
@@ -326,7 +349,7 @@ export const updatePersonUpi = async (
 export const exportMyData = async (personId: string) => {
   const person = await Person.findById(personId)
     .select(
-      'name email upiId passkeys.credentialId passkeys.label passkeys.backedUp passkeys.deviceType passkeys.createdAt passkeys.lastUsedAt createdAt'
+      'name email upiId termsAcceptedVersion termsAcceptedAt passkeys.credentialId passkeys.label passkeys.backedUp passkeys.deviceType passkeys.createdAt passkeys.lastUsedAt createdAt'
     )
     .lean();
   if (!person) {
@@ -460,6 +483,8 @@ export const exportMyData = async (personId: string) => {
       email: person.email,
       upiId: person.upiId ?? null,
       createdAt: (person as any).createdAt ?? null,
+      termsAcceptedVersion: person.termsAcceptedVersion ?? null,
+      termsAcceptedAt: person.termsAcceptedAt ?? null,
     },
     devices,
     passkeys,

@@ -47,7 +47,7 @@ describe('services/user & controllers/user', () => {
     assert.equal(p1.name, 'Alice');
     assert.deepEqual(capturedArgs.filter, { email: 'alice@example.com' });
     assert.deepEqual(capturedArgs.update, { $setOnInsert: { name: 'Alice', email: 'alice@example.com' } });
-    assert.deepEqual(capturedArgs.opts, { upsert: true, new: true });
+    assert.deepEqual(capturedArgs.opts, { upsert: true, returnDocument: 'after' });
 
     // Brand new person with publicKeyJwk -> atomically attaches key in $setOnInsert
     t.mock.method(Balance, 'exists', async () => null);

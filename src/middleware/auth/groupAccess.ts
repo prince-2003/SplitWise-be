@@ -55,7 +55,7 @@ export const verifyInviteSecret = async (
     // existing links keep working for one more TTL. Member (ECDSA) access is unaffected.
     if (!group.groupSecretExpiresAt) {
       await Group.updateOne(
-        { _id: groupId, groupSecretExpiresAt: { $in: [null, undefined] } },
+        { _id: groupId, groupSecretExpiresAt: { $in: [null] } },
         { $set: { groupSecretExpiresAt: newGroupInviteExpiry() } }
       );
     } else if (new Date(group.groupSecretExpiresAt).getTime() <= Date.now()) {

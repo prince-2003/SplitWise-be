@@ -91,7 +91,7 @@ function matchesCondition(docVal: any, cond: any): boolean {
           const list = Array.isArray(expected) ? expected : [];
           if (Array.isArray(docVal)) {
             if (!docVal.some((item) => list.some((e) => valuesEqual(item, e)))) return false;
-          } else if (!list.some((e) => valuesEqual(docVal, e))) {
+          } else if (!list.some((e) => valuesEqual(docVal === undefined ? null : docVal, e))) { // real MongoDB: null matches missing fields
             return false;
           }
         } else if (op === '$ne') {

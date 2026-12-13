@@ -3,6 +3,7 @@ import {
   deleteMyAccount,
   exportMyData,
   getMyGroups,
+  recordTermsAcceptance,
   updatePersonName,
   updatePersonUpi,
 } from '@/services/user';
@@ -33,6 +34,16 @@ export const createPersonHandler = async (req: Request, res: Response) => {
       // unauthenticated endpoint becomes an email -> personId/PII oracle. The browser continues with
       // POST /users/device-auth/request and learns its personId only once a trusted device approves.
       return res.status(201).json({ keyRegistered: false });
+    }
+    // Same condition that gates the echo below: this device's key is registered on the account, so
+    // the request comes from the account holder. Failures here must not change the response.
+    const acceptedTermsVersion = req.body?.acceptedTermsVersion;
+    if (typeof acceptedTermsVersion === 'string' && acceptedTermsVersion) {
+      try {
+        await recordTermsAcceptance(String(newPerson._id), acceptedTermsVersion);
+      } catch {
+        /* best-effort; acceptance is re-sent on the next sign-in */
+      }
     }
     return res.status(201).json({
       _id: newPerson._id,

@@ -101,7 +101,7 @@ const decidePendingExpense = async (
     }
 
     const updated = await populateExpenseQuery(
-      Expense.findByIdAndUpdate(expenseId, { $set: update }, { new: true, session })
+      Expense.findByIdAndUpdate(expenseId, { $set: update }, { returnDocument: 'after', session })
     ).lean();
 
     return {
