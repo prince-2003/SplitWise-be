@@ -1,3 +1,4 @@
+import "./instrument";
 import http from "http";
 import mongoose from "mongoose";
 import dns from "dns";
@@ -6,6 +7,7 @@ import { closeDeviceAuthWs, initDeviceAuthWs } from "@/ws/deviceAuthWs";
 import { closeCoordinationAdapter } from "@/utils/coordination";
 import { logger, serializeError } from "@/utils/logger";
 import { formatConfigErrors, validateConfig } from "@/utils/config";
+import { flushErrorReporting } from "./instrument";
 import dotenv from "dotenv";
 
 dotenv.config();
@@ -42,7 +44,7 @@ const gracefulShutdown = async (signal: string) => {
 
   const forceTimer = setTimeout(() => {
     logger.error("server.shutdown.timeout", { signal });
-    process.exit(1);
+    void flushErrorReporting(500).finally(() => process.exit(1));
   }, SHUTDOWN_TIMEOUT_MS);
   forceTimer.unref?.();
 
@@ -60,10 +62,12 @@ const gracefulShutdown = async (signal: string) => {
     ]);
     logger.info("server.shutdown.completed", { signal });
     clearTimeout(forceTimer);
+    await flushErrorReporting();
     process.exit(0);
   } catch (err) {
     logger.error("server.shutdown.failed", { signal, error: serializeError(err) });
     clearTimeout(forceTimer);
+    await flushErrorReporting();
     process.exit(1);
   }
 };

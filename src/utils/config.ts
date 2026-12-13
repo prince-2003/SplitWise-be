@@ -48,6 +48,8 @@ const envSchema = z.object({
   RECOVERY_CODE_PEPPER: optionalString,
   CLAIM_TOKEN_TTL_DAYS: optionalString,
   GROUP_INVITE_TTL_DAYS: optionalString,
+  SENTRY_DSN: optionalString,
+  SENTRY_ENVIRONMENT: optionalString,
 });
 
 type ParsedEnv = z.infer<typeof envSchema>;
@@ -228,6 +230,9 @@ function collectWarnings(env: ParsedEnv): string[] {
   }
   if (isProd && env.TRUST_PROXY_HOPS === undefined) {
     warnings.push("TRUST_PROXY_HOPS is unset; defaulting to 1 (one reverse proxy in front of the app)");
+  }
+  if (env.SENTRY_DSN && !/^https:\/\//.test(env.SENTRY_DSN)) {
+    warnings.push("SENTRY_DSN should be an https:// URL: error reporting may not work");
   }
   return warnings;
 }
