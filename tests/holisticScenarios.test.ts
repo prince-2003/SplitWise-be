@@ -4,6 +4,7 @@ import http from 'http';
 import mongoose from 'mongoose';
 import WebSocket from 'ws';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
+import { seedEmailProof } from './helpers/emailProof';
 import { generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
 
 interface ActorClient {
@@ -173,6 +174,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
           email: 'alice@splitr.app',
           publicKeyJwk: aliceKp.publicKeyJwk,
           deviceLabel: 'Alice Phone',
+          emailProofToken: await seedEmailProof('alice@splitr.app'),
         }),
       });
       assert.equal(signupAlice.status, 201);
@@ -228,8 +230,9 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       });
       assert.equal(attackerGroups.status, 403);
 
-      // 4. Bob & Carol claim their personal claimTokens. It is each invitee's first device and they are in no
-      //    other group, so it becomes their account device (trustedForAccount: true). Dave self-joins via /join.
+      // 4. Bob & Carol claim their personal claimTokens. A claim link never proves who you are, so each
+      //    claim carries a proof of the invitee's inbox (one-time code -> emailProofToken).
+      //    Dave self-joins via /join as a guest (group-only) and upgrades with an email proof.
       const bobKp = generateTestKeyPair();
       const bobClaimRes = await fetch(`${baseUrl}/groups/${groupId}/claim`, {
         method: 'POST',
@@ -238,14 +241,16 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
           claimToken: createdGroup.claimTokens[bobId],
           publicKeyJwk: bobKp.publicKeyJwk,
           deviceLabel: 'Bob Phone',
+          emailProofToken: await seedEmailProof('bob@splitr.app'),
         }),
       });
       assert.equal(bobClaimRes.status, 200);
       const bobClaimJson: any = await bobClaimRes.json();
+      assert.equal(bobClaimJson.status, 'claimed');
       assert.equal(bobClaimJson.person.email, 'bob@splitr.app');
       assert.equal(bobClaimJson.trustedForAccount, true);
+      assert.equal(bobClaimJson.personId, bobId);
       const bob: ActorClient = { name: 'Bob', email: 'bob@splitr.app', personId: bobId, keyPair: bobKp };
-      // First device after an invite is fully unlocked, not "limited access".
       assert.equal((await signedFetch(baseUrl, 'GET', '/users/me/groups', bob)).status, 200);
       // The earlier hijack attempt with Bob's email still gains nothing.
       const attackerAfterClaim = await signedFetch(baseUrl, 'GET', '/users/me/groups', {
@@ -262,6 +267,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
           claimToken: createdGroup.claimTokens[carolId],
           publicKeyJwk: carolKp.publicKeyJwk,
           deviceLabel: 'Carol Phone',
+          emailProofToken: await seedEmailProof('carol@splitr.app'),
         }),
       });
       assert.equal(carolClaimRes.status, 200);
@@ -280,8 +286,20 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       });
       assert.equal(daveJoinRes.status, 200);
       const daveJoinJson: any = await daveJoinRes.json();
-      assert.equal(daveJoinJson.trustedForAccount, true);
+      assert.equal(daveJoinJson.trustedForAccount, false);
       assert.equal(daveJoinJson.group.members.length, 4);
+      const daveUpgrade = await fetch(`${baseUrl}/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Dave',
+          email: 'dave@splitr.app',
+          publicKeyJwk: daveKp.publicKeyJwk,
+          emailProofToken: await seedEmailProof('dave@splitr.app'),
+        }),
+      });
+      assert.equal(daveUpgrade.status, 201);
+      assert.equal(((await daveUpgrade.json()) as any).keyRegistered, true);
       const dave: ActorClient = {
         name: 'Dave',
         email: 'dave@splitr.app',
@@ -289,7 +307,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         keyPair: daveKp,
       };
 
-      // 5. Alice & Dave connect account-wide WebSockets; Bob (claim-only) connects group-scoped WS
+      // 5. Alice & Dave connect account-wide WebSockets; Bob connects a group-scoped WS
       const aliceWs = await openAuthenticatedWs(wsUrl, alice);
       const bobWs = await openAuthenticatedWs(wsUrl, bob, { groupId, groupSecret });
       const daveWs = await openAuthenticatedWs(wsUrl, dave);
@@ -310,6 +328,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         body: JSON.stringify({
           claimToken: addEve.json.claimToken,
           publicKeyJwk: eveKp.publicKeyJwk,
+          emailProofToken: await seedEmailProof('eve@splitr.app'),
         }),
       });
       const eve: ActorClient = { name: 'Eve', email: 'eve@splitr.app', personId: eveId, keyPair: eveKp };
@@ -430,7 +449,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       const uRes = await fetch(`${baseUrl}/users`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'Alice', email: 'alice2@splitr.app', publicKeyJwk: aliceKp.publicKeyJwk }),
+        body: JSON.stringify({ name: 'Alice', email: 'alice2@splitr.app', publicKeyJwk: aliceKp.publicKeyJwk, emailProofToken: await seedEmailProof('alice2@splitr.app') }),
       });
       const aliceId = ((await uRes.json()) as any)._id;
       const gRes = await signedFetch(baseUrl, 'POST', '/groups', { personId: aliceId, keyPair: aliceKp }, {
@@ -447,7 +466,11 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       await fetch(`${baseUrl}/groups/${groupId}/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-group-secret': gJson.groupSecret },
-        body: JSON.stringify({ claimToken: gJson.claimTokens[bobId], publicKeyJwk: bobKp.publicKeyJwk }),
+        body: JSON.stringify({
+          claimToken: gJson.claimTokens[bobId],
+          publicKeyJwk: bobKp.publicKeyJwk,
+          emailProofToken: await seedEmailProof('bob2@splitr.app'),
+        }),
       });
 
       const alice: ActorClient = { name: 'Alice', email: 'alice2@splitr.app', personId: aliceId, keyPair: aliceKp };
@@ -589,6 +612,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
           email: 'alice3@splitr.app',
           publicKeyJwk: phoneKp.publicKeyJwk,
           deviceLabel: 'Device 1 Phone',
+          emailProofToken: await seedEmailProof('alice3@splitr.app'),
         }),
       });
       const aliceId = ((await uRes.json()) as any)._id;
@@ -760,7 +784,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       const uAlice = await fetch(`${baseUrl}/users`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: 'Alice', email: 'alice4@splitr.app', publicKeyJwk: phoneKp.publicKeyJwk }),
+        body: JSON.stringify({ name: 'Alice', email: 'alice4@splitr.app', publicKeyJwk: phoneKp.publicKeyJwk, emailProofToken: await seedEmailProof('alice4@splitr.app') }),
       });
       const aliceId = ((await uAlice.json()) as any)._id;
       const alicePhone: ActorClient = { name: 'Alice', email: 'alice4@splitr.app', personId: aliceId, keyPair: phoneKp };
@@ -790,7 +814,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         await fetch(`${baseUrl}/users`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: 'Dave', email: 'dave4@splitr.app', publicKeyJwk: daveKp4.publicKeyJwk }),
+          body: JSON.stringify({ name: 'Dave', email: 'dave4@splitr.app', publicKeyJwk: daveKp4.publicKeyJwk, emailProofToken: await seedEmailProof('dave4@splitr.app') }),
         })
       ).json() as any;
       const dave4: ActorClient = { name: 'Dave', email: 'dave4@splitr.app', personId: uDave4._id, keyPair: daveKp4 };
@@ -909,7 +933,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         await fetch(`${baseUrl}/users`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: 'Alice', email: 'alice5@splitr.app', publicKeyJwk: aliceKp.publicKeyJwk }),
+          body: JSON.stringify({ name: 'Alice', email: 'alice5@splitr.app', publicKeyJwk: aliceKp.publicKeyJwk, emailProofToken: await seedEmailProof('alice5@splitr.app') }),
         })
       ).json() as any;
 
@@ -938,12 +962,20 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       await fetch(`${baseUrl}/groups/${groupId}/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-group-secret': oldSecret },
-        body: JSON.stringify({ claimToken: gRes.claimTokens[bobId], publicKeyJwk: bobKp.publicKeyJwk }),
+        body: JSON.stringify({
+          claimToken: gRes.claimTokens[bobId],
+          publicKeyJwk: bobKp.publicKeyJwk,
+          emailProofToken: await seedEmailProof('bob5@splitr.app'),
+        }),
       });
       await fetch(`${baseUrl}/groups/${groupId}/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-group-secret': oldSecret },
-        body: JSON.stringify({ claimToken: gRes.claimTokens[carolId], publicKeyJwk: carolKp.publicKeyJwk }),
+        body: JSON.stringify({
+          claimToken: gRes.claimTokens[carolId],
+          publicKeyJwk: carolKp.publicKeyJwk,
+          emailProofToken: await seedEmailProof('carol5@splitr.app'),
+        }),
       });
 
       const alice: ActorClient = { name: 'Alice', email: 'alice5@splitr.app', personId: aliceId, keyPair: aliceKp };
@@ -1005,13 +1037,13 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
       assert.ok(kickedMsg, 'Bob WS must receive group:kicked');
 
       assert.equal((await signedFetch(baseUrl, 'GET', `/groups/${groupId}/expenses`, bob)).status, 403);
-      // After kick, Bob keeps his own account (his claim made it his account device) but the
+      // After kick, Bob keeps his own account (his email-proven device) but the
       // group is gone from it.
       const bobGroupsAfterKick = await signedFetch(baseUrl, 'GET', '/users/me/groups', bob);
       assert.equal(bobGroupsAfterKick.status, 200);
       assert.equal(JSON.stringify(bobGroupsAfterKick.json).includes(groupId), false);
 
-      // 3. Re-adding previously kicked Bob: he now has an account device (from his first claim), so no
+      // 3. Re-adding previously kicked Bob: he now has a verified account device, so no
       //    claim link is issued and his existing trusted device regains the group on its own.
       const readdRes = await signedFetch(baseUrl, 'POST', `/groups/${groupId}/members`, alice, {
         member: { name: 'Bob', email: 'bob5@splitr.app' },

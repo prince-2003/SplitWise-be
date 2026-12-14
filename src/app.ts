@@ -73,6 +73,7 @@ export function createApp(): Express {
         "x-nonce",
         "x-timestamp",
         "x-signature",
+        "x-key-id",
         "x-poll-token",
         "Idempotency-Key",
         "x-request-id",
@@ -163,9 +164,12 @@ export function createApp(): Express {
   app.post("/groups", strictCreateLimiter);
   app.post("/groups/:groupId/join", strictCreateLimiter);
   app.post("/groups/:groupId/claim", strictCreateLimiter);
+  app.post("/groups/:groupId/claim/preview", strictCreateLimiter);
   app.post("/groups/:groupId/devices/complete", strictCreateLimiter);
   app.get("/groups/:groupId", groupReadLimiter);
   app.post("/users", strictCreateLimiter);
+  app.post("/users/email-code/request", strictCreateLimiter);
+  app.post("/users/email-code/verify", strictCreateLimiter);
   app.post("/users/device-auth/request", strictCreateLimiter);
   app.get("/users/device-auth/:requestId/status", deviceStatusPollLimiter);
   app.post("/users/device-auth/account-link/complete", strictCreateLimiter);

@@ -1,5 +1,6 @@
 import { Balance } from "@/models/balance";
 import { Group } from "@/models/group";
+import { Person } from "@/models/user";
 import { computeKid } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
 import {
@@ -41,20 +42,29 @@ export function emitAccountInvalidation(
 }
 
 /**
- * Registers a device's ECDSA P-256 public key in `Person.publicKeys[]` and across all groups
- * the user belongs to, returning `{ groupId, groupSecret }[]` so the new device unlocks
- * account-wide access.
+ * Registers a device's ECDSA P-256 public key in `Person.publicKeys[]` and across the groups the
+ * user belongs to, returning `{ groupId, groupSecret }[]` so the new device unlocks account-wide
+ * access.
+ *
+ * Email-verification gate: group membership is created by OTHER people typing an email address,
+ * so for an account that never proved it owns its email (`Person.emailVerifiedAt` null) only the
+ * groups it has already accessed (>= 1 device key on its Balance there) are unlocked. Groups that
+ * merely invited the email stay locked (`lockedCount`) until the owner verifies the address.
  */
 export async function authorizeKeyAcrossAllGroups(
   personId: string,
   publicKeyJwk: Record<string, any>,
   deviceLabel?: string
-): Promise<{ kid: string; secrets: { groupId: string; groupSecret: string }[] }> {
+): Promise<{
+  kid: string;
+  secrets: { groupId: string; groupSecret: string }[];
+  lockedCount: number;
+}> {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
   const label = (deviceLabel || "Browser device").slice(0, 60);
   const now = new Date();
 
-  const { secrets, revocations } = await runInTransaction(async (session) => {
+  const { secrets, revocations, lockedCount } = await runInTransaction(async (session) => {
     await upsertPersonPublicKey(
       personId,
       {
@@ -66,21 +76,21 @@ export async function authorizeKeyAcrossAllGroups(
       session
     );
 
-    const groups = await Group.find({ members: personId })
+    const memberGroups = await Group.find({ members: personId })
       .select("+groupSecret")
       .session(session)
       .lean();
-    if (groups.length === 0) {
+    if (memberGroups.length === 0) {
       return {
         secrets: [] as { groupId: string; groupSecret: string }[],
         revocations: [] as DeviceRevocationNotification[],
+        lockedCount: 0,
       };
     }
 
-    const groupIds = groups.map((g) => g._id);
     const existingBalances = await Balance.find({
       person: personId,
-      group: { $in: groupIds },
+      group: { $in: memberGroups.map((g) => g._id) },
     })
       .session(session)
       .lean();
@@ -88,6 +98,19 @@ export async function authorizeKeyAcrossAllGroups(
     for (const b of existingBalances) {
       balanceByGroup.set(b.group.toString(), b);
     }
+
+    const owner = await Person.findById(personId)
+      .select("emailVerifiedAt")
+      .session(session)
+      .lean();
+    const emailVerified = Boolean(owner?.emailVerifiedAt);
+    const groups = emailVerified
+      ? memberGroups
+      : memberGroups.filter((g) => {
+          const keys = balanceByGroup.get(g._id.toString())?.publicKeys;
+          return Array.isArray(keys) && keys.length > 0;
+        });
+    const locked = memberGroups.length - groups.length;
 
     const evictedDevices = new Map<string, Record<string, any>>();
     const bulkOps: any[] = [];
@@ -171,7 +194,7 @@ export async function authorizeKeyAcrossAllGroups(
         ? await recordDeviceRevocations(personId, revocationsToEmit, session)
         : [];
 
-    return { secrets: groupSecrets, revocations: txRevocations };
+    return { secrets: groupSecrets, revocations: txRevocations, lockedCount: locked };
   });
 
   // Notify any devices evicted due to MAX_DEVICES cap strictly after commit
@@ -183,8 +206,9 @@ export async function authorizeKeyAcrossAllGroups(
     personId,
     kid,
     groupCount: secrets.length,
+    lockedCount,
     evictedCount: revocations.length,
   });
 
-  return { kid, secrets };
+  return { kid, secrets, lockedCount };
 }

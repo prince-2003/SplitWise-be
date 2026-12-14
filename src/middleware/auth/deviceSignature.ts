@@ -1,12 +1,21 @@
 import { Request, Response, NextFunction } from 'express';
 import { Balance } from '@/models/balance';
-import { Group } from '@/models/group';
 import { Person } from '@/models/user';
 import { getCoordinationAdapter } from '@/utils/coordination';
 import { sha256Hex } from '@/utils/crypto';
-import { extractKidInfo, findMatchingKeyEntry } from '@/utils/deviceKeys';
+import {
+  DeviceKeyVerifier,
+  extractKidInfo,
+  isValidKeyId,
+  loadTrustedBalanceKeyEntries,
+} from '@/utils/deviceKeys';
 import { logger, serializeError, updateTraceContext } from '@/utils/logger';
 import {
+  recordSignatureFailure,
+  signatureBlockRemainingMs,
+} from '@/utils/signatureFailureLimiter';
+import {
+  HEADER_KEY_ID,
   HEADER_NONCE,
   HEADER_PERSON_ID,
   HEADER_SIGNATURE,
@@ -25,6 +34,8 @@ export interface ParsedDeviceHeaders {
   nonce: string;
   timestamp: string;
   signature: string;
+  /** Canonical kid from `x-key-id` (lookup hint only; absent for legacy clients). */
+  keyId?: string;
   method: string;
   apiPath: string;
   bodyHash: string;
@@ -69,6 +80,27 @@ export function parseDeviceHeaders(req: Request, res: Response): ParsedDeviceHea
 
   updateTraceContext({ personId });
 
+  const remainingBlockMs = signatureBlockRemainingMs(personId, req.ip);
+  if (remainingBlockMs > 0) {
+    authLogger.warn('auth.device_signature.rate_limited', { personId });
+    res.setHeader('Retry-After', String(Math.ceil(remainingBlockMs / 1000)));
+    res.status(429).json({ message: 'Too many failed signature attempts. Try again shortly.' });
+    return null;
+  }
+
+  // x-key-id is a lookup hint only (never part of the signed canonical string).
+  // TODO: make x-key-id mandatory once old cached PWA clients have expired.
+  const rawKeyId = req.headers[HEADER_KEY_ID];
+  let keyId: string | undefined;
+  if (rawKeyId !== undefined) {
+    if (!isValidKeyId(rawKeyId)) {
+      authLogger.warn('auth.device_headers.invalid_key_id', { personId });
+      res.status(401).json({ message: 'Invalid x-key-id format.' });
+      return null;
+    }
+    keyId = rawKeyId;
+  }
+
   if (!/^\d{10,16}$/.test(timestamp)) {
     authLogger.warn('auth.device_headers.invalid_timestamp', { personId });
     res.status(401).json({ message: 'Invalid x-timestamp format.' });
@@ -87,7 +119,7 @@ export function parseDeviceHeaders(req: Request, res: Response): ParsedDeviceHea
   const bodyHash = sha256Hex(rawBody);
   const canonical = buildCanonicalRequest({ method, apiPath, timestamp, nonce, bodyHash });
 
-  return { personId, nonce, timestamp, signature, method, apiPath, bodyHash, canonical };
+  return { personId, nonce, timestamp, signature, keyId, method, apiPath, bodyHash, canonical };
 }
 
 export async function consumeReadNonceIfNeeded(
@@ -190,8 +222,10 @@ export const authenticateGroupDevice = async (
       return;
     }
 
-    const matchedEntry = findMatchingKeyEntry(rawEntries, parsed.canonical, parsed.signature);
+    const verifier = new DeviceKeyVerifier(parsed.canonical, parsed.signature, parsed.keyId);
+    const matchedEntry = verifier.find(rawEntries);
     if (!matchedEntry) {
+      recordSignatureFailure(parsed.personId, req.ip);
       authLogger.warn('auth.group_device.invalid_signature', {
         groupId,
         personId: parsed.personId,
@@ -233,40 +267,27 @@ export const authenticateAccountDevice = async (
     const person = await Person.findById(parsed.personId).select('publicKeys').lean();
     const personEntries: any[] = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
 
-    let matchedEntry = findMatchingKeyEntry(personEntries, parsed.canonical, parsed.signature);
+    const verifier = new DeviceKeyVerifier(parsed.canonical, parsed.signature, parsed.keyId);
+    // Person keys first (they are always account-trusted), then Balance keys.
+    let matchedEntry = verifier.find(personEntries);
     let hasCandidateKeys = personEntries.length > 0;
 
-    if (!matchedEntry) {
-      const groups = await Group.find({ members: parsed.personId }).select('_id').lean();
-      const groupIds = groups.map((g: any) => g._id);
-      const balances =
-        groupIds.length > 0
-          ? await Balance.find({ person: parsed.personId, group: { $in: groupIds } })
-              .select('publicKeys')
-              .lean()
-          : [];
-
-      const balanceTrustedEntries: any[] = [];
-      for (const b of balances) {
-        if (!Array.isArray(b?.publicKeys)) continue;
-        for (const entry of b.publicKeys) {
-          if (entry && entry.trustedForAccount !== false) {
-            balanceTrustedEntries.push(entry);
-          }
-        }
-      }
-
+    // With a kid, a key already verified (and failed) above can't succeed from a Balance either,
+    // so skip the Balance lookup entirely.
+    if (!matchedEntry && !(parsed.keyId && verifier.hasTriedKeys)) {
+      const balanceTrustedEntries = await loadTrustedBalanceKeyEntries(
+        parsed.personId,
+        parsed.keyId
+      );
       if (balanceTrustedEntries.length > 0) {
         hasCandidateKeys = true;
-        matchedEntry = findMatchingKeyEntry(
-          balanceTrustedEntries,
-          parsed.canonical,
-          parsed.signature
-        );
+        matchedEntry = verifier.find(balanceTrustedEntries);
       }
     }
 
     if (!hasCandidateKeys) {
+      // Counts toward the failure limiter: with a kid this is an unknown-key probe that cost a lookup.
+      recordSignatureFailure(parsed.personId, req.ip);
       authLogger.warn('auth.account_device.no_keys_registered', {
         personId: parsed.personId,
       });
@@ -277,6 +298,7 @@ export const authenticateAccountDevice = async (
     }
 
     if (!matchedEntry) {
+      recordSignatureFailure(parsed.personId, req.ip);
       authLogger.warn('auth.account_device.invalid_signature', {
         personId: parsed.personId,
         method: parsed.method,

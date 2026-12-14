@@ -61,6 +61,8 @@ const ecPublicKeyJwkSchema = z.object({
   y: z.string().min(1).max(256),
 }).passthrough();
 
+const emailProofTokenSchema = z.string().trim().min(20, 'Invalid emailProofToken.').max(200);
+
 export const createUserSchema = z.object({
   name: z.string().trim().min(1, 'Name is required.').max(80),
   email: z.string().trim().toLowerCase().email('Valid email is required.'),
@@ -70,6 +72,27 @@ export const createUserSchema = z.object({
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, 'acceptedTermsVersion must be YYYY-MM-DD.')
     .optional(),
+  /** From POST /users/email-code/verify (purpose sign_in); required to bind a key to an account. */
+  emailProofToken: emailProofTokenSchema.optional(),
+  /** Consent to sign out every other device of an unverified account (after a 409). */
+  replaceExistingDevices: z.boolean().optional(),
+});
+
+const emailCodePurposeSchema = z.enum(['sign_in', 'verify_email']).default('sign_in');
+
+export const emailCodeRequestSchema = z.object({
+  email: z.string().trim().toLowerCase().email('Valid email is required.').max(254),
+  purpose: emailCodePurposeSchema,
+});
+
+export const emailCodeVerifySchema = z.object({
+  email: z.string().trim().toLowerCase().email('Valid email is required.').max(254),
+  purpose: emailCodePurposeSchema,
+  code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code from the email.'),
+});
+
+export const verifyMyEmailSchema = z.object({
+  emailProofToken: emailProofTokenSchema,
 });
 
 export const createGroupSchema = z.object({
@@ -104,6 +127,13 @@ export const claimTokenSchema = z.object({
   claimToken: z.string().trim().min(16, 'Invalid claimToken.'),
   deviceLabel: z.string().trim().max(80).optional(),
   publicKeyJwk: ecPublicKeyJwkSchema,
+  /** Proof of the invitee's inbox (purpose sign_in); see claimMemberToken. */
+  emailProofToken: emailProofTokenSchema.optional(),
+  replaceExistingDevices: z.boolean().optional(),
+});
+
+export const claimPreviewSchema = z.object({
+  claimToken: z.string().trim().min(16, 'Invalid claimToken.').max(200),
 });
 
 const hasAtMostTwoDecimals = (val: number) =>

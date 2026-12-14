@@ -49,6 +49,12 @@ export interface IPerson extends Document {
   /** Terms/Privacy version (YYYY-MM-DD) the account holder last accepted; null if never recorded. */
   termsAcceptedVersion?: string | null;
   termsAcceptedAt?: Date | null;
+  /**
+   * When the account holder last proved control of `email` with a one-time email code; null for
+   * accounts that never did (every account created before email verification existed). Gates
+   * auto-unlocking of groups that invited this email (see services/deviceAuth/shared.ts).
+   */
+  emailVerifiedAt?: Date | null;
   /** Privacy-safe Web Push subscriptions (max 5, select: false). */
   pushSubscriptions?: IPushSubscription[];
 }
@@ -122,6 +128,10 @@ const personSchema = new Schema<IPerson>({
     default: null
   },
   termsAcceptedAt: {
+    type: Date,
+    default: null
+  },
+  emailVerifiedAt: {
     type: Date,
     default: null
   },

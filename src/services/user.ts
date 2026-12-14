@@ -7,14 +7,28 @@ import { Group } from '@/models/group';
 import { Nudge } from '@/models/nudge';
 import { Settlement } from '@/models/settlement';
 import { Person, IPerson } from '@/models/user';
+import { cancelAccountLinks } from '@/services/deviceAuth/accountLinks';
+import { clearPendingApprovalsForPerson } from '@/services/deviceAuth/approvals';
 import { listAccountDevices } from '@/services/deviceAuth/devices';
+import { authorizeKeyAcrossAllGroups, emitAccountInvalidation } from '@/services/deviceAuth/shared';
+import {
+  consumeEmailProof,
+  invalidProofError,
+  isEmailProofValid,
+} from '@/services/emailVerification';
 import { sanitizePasskeySummary } from '@/services/passkey/config';
 import { buildDeletedEmail, isDeletedAccountEmail } from '@/utils/accountConstants';
-import { formatSafeMember } from '@/services/group/shared';
+import { formatSafeMember, isDuplicateKeyError } from '@/services/group/shared';
+import { computeKid } from '@/utils/crypto';
 import { runInTransaction } from '@/utils/db';
 import { newGroupInviteExpiry } from '@/utils/inviteExpiry';
 import { BadRequestError, ConflictError, NotFoundError } from '@/utils/errors';
-import { parsePublicKeyJwk } from '@/utils/deviceKeys';
+import {
+  DeviceRevocationNotification,
+  emitDeviceRevocationNotifications,
+  parsePublicKeyJwk,
+  recordDeviceRevocations,
+} from '@/utils/deviceKeys';
 import { logger } from '@/utils/logger';
 import { fromPaise, readPaise } from '@/utils/money';
 import {
@@ -51,7 +65,7 @@ export interface CreatePersonInput {
   email: string;
   publicKeyJwk?: Record<string, any>;
   deviceLabel?: string;
-  /** Terms version shown on the welcome screen; only persisted for a brand-new account. */
+  /** Terms version shown on the welcome screen; only persisted once a key is bound with email proof. */
   acceptedTermsVersion?: string;
 }
 
@@ -70,42 +84,39 @@ export const recordTermsAcceptance = async (personId: string, version: string): 
   );
 };
 
-export const createPerson = async (personData: CreatePersonInput): Promise<IPerson> => {
+/**
+ * Finds or creates the Person for `email` WITHOUT binding any device key. A key is only ever
+ * attached to an account through a proof of email ownership (`signInWithEmailProof`) or an existing
+ * trusted credential (device approval, account link, passkey, recovery code); a self-asserted email
+ * alone must never make the caller an account holder (account squatting).
+ * `publicKeyJwk` is still validated so malformed keys keep failing with 400; the caller learns
+ * `keyRegistered` by checking whether that key is already one of the account's keys.
+ */
+export const createPerson = async (
+  personData: CreatePersonInput,
+  opts: { createIfMissing?: boolean } = {}
+): Promise<IPerson> => {
   const email = personData.email.trim().toLowerCase();
   const name = personData.name.trim();
 
-  let parsedKey: { safeJwk: Record<string, any>; kid: string } | null = null;
   if (personData.publicKeyJwk) {
-    parsedKey = parsePublicKeyJwk(personData.publicKeyJwk);
-  }
-
-  const entry = parsedKey
-    ? {
-        kid: parsedKey.kid,
-        jwk: parsedKey.safeJwk,
-        label: (personData.deviceLabel || 'Primary device').slice(0, 60),
-        addedAt: new Date().toISOString(),
-      }
-    : null;
-
-  const setOnInsert: Record<string, any> = { name, email };
-  if (personData.acceptedTermsVersion) {
-    // $setOnInsert: only a request that just CREATED the account can set this; an anonymous
-    // request for an existing email never touches the stored acceptance.
-    setOnInsert.termsAcceptedVersion = personData.acceptedTermsVersion;
-    setOnInsert.termsAcceptedAt = new Date();
-  }
-  if (entry) {
-    setOnInsert.publicKeys = [entry];
+    parsePublicKeyJwk(personData.publicKeyJwk);
   }
 
   let person: IPerson | null = null;
   try {
-    person = await (Person as any).findOneAndUpdate(
-      { email },
-      { $setOnInsert: setOnInsert },
-      { upsert: true, returnDocument: 'after' }
-    );
+    if (opts.createIfMissing === false) {
+      // Anonymous POST /users without a proof: never write. Creating a placeholder here would let
+      // anyone pre-register any address (and choose its display name) without owning the inbox.
+      person = await Person.findOne({ email });
+      if (!person) return { name, email, publicKeys: [] } as unknown as IPerson;
+    } else {
+      person = await (Person as any).findOneAndUpdate(
+        { email },
+        { $setOnInsert: { name, email } },
+        { upsert: true, returnDocument: 'after' }
+      );
+    }
   } catch (err: any) {
     if (err?.code === 11000) {
       const existing = await Person.findOne({ email });
@@ -122,49 +133,20 @@ export const createPerson = async (personData: CreatePersonInput): Promise<IPers
     }
   }
 
-  let keyAttached = Boolean(
-    entry &&
+  const reqKid = personData.publicKeyJwk ? computeKid(personData.publicKeyJwk) : null;
+  const keyRegistered = Boolean(
+    reqKid &&
       person &&
       Array.isArray(person.publicKeys) &&
-      person.publicKeys.some((k: any) => k?.kid === entry.kid)
+      person.publicKeys.some((k: any) => k?.kid === reqKid)
   );
-  if (entry && person && !keyAttached) {
-    const hasPersonKeys = Array.isArray(person.publicKeys) && person.publicKeys.length > 0;
-    const hasPasskeys = Array.isArray(person.passkeys) && person.passkeys.length > 0;
-    const hasRecoveryCodes = Array.isArray(person.recoveryCodes) && person.recoveryCodes.length > 0;
-
-    if (!hasPersonKeys && !hasPasskeys && !hasRecoveryCodes) {
-      const [hasBalance, hasGroup, hasDeviceAuth] = await Promise.all([
-        Balance.exists({ person: person._id }),
-        Group.exists({ members: person._id }),
-        DeviceAuthRequest.exists({ person: person._id }),
-      ]);
-
-      if (!hasBalance && !hasGroup && !hasDeviceAuth) {
-        const updated = await Person.findOneAndUpdate(
-          {
-            _id: person._id,
-            'publicKeys.0': { $exists: false },
-            'passkeys.0': { $exists: false },
-            'recoveryCodes.0': { $exists: false },
-          },
-          { $push: { publicKeys: { $each: [entry], $slice: -5 } } },
-          { returnDocument: 'after' }
-        );
-        if (updated) {
-          person = updated;
-          keyAttached = true;
-        }
-      }
-    }
-  }
-
   userLogger.info('user.person_upserted', {
     personId: person?._id?.toString(),
-    keyAttached,
+    keyRegistered,
   });
 
-  if (!keyAttached && person) {
+  if (!keyRegistered && person) {
+    // Not the account holder's device: never hand back stored profile fields (name masked).
     const plain =
       typeof (person as any).toObject === 'function'
         ? (person as any).toObject()
@@ -176,21 +158,342 @@ export const createPerson = async (personData: CreatePersonInput): Promise<IPers
   return person!;
 };
 
+export const EMAIL_ACCOUNT_HAS_OTHER_DEVICES = 'EMAIL_ACCOUNT_HAS_OTHER_DEVICES';
+
+export interface EmailProofSignInInput {
+  name: string;
+  email: string;
+  publicKeyJwk: Record<string, any>;
+  deviceLabel?: string;
+  acceptedTermsVersion?: string;
+  /** Single-use proof (purpose `sign_in`) from POST /users/email-code/verify for this exact email. */
+  emailProofToken: string;
+  /** Explicit consent to sign out every other device, passkey and recovery code of the account. */
+  replaceExistingDevices?: boolean;
+}
+
+export type EmailProofSignInResult =
+  | {
+      status: 'registered';
+      person: { _id: string; name: string; email: string; upiId: string | null };
+      groups: { groupId: string; groupSecret: string }[];
+      created: boolean;
+      replacedDevices: boolean;
+    }
+  | { status: 'requires_device_approval' };
+
+const canonicalKidOf = (entry: any): string | null => {
+  const jwk = entry?.jwk || entry;
+  return jwk?.x && jwk?.y ? computeKid(jwk) : null;
+};
+
+type BindingPlan =
+  | { kind: 'approval' }
+  | { kind: 'already_bound'; personId: string }
+  | {
+      kind: 'rebind';
+      personId: string;
+      hasAccountCredentials: boolean;
+      /** Every other device key on the account (Person + all Balances), canonical kid -> jwk. */
+      others: Map<string, Record<string, any> | null>;
+      balanceOps: any[];
+      passkeyCount: number;
+      hasRecoveryCodes: boolean;
+      /** True when binding would revoke anything (other keys, passkeys or recovery codes). */
+      replaced: boolean;
+    };
+
+async function loadBindingPlan(
+  email: string,
+  kid: string,
+  session?: mongoose.ClientSession
+): Promise<BindingPlan> {
+  const personQuery = Person.findOne({ email }).select(
+    'publicKeys passkeys recoveryCodes emailVerifiedAt'
+  );
+  if (session) personQuery.session(session);
+  const person = await personQuery.lean();
+  if (!person) throw invalidProofError();
+  const personId = String(person._id);
+  const personKeys: any[] = Array.isArray(person.publicKeys) ? person.publicKeys : [];
+  if (personKeys.some((k: any) => k?.kid === kid || canonicalKidOf(k) === kid)) {
+    return { kind: 'already_bound', personId };
+  }
+  const passkeyCount = Array.isArray(person.passkeys) ? person.passkeys.length : 0;
+  const hasRecoveryCodes = Array.isArray(person.recoveryCodes) && person.recoveryCodes.length > 0;
+  const hasAccountCredentials = personKeys.length > 0 || passkeyCount > 0 || hasRecoveryCodes;
+  if (person.emailVerifiedAt && hasAccountCredentials) {
+    // The verified owner already holds credentials: an inbox alone is not enough to add a device.
+    return { kind: 'approval' };
+  }
+
+  const balanceQuery = Balance.find({ person: personId }).select('publicKeys');
+  if (session) balanceQuery.session(session);
+  const balances = await balanceQuery.lean();
+  const others = new Map<string, Record<string, any> | null>();
+  for (const k of personKeys) {
+    const ck = canonicalKidOf(k) ?? k?.kid;
+    if (ck && ck !== kid) others.set(ck, (k?.jwk || k) ?? null);
+  }
+  const balanceOps: any[] = [];
+  for (const b of balances) {
+    const keys: any[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
+    for (const k of keys) {
+      const ck = canonicalKidOf(k) ?? k?.kid;
+      if (ck && ck !== kid && !others.has(ck)) others.set(ck, k?.jwk || null);
+    }
+    const kept = keys.filter((k: any) => canonicalKidOf(k) === kid);
+    if (kept.length !== keys.length) {
+      balanceOps.push({
+        updateOne: { filter: { _id: b._id }, update: { $set: { publicKeys: kept } } },
+      });
+    }
+  }
+  return {
+    kind: 'rebind',
+    personId,
+    hasAccountCredentials,
+    others,
+    balanceOps,
+    passkeyCount,
+    hasRecoveryCodes,
+    replaced: others.size > 0 || passkeyCount > 0 || hasRecoveryCodes,
+  };
+}
+
+const otherDevicesConflict = (plan: {
+  others: Map<string, unknown>;
+  passkeyCount: number;
+  hasRecoveryCodes: boolean;
+}) =>
+  new ConflictError(
+    'This email already has Splitr signed in on other devices. Approve this device from one of them, or continue to sign them all out.',
+    {
+      code: EMAIL_ACCOUNT_HAS_OTHER_DEVICES,
+      otherDeviceCount: plan.others.size,
+      passkeyCount: plan.passkeyCount,
+      hasRecoveryCodes: plan.hasRecoveryCodes,
+    }
+  );
+
+/**
+ * Binds the caller's device key to the account for `email` after the caller proved they control
+ * that inbox. Rules (see docs/EMAIL_VERIFICATION.md):
+ *  - no account yet                       -> create it, verified, with this key;
+ *  - this key is already an account key   -> just mark the email verified;
+ *  - verified account with credentials    -> no change; use device approval / passkey / recovery;
+ *  - otherwise (placeholder, claim-only, or a legacy/squatted unverified account)
+ *                                         -> the inbox owner wins: this key becomes the ONLY device,
+ *    every other device key, passkey and recovery code is revoked and the UPI ID is cleared. If
+ *    anything would be revoked the caller must send `replaceExistingDevices: true` (409 otherwise;
+ *    the proof is not consumed so the retry can reuse it).
+ */
+export const signInWithEmailProof = async (
+  input: EmailProofSignInInput
+): Promise<EmailProofSignInResult> => {
+  const email = input.email.trim().toLowerCase();
+  const name = input.name.trim();
+  const { safeJwk, kid } = parsePublicKeyJwk(input.publicKeyJwk);
+  const label = (input.deviceLabel || 'Primary device').slice(0, 60);
+  const entry = { kid, jwk: safeJwk, label, addedAt: new Date().toISOString() };
+
+  if (
+    isDeletedAccountEmail(email) ||
+    !(await isEmailProofValid(input.emailProofToken, email, 'sign_in'))
+  ) {
+    throw invalidProofError();
+  }
+
+  const finish = async (
+    personId: string,
+    revocations: DeviceRevocationNotification[],
+    created: boolean,
+    replacedDevices: boolean
+  ): Promise<EmailProofSignInResult> => {
+    if (revocations.length > 0) emitDeviceRevocationNotifications(personId, revocations);
+    if (replacedDevices) {
+      await clearPendingApprovalsForPerson(personId, { personId, kid });
+      await cancelAccountLinks(personId);
+    }
+    const { secrets } = await authorizeKeyAcrossAllGroups(personId, safeJwk, label);
+    emitAccountInvalidation(personId, { personId, kid });
+    const fresh = await Person.findById(personId).select('name email upiId').lean();
+    userLogger.info('user.email_proof_sign_in', {
+      personId,
+      kid,
+      created,
+      replacedDevices,
+      revokedCount: revocations.length,
+      groupCount: secrets.length,
+    });
+    return {
+      status: 'registered',
+      person: {
+        _id: personId,
+        name: fresh?.name ?? name,
+        email: fresh?.email ?? email,
+        upiId: fresh?.upiId ?? null,
+      },
+      groups: secrets,
+      created,
+      replacedDevices,
+    };
+  };
+
+  if (!(await Person.exists({ email }))) {
+    try {
+      const createdId = await runInTransaction(async (session) => {
+        await consumeEmailProof(input.emailProofToken, email, 'sign_in', session);
+        const now = new Date();
+        const [doc] = await Person.create(
+          [
+            {
+              name,
+              email,
+              publicKeys: [entry],
+              emailVerifiedAt: now,
+              ...(input.acceptedTermsVersion
+                ? { termsAcceptedVersion: input.acceptedTermsVersion, termsAcceptedAt: now }
+                : {}),
+            },
+          ],
+          { session }
+        );
+        return String(doc._id);
+      });
+      return finish(createdId, [], true, false);
+    } catch (err) {
+      // Someone (e.g. an inviter) created a placeholder for this email meanwhile: the aborted
+      // transaction left the proof unused, so apply the existing-account rules below instead.
+      if (!isDuplicateKeyError(err)) throw err;
+    }
+  }
+
+  // Read-only pre-check so the expected "approve instead" / 409 answers never open a transaction
+  // (aborted transactions are reported as errors). The transaction re-plans on fresh data.
+  const preview = await loadBindingPlan(email, kid);
+  if (preview.kind === 'approval') return { status: 'requires_device_approval' };
+  if (preview.kind === 'rebind' && preview.replaced && !input.replaceExistingDevices) {
+    throw otherDevicesConflict(preview);
+  }
+
+  const outcome = await runInTransaction(async (session) => {
+    const plan = await loadBindingPlan(email, kid, session);
+    if (plan.kind === 'approval') return plan;
+    await consumeEmailProof(input.emailProofToken, email, 'sign_in', session);
+    if (plan.kind === 'already_bound') {
+      await Person.updateOne(
+        { _id: plan.personId, emailVerifiedAt: null },
+        { $set: { emailVerifiedAt: new Date() } },
+        { session }
+      );
+      return { kind: 'bound' as const, personId: plan.personId, revocations: [], replaced: false };
+    }
+    if (plan.replaced && !input.replaceExistingDevices) {
+      throw otherDevicesConflict(plan);
+    }
+    await Person.updateOne(
+      { _id: plan.personId },
+      {
+        $set: {
+          publicKeys: [entry],
+          passkeys: [],
+          recoveryCodes: [],
+          recoveryCodesGeneratedAt: null,
+          pushSubscriptions: [],
+          emailVerifiedAt: new Date(),
+          // Anything set through the replaced credentials (e.g. a squatter's UPI ID) is not trusted.
+          ...(plan.hasAccountCredentials ? { upiId: null } : {}),
+        },
+      },
+      { session }
+    );
+    if (plan.balanceOps.length > 0) {
+      await Balance.bulkWrite(plan.balanceOps, { session });
+    }
+    const revocations =
+      plan.others.size > 0
+        ? await recordDeviceRevocations(
+            plan.personId,
+            Array.from(plan.others.entries()).map(([otherKid, jwk]) => ({
+              kid: otherKid,
+              jwk,
+              removeFromPerson: false,
+              reason: 'email_ownership_proven',
+            })),
+            session
+          )
+        : [];
+    return {
+      kind: 'bound' as const,
+      personId: plan.personId,
+      revocations,
+      replaced: plan.replaced,
+    };
+  });
+
+  if (outcome.kind === 'approval') {
+    return { status: 'requires_device_approval' };
+  }
+  if (outcome.replaced) {
+    userLogger.warn('user.email_proof_replaced_devices', {
+      personId: outcome.personId,
+      revokedCount: outcome.revocations.length,
+    });
+  }
+  return finish(outcome.personId, outcome.revocations, false, outcome.replaced);
+};
+
 export interface PaginationOptions {
   paginated?: boolean;
   limit?: number;
   before?: string;
 }
 
+/**
+ * Groups this person belongs to but cannot unlock yet because they only reached them through an
+ * email invite and have not verified that email (see authorizeKeyAcrossAllGroups).
+ */
+const findEmailLockedGroupIds = async (personId: string, groups: any[]): Promise<Set<string>> => {
+  const locked = new Set<string>();
+  if (groups.length === 0) return locked;
+  const person = await Person.findById(personId).select('emailVerifiedAt').lean();
+  if (!person || person.emailVerifiedAt) return locked;
+  const accessed = await Balance.find({
+    person: personId,
+    group: { $in: groups.map((g) => g._id) },
+    'publicKeys.0': { $exists: true },
+  })
+    .select('group')
+    .lean();
+  const accessedIds = new Set((accessed || []).map((b: any) => String(b.group)));
+  for (const g of groups) {
+    if (!accessedIds.has(String(g._id))) locked.add(String(g._id));
+  }
+  return locked;
+};
+
 export const getMyGroups = async (personId: string, opts?: PaginationOptions) => {
-  const mapGroup = (g: any) => ({
-    ...g,
-    members: Array.isArray(g.members) ? g.members.map(formatSafeMember) : [],
-    archivedAt: g.archivedAt ?? null,
-    isDirect: Boolean(g.directPairKey),
-    kittyEnabled: Boolean(g.kittyEnabled),
-    kittyHolder: g.kittyHolder ?? null,
-  });
+  let locked = new Set<string>();
+  const mapGroup = (g: any) => {
+    const isLocked = locked.has(String(g._id));
+    return {
+      ...g,
+      members: Array.isArray(g.members)
+        ? g.members.map((m: any) => {
+            const safe: Record<string, any> = formatSafeMember(m);
+            // Until the email is verified, an invited-only group reveals no payment handles.
+            if (isLocked) delete safe.upiId;
+            return safe;
+          })
+        : [],
+      archivedAt: g.archivedAt ?? null,
+      isDirect: Boolean(g.directPairKey),
+      kittyEnabled: Boolean(g.kittyEnabled),
+      kittyHolder: g.kittyHolder ?? null,
+      ...(isLocked ? { emailVerificationRequired: true } : {}),
+    };
+  };
 
   const usePagination =
     Boolean(opts?.paginated) || opts?.limit !== undefined || opts?.before !== undefined;
@@ -201,8 +504,9 @@ export const getMyGroups = async (personId: string, opts?: PaginationOptions) =>
     if (typeof (query as any).limit === 'function') {
       query.limit(200);
     }
-    const groups = await query.lean();
-    return (groups || []).map(mapGroup);
+    const groups = (await query.lean()) || [];
+    locked = await findEmailLockedGroupIds(personId, groups);
+    return groups.map(mapGroup);
   }
 
   const filter: Record<string, any> = { members: personId };
@@ -220,6 +524,7 @@ export const getMyGroups = async (personId: string, opts?: PaginationOptions) =>
     .populate('members', 'name _id upiId email')
     .lean();
 
+  locked = await findEmailLockedGroupIds(personId, rows || []);
   const list = (rows || []).map(mapGroup);
   const hasMore = list.length > pageSize;
   const items = hasMore ? list.slice(0, pageSize) : list;
@@ -563,6 +868,7 @@ export const deleteMyAccount = async (
           recoveryCodes: [],
           recoveryCodesGeneratedAt: null,
           pushSubscriptions: [],
+          emailVerifiedAt: null,
         },
       },
       { session }

@@ -13,6 +13,7 @@ import {
   TooManyRequestsError,
 } from "@/utils/errors";
 import { serializeError } from "@/utils/logger";
+import { sendDeviceApprovalPush } from "@/utils/webPush";
 import {
   notifyApprovalResolved,
   notifyNewApprovalRequest,
@@ -124,6 +125,19 @@ export async function completeTrustedDeviceRecovery(
   );
 
   return { kid, secrets };
+}
+
+/**
+ * Web Push to the account's trusted devices (fire-and-forget, so the response time of a real
+ * account stays independent of push delivery). The approval code is never in the push.
+ */
+function pushApprovalRequest(personId: string, deviceLabel?: string | null): void {
+  void sendDeviceApprovalPush(personId, deviceLabel).catch((err) => {
+    deviceAuthLogger.warn("device_auth.approval_push_failed", {
+      personId,
+      error: serializeError(err),
+    });
+  });
 }
 
 const MAX_SYNTHETIC_APPROVALS = 10_000;
@@ -265,6 +279,7 @@ export const requestDeviceApproval = async (
         })
       );
       emitAccountInvalidation(personId, { personId, kid });
+      pushApprovalRequest(personId, existing.deviceLabel);
     }
     deviceAuthLogger.info("device_auth.approval_request_reused", {
       personId,
@@ -320,6 +335,7 @@ export const requestDeviceApproval = async (
     })
   );
   emitAccountInvalidation(personId, { personId, kid });
+  pushApprovalRequest(personId, reqDoc.deviceLabel);
 
   deviceAuthLogger.info("device_auth.approval_requested", {
     personId,

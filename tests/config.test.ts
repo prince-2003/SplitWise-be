@@ -16,6 +16,10 @@ const validProd = {
   VAPID_PRIVATE_KEY: 'priv',
   VAPID_SUBJECT: 'mailto:ops@example.com',
   RECOVERY_CODE_PEPPER: 'test-pepper-0123456789-abcdefghijklmnop',
+  GMAIL_CLIENT_ID: 'client-id.apps.googleusercontent.com',
+  GMAIL_CLIENT_SECRET: 'gmail-client-secret-value',
+  GMAIL_REFRESH_TOKEN: 'gmail-refresh-token-value',
+  GMAIL_SENDER: 'no-reply@splitr.example.com',
 };
 
 const keysOf = (errors: string[]) => errors.map((e) => e.split(':')[0]);
@@ -158,5 +162,28 @@ describe('utils/config startup validation', () => {
     const dev = validateConfig({ MONGODB_URI: MONGO });
     assert.equal(dev.ok, true);
     assert.ok(dev.warnings.some((w) => w.includes('RECOVERY_CODE_PEPPER')));
+  });
+
+  it('treats Gmail email delivery as optional: never fatal, but warns when unset/partial in production', () => {
+    const { GMAIL_CLIENT_ID: _a, GMAIL_CLIENT_SECRET: _b, GMAIL_REFRESH_TOKEN: _c, GMAIL_SENDER: _d, ...noGmail } =
+      validProd;
+    const unset = validateConfig(noGmail);
+    assert.equal(unset.ok, true, unset.errors.join('; '));
+    assert.ok(unset.warnings.some((w) => w.includes('email codes answer 503')));
+
+    const partial = validateConfig({ ...validProd, GMAIL_REFRESH_TOKEN: undefined });
+    assert.equal(partial.ok, true);
+    assert.ok(partial.warnings.some((w) => w.includes('missing GMAIL_REFRESH_TOKEN')));
+
+    const badSender = validateConfig({ ...validProd, GMAIL_SENDER: 'Splitr <no-reply@x.com>' });
+    assert.equal(badSender.ok, true);
+    assert.ok(badSender.warnings.some((w) => w.includes('GMAIL_SENDER')));
+    const text = badSender.warnings.join(' | ');
+    for (const secret of ['gmail-client-secret-value', 'gmail-refresh-token-value']) {
+      assert.ok(!text.includes(secret), `leaked ${secret}`);
+    }
+
+    const dev = validateConfig({ MONGODB_URI: MONGO });
+    assert.ok(!dev.warnings.some((w) => w.includes('GMAIL')));
   });
 });

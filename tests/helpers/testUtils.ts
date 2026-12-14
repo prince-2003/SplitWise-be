@@ -99,6 +99,8 @@ export interface MockResponse extends EventEmitter {
   sent: boolean;
   writableEnded: boolean;
   locals: Record<string, any>;
+  headers: Record<string, string>;
+  setHeader: (name: string, value: string) => MockResponse;
   status: (code: number) => MockResponse;
   json: (payload: any) => MockResponse;
   send: (payload?: any) => MockResponse;
@@ -111,6 +113,11 @@ export function createMockRes(): MockResponse {
   emitter.sent = false;
   emitter.writableEnded = false;
   emitter.locals = {};
+  emitter.headers = {};
+  emitter.setHeader = (name: string, value: string) => {
+    emitter.headers[name.toLowerCase()] = value;
+    return emitter;
+  };
 
   emitter.status = (code: number) => {
     emitter.statusCode = code;

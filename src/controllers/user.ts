@@ -4,6 +4,7 @@ import {
   exportMyData,
   getMyGroups,
   recordTermsAcceptance,
+  signInWithEmailProof,
   updatePersonName,
   updatePersonUpi,
 } from '@/services/user';
@@ -21,7 +22,33 @@ import { Request, Response } from 'express';
 
 export const createPersonHandler = async (req: Request, res: Response) => {
   try {
-    const newPerson = await createPerson(req.body);
+    if (req.body?.emailProofToken && req.body?.publicKeyJwk) {
+      // The caller proved control of the inbox: create the account or bind this device to it.
+      const result = await signInWithEmailProof(req.body);
+      if (result.status === 'requires_device_approval') {
+        // Verified account that already has credentials: approve this device from one of them
+        // (POST /users/device-auth/request), or use a passkey / recovery code.
+        return res.status(201).json({ keyRegistered: false, requiresDeviceApproval: true });
+      }
+      const acceptedVersion = req.body?.acceptedTermsVersion;
+      if (!result.created && typeof acceptedVersion === 'string' && acceptedVersion) {
+        // Device now bound to an existing account by its proven owner; a new account stored it already.
+        await recordTermsAcceptance(String(result.person._id), acceptedVersion).catch(() => undefined);
+      }
+      return res.status(201).json({
+        _id: result.person._id,
+        name: result.person.name,
+        email: result.person.email,
+        upiId: result.person.upiId,
+        keyRegistered: true,
+        emailVerified: true,
+        created: result.created,
+        replacedDevices: result.replacedDevices,
+        groups: result.groups,
+      });
+    }
+
+    const newPerson = await createPerson(req.body, { createIfMissing: false });
     const reqJwk = req.body?.publicKeyJwk;
     const reqKid = reqJwk?.x && reqJwk?.y ? computeKid(reqJwk) : null;
     const keyRegistered = Boolean(
@@ -30,9 +57,10 @@ export const createPersonHandler = async (req: Request, res: Response) => {
         newPerson.publicKeys.some((k: any) => k?.kid === reqKid)
     );
     if (!keyRegistered) {
-      // Existing account (or keyless request): never echo the stored _id/name/email, otherwise this
-      // unauthenticated endpoint becomes an email -> personId/PII oracle. The browser continues with
-      // POST /users/device-auth/request and learns its personId only once a trusted device approves.
+      // New email, existing account, or keyless request: one identical answer, never the stored
+      // _id/name/email, so this unauthenticated endpoint is not an email -> account oracle. A new
+      // account needs an emailProofToken (POST /users/email-code/*); an existing one continues with
+      // POST /users/device-auth/request (or passkey / recovery code / email proof).
       return res.status(201).json({ keyRegistered: false });
     }
     // Same condition that gates the echo below: this device's key is registered on the account, so
@@ -50,6 +78,7 @@ export const createPersonHandler = async (req: Request, res: Response) => {
       name: newPerson.name,
       email: newPerson.email,
       keyRegistered,
+      emailVerified: Boolean(newPerson.emailVerifiedAt),
     });
   } catch (error: any) {
     if (error?.name === 'ValidationError') {

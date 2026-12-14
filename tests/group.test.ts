@@ -339,141 +339,103 @@ describe('services/group & controllers/group', () => {
     assert.equal(alreadyKeyed.claimToken, null);
   });
 
-  it("claimMemberToken makes an invitee's first device account-trusted and binds it to the Person", async (t) => {
+  it('claimMemberToken without identity writes nothing and says what to do next', async (t) => {
     const groupId = newObjectId();
     const personId = newObjectId();
-    const kp = generateTestKeyPair();
     const claimToken = 'c'.repeat(64);
-    const invEvents: any[] = [];
-    const session = createMockSession();
-    t.mock.method(mongoose, 'startSession', async () => session as any);
-    t.mock.method(wsMod, 'notifyQueryInvalidation', (ids: string[], keys: string[][], actor?: any) => {
-      invEvents.push({ ids, keys, actor });
-      return true;
-    });
     t.mock.method(Balance, 'findOne', () =>
-      createQueryMock({ person: personId, claimTokenExpiresAt: new Date(Date.now() + 86_400_000) })
+      createQueryMock({ _id: newObjectId(), person: personId, claimTokenExpiresAt: new Date(Date.now() + 86_400_000) })
     );
-    t.mock.method(Person, 'findById', () =>
-      createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', publicKeys: [] })
-    );
-    // Nothing else on the account: no other group, no keyed balance, no auth request.
-    t.mock.method(Balance, 'exists', () => createQueryMock(null));
-    t.mock.method(Group, 'exists', () => createQueryMock(null));
-    t.mock.method(DeviceAuthRequest, 'exists', () => createQueryMock(null));
-    let personFilter: any;
-    let personUpdate: any;
-    t.mock.method(Person, 'updateOne', async (filter: any, update: any) => {
-      personFilter = filter;
-      personUpdate = update;
-      return { matchedCount: 1 };
-    });
-    let pushed: any;
-    t.mock.method(Balance, 'findOneAndUpdate', async (_filter: any, update: any) => {
-      pushed = update.$push.publicKeys.$each[0];
+    let written = false;
+    t.mock.method(Balance, 'findOneAndUpdate', async () => {
+      written = true;
       return { person: personId };
     });
-
-    const res = await claimMemberToken(groupId, claimToken, kp.publicKeyJwk, 'Laptop');
-    assert.equal(res.personId, personId);
-    assert.equal(res.trustedForAccount, true);
-    assert.equal(res.person.email, 'alice@example.com');
-    assert.equal(pushed.trustedForAccount, true);
-    assert.equal(pushed.kid, kp.kid);
-    // Bound race-safely: only while the Person still has no account credentials.
-    assert.deepEqual(personFilter['publicKeys.0'], { $exists: false });
-    assert.deepEqual(personFilter['passkeys.0'], { $exists: false });
-    assert.deepEqual(personFilter['recoveryCodes.0'], { $exists: false });
-    assert.equal(personUpdate.$set.publicKeys[0].kid, kp.kid);
-    assert.equal(session.committed, 1);
-    assert.deepEqual(invEvents[0].keys, [
-      ['group', groupId, 'devices'],
-      ['account', 'devices'],
-    ]);
-  });
-
-  it('claimMemberToken stays group-only when the invitee already has a device, another group or credentials', async (t) => {
-    const groupId = newObjectId();
-    const personId = newObjectId();
-    const claimToken = 'c'.repeat(64);
-    t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
-    t.mock.method(wsMod, 'notifyQueryInvalidation', () => true);
-    t.mock.method(Balance, 'findOne', () =>
-      createQueryMock({ person: personId, claimTokenExpiresAt: new Date(Date.now() + 86_400_000) })
-    );
-    let personUpdated = false;
+    t.mock.method(Balance, 'updateOne', async () => {
+      written = true;
+      return { matchedCount: 1 };
+    });
     t.mock.method(Person, 'updateOne', async () => {
-      personUpdated = true;
+      written = true;
       return { matchedCount: 1 };
     });
-    let pushed: any;
-    t.mock.method(Balance, 'findOneAndUpdate', async (_filter: any, update: any) => {
-      pushed = update.$push.publicKeys.$each[0];
-      return { person: personId };
-    });
-    const noneExist = () => createQueryMock(null);
-    const scenarios: Array<{ name: string; person: any; balance?: any; group?: any; auth?: any }> = [
-      { name: 'account key', person: { publicKeys: [{ kid: 'k' }] } },
-      { name: 'passkey', person: { passkeys: [{ id: 'p' }] } },
-      { name: 'recovery codes', person: { recoveryCodes: ['x'] } },
-      { name: 'other group / keyed balance', person: {}, balance: () => createQueryMock({ _id: newObjectId() }) },
-      { name: 'other group membership', person: {}, group: () => createQueryMock({ _id: newObjectId() }) },
-      { name: 'pending device request', person: {}, auth: () => createQueryMock({ _id: newObjectId() }) },
+    const scenarios: Array<{ name: string; person: any; code: string }> = [
+      { name: 'never signed in', person: { publicKeys: [] }, code: 'CLAIM_REQUIRES_EMAIL_VERIFICATION' },
+      { name: 'account key', person: { publicKeys: [{ kid: 'k' }] }, code: 'CLAIM_REQUIRES_DEVICE_APPROVAL' },
+      { name: 'passkey', person: { passkeys: [{ id: 'p' }] }, code: 'CLAIM_REQUIRES_DEVICE_APPROVAL' },
+      { name: 'recovery codes', person: { recoveryCodes: ['x'] }, code: 'CLAIM_REQUIRES_DEVICE_APPROVAL' },
     ];
     for (const sc of scenarios) {
-      personUpdated = false;
-      const kp = generateTestKeyPair();
       t.mock.method(Person, 'findById', () =>
         createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', ...sc.person })
       );
-      t.mock.method(Balance, 'exists', sc.balance ?? noneExist);
-      t.mock.method(Group, 'exists', sc.group ?? noneExist);
-      t.mock.method(DeviceAuthRequest, 'exists', sc.auth ?? noneExist);
-
-      const res = await claimMemberToken(groupId, claimToken, kp.publicKeyJwk, 'Laptop');
-      assert.equal(res.trustedForAccount, false, sc.name);
-      assert.equal(pushed.trustedForAccount, false, sc.name);
-      assert.equal(personUpdated, false, sc.name);
+      await assert.rejects(
+        claimMemberToken(groupId, claimToken, generateTestKeyPair().publicKeyJwk, 'Laptop'),
+        (err: any) =>
+          err?.statusCode === 409 &&
+          err?.details?.code === sc.code &&
+          err?.details?.maskedEmail === 'al***@example.com',
+        sc.name
+      );
     }
+    assert.equal(written, false, 'nothing is bound, claimed or voided without identity');
 
-    // Lost the bind race (another device enrolled first) -> group-only, not an error.
+    // Deleted account -> plain 403, nothing revealed.
     t.mock.method(Person, 'findById', () =>
-      createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com' })
+      createQueryMock({ _id: personId, name: 'Gone', email: 'deleted_abc@deleted.splitr.local' })
     );
-    t.mock.method(Balance, 'exists', noneExist);
-    t.mock.method(Group, 'exists', noneExist);
-    t.mock.method(DeviceAuthRequest, 'exists', noneExist);
-    t.mock.method(Person, 'updateOne', async () => ({ matchedCount: 0 }));
-    const raced = await claimMemberToken(groupId, claimToken, generateTestKeyPair().publicKeyJwk);
-    assert.equal(raced.trustedForAccount, false);
-    assert.equal(pushed.trustedForAccount, false);
+    await assert.rejects(
+      claimMemberToken(groupId, claimToken, generateTestKeyPair().publicKeyJwk),
+      /Invalid or already-claimed invite token/
+    );
   });
 
-  it('claimMemberToken rolls back the account bind when the token was consumed concurrently', async (t) => {
+  it('claimMemberToken signed by the invitee binds the seat once; a consumed token fails cleanly', async (t) => {
     const groupId = newObjectId();
     const personId = newObjectId();
     const kp = generateTestKeyPair();
     const claimToken = 'c'.repeat(64);
-    const session = createMockSession();
-    t.mock.method(mongoose, 'startSession', async () => session as any);
+    t.mock.method(wsMod, 'notifyQueryInvalidation', () => true);
+    const seatId = newObjectId();
     t.mock.method(Balance, 'findOne', () =>
-      createQueryMock({ person: personId, claimTokenExpiresAt: new Date(Date.now() + 86_400_000) })
+      createQueryMock({ _id: seatId, person: personId, publicKeys: [], claimTokenExpiresAt: new Date(Date.now() + 86_400_000) })
     );
     t.mock.method(Person, 'findById', () =>
-      createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com' })
+      createQueryMock({
+        _id: personId, name: 'Alice', email: 'alice@example.com', publicKeys: [{ kid: kp.kid }], emailVerifiedAt: new Date(),
+      })
     );
-    t.mock.method(Balance, 'exists', () => createQueryMock(null));
-    t.mock.method(Group, 'exists', () => createQueryMock(null));
-    t.mock.method(DeviceAuthRequest, 'exists', () => createQueryMock(null));
-    t.mock.method(Person, 'updateOne', async () => ({ matchedCount: 1 }));
-    t.mock.method(Balance, 'findOneAndUpdate', async () => null);
+    t.mock.method(Group, 'findById', () => createQueryMock({ _id: groupId, members: [personId], groupSecret: 'sec' }));
+    let update: any;
+    t.mock.method(Balance, 'findOneAndUpdate', async (_f: any, u: any) => {
+      update = u;
+      return { _id: seatId, person: personId };
+    });
+    const signer = { personId, kid: kp.kid };
 
+    // Body key must be the signing key; another account must switch first.
     await assert.rejects(
-      claimMemberToken(groupId, claimToken, kp.publicKeyJwk),
+      claimMemberToken(groupId, claimToken, generateTestKeyPair().publicKeyJwk, 'X', { signer }),
+      /must be the key that signed/
+    );
+    await assert.rejects(
+      claimMemberToken(groupId, claimToken, kp.publicKeyJwk, 'X', { signer: { personId: newObjectId(), kid: kp.kid } }),
+      (err: any) => err?.details?.code === 'CLAIM_ACCOUNT_MISMATCH'
+    );
+
+    const res = await claimMemberToken(groupId, claimToken, kp.publicKeyJwk, 'Laptop', { signer });
+    assert.equal(res.status, 'claimed');
+    assert.equal(res.trustedForAccount, true);
+    assert.deepEqual(res.groups, [{ groupId, groupSecret: 'sec' }]);
+    assert.equal(update.$set.claimToken, null);
+    assert.equal(update.$set.publicKeys[0].kid, kp.kid);
+    assert.equal(update.$set.publicKeys[0].trustedForAccount, true);
+
+    t.mock.method(Balance, 'findOneAndUpdate', async () => null);
+    await assert.rejects(
+      claimMemberToken(groupId, claimToken, kp.publicKeyJwk, 'Laptop', { signer }),
       /Invalid or already-claimed invite token/
     );
-    assert.equal(session.committed, 0);
-    assert.ok(session.aborted >= 1, 'transaction must abort so the Person key bind is undone');
 
     // Invalid / already-claimed token -> 403 in handler
     t.mock.method(Balance, 'findOne', () => createQueryMock(null));
@@ -486,7 +448,7 @@ describe('services/group & controllers/group', () => {
     assert.equal(resBad.statusCode, 403);
   });
 
-  it('joinGroup validates duplicates/names, registers device key, syncs Person.publicKeys when first device, and emits query:invalidate', async (t) => {
+  it('joinGroup validates duplicates/names, registers a group-only device key (never an account key), and emits query:invalidate', async (t) => {
     const groupId = newObjectId();
     const existingId = newObjectId();
     const joinerId = newObjectId();
@@ -577,8 +539,9 @@ describe('services/group & controllers/group', () => {
     assert.equal(resOk.statusCode, 200);
     assert.equal(resOk.body.personId, joinerId);
     assert.equal(resOk.body.group.members.length, 2);
-    assert.equal(createdBal.publicKeys[0].trustedForAccount, true);
-    assert.equal(personKeysUpdated![0].kid, kp.kid);
+    // Joining with a self-asserted email never creates account trust (that needs an email proof).
+    assert.equal(createdBal.publicKeys[0].trustedForAccount, false);
+    assert.equal(personKeysUpdated, null);
     assert.equal(invEvents.length, 2);
     assert.deepEqual(invEvents[0].keys, [
       ['group', groupId, 'detail'],
@@ -589,19 +552,17 @@ describe('services/group & controllers/group', () => {
       ['user', joinerId, 'groups'],
     ]);
 
-    // Joining second group from another device sets trustedForAccount=false
+    // The email is now in use (Bob has a seat): an unsigned join as Bob from another device is
+    // refused; the device must sign in (approval / email code) first.
     const kpOther = generateTestKeyPair();
     personKeysUpdated = null;
-    t.mock.method(Balance, 'findOne', (filter: any) =>
-      createQueryMock(filter?.['publicKeys.0'] ? { _id: newObjectId() } : null)
-    );
+    createdBal = null;
     t.mock.method(Balance, 'exists', () => createQueryMock({ _id: newObjectId() }));
-    await joinGroup(groupId, {
-      name: 'Bob',
-      email: 'bob@example.com',
-      publicKeyJwk: kpOther.publicKeyJwk,
-    });
-    assert.equal(createdBal.publicKeys[0].trustedForAccount, false);
+    await assert.rejects(
+      joinGroup(groupId, { name: 'Bob', email: 'bob@example.com', publicKeyJwk: kpOther.publicKeyJwk }),
+      (err: any) => err?.statusCode === 409 && err?.details?.code === 'EMAIL_IN_USE'
+    );
+    assert.equal(createdBal, null);
     assert.equal(personKeysUpdated, null);
   });
 

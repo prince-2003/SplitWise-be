@@ -28,7 +28,8 @@ const MIN_PEPPER_LENGTH = 32;
 const DEV_RECOVERY_CODE_PEPPER = 'splitr-dev-only-recovery-code-pepper-do-not-use-in-prod';
 let warnedDevPepper = false;
 
-function getRecoveryCodePepper(): string {
+/** Server-side HMAC pepper (also keys email-code hashes, with a distinct domain prefix). */
+export function getRecoveryCodePepper(): string {
   const configured = process.env.RECOVERY_CODE_PEPPER?.trim();
   if (configured && configured.length >= MIN_PEPPER_LENGTH) {
     return configured;

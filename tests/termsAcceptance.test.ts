@@ -6,6 +6,7 @@ import { Person } from '@/models/user';
 import { exportMyData } from '@/services/user';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { createMockReq, createMockRes, generateTestKeyPair } from './helpers/testUtils';
+import { seedEmailProof } from './helpers/emailProof';
 
 const post = async (body: Record<string, unknown>) => {
   const res = createMockRes();
@@ -25,6 +26,7 @@ describe('terms acceptance recording (POST /users)', () => {
       email: 'ann@terms.test',
       publicKeyJwk: kp.publicKeyJwk,
       acceptedTermsVersion: '2026-05-01',
+      emailProofToken: await seedEmailProof('ann@terms.test'),
     });
     assert.equal(res.statusCode, 201);
     const p = await stored('ann@terms.test');
@@ -40,6 +42,7 @@ describe('terms acceptance recording (POST /users)', () => {
       email: 'bea@terms.test',
       publicKeyJwk: kp.publicKeyJwk,
       acceptedTermsVersion: '2026-05-01',
+      emailProofToken: await seedEmailProof('bea@terms.test'),
     });
     const before = await stored('bea@terms.test');
 
@@ -74,7 +77,11 @@ describe('terms acceptance recording (POST /users)', () => {
     new InMemoryMongoStore().install(t);
     const kp = generateTestKeyPair();
     const base = { name: 'Cy', email: 'cy@terms.test', publicKeyJwk: kp.publicKeyJwk };
-    await post({ ...base, acceptedTermsVersion: '2026-05-01' });
+    await post({
+      ...base,
+      acceptedTermsVersion: '2026-05-01',
+      emailProofToken: await seedEmailProof('cy@terms.test'),
+    });
 
     const newer = await post({ ...base, acceptedTermsVersion: '2026-09-01' });
     assert.equal(newer.statusCode, 201);
@@ -111,6 +118,7 @@ describe('terms acceptance recording (POST /users)', () => {
       email: 'eve@terms.test',
       publicKeyJwk: kp.publicKeyJwk,
       acceptedTermsVersion: '2026-05-01',
+      emailProofToken: await seedEmailProof('eve@terms.test'),
     });
     const exported = await exportMyData(String((res.body as any)._id));
     assert.equal(exported.profile.termsAcceptedVersion, '2026-05-01');

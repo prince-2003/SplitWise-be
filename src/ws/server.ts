@@ -254,7 +254,7 @@ export function initDeviceAuthWs(
 
           try {
             if (msg?.type === WS_CLIENT_EVENTS.AUTH_DEVICE) {
-              const verified = await verifyWsDeviceAuth(msg);
+              const verified = await verifyWsDeviceAuth(msg, ws.clientIp);
               if (!verified) {
                 wsLogger.warn("ws.auth_device.failed", {
                   ip: hashIp(ws.clientIp),

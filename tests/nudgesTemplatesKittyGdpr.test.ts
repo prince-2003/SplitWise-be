@@ -23,6 +23,7 @@ import { getBalances, getSettlements } from '@/services/expenses';
 import { webPushTransport } from '@/utils/webPush';
 import * as wsMod from '@/ws/deviceAuthWs';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
+import { seedEmailProof } from './helpers/emailProof';
 import {
   generateTestKeyPair,
   newObjectId,
@@ -140,6 +141,7 @@ async function createAccountAndGroup(
     body: JSON.stringify({
       name: 'Alice',
       email: 'alice@example.com',
+      emailProofToken: await seedEmailProof('alice@example.com'),
       publicKeyJwk: aliceKp.publicKeyJwk,
       deviceLabel: 'Alice Phone',
     }),
@@ -153,6 +155,7 @@ async function createAccountAndGroup(
     body: JSON.stringify({
       name: 'Bob',
       email: 'bob@example.com',
+      emailProofToken: await seedEmailProof('bob@example.com'),
       publicKeyJwk: bobKp.publicKeyJwk,
       deviceLabel: 'Bob Phone',
     }),
@@ -172,6 +175,7 @@ async function createAccountAndGroup(
       body: JSON.stringify({
         name: 'Charlie',
         email: 'charlie@example.com',
+        emailProofToken: await seedEmailProof('charlie@example.com'),
         publicKeyJwk: charlieKp.publicKeyJwk,
         deviceLabel: 'Charlie Phone',
       }),

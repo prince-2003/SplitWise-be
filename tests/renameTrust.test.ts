@@ -4,6 +4,7 @@ import http from 'http';
 import mongoose from 'mongoose';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
+import { seedEmailProof } from './helpers/emailProof';
 import { Person } from '@/models/user';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { buildDeletedEmail, isDeletedAccountEmail } from '@/utils/accountConstants';
@@ -94,7 +95,12 @@ async function signup(baseUrl: string, name: string, email: string): Promise<Act
   const res = await fetch(`${baseUrl}/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, email, publicKeyJwk: keyPair.publicKeyJwk }),
+    body: JSON.stringify({
+      name,
+      email,
+      publicKeyJwk: keyPair.publicKeyJwk,
+      emailProofToken: await seedEmailProof(email),
+    }),
   });
   assert.equal(res.status, 201);
   const data: any = await res.json();
@@ -102,15 +108,14 @@ async function signup(baseUrl: string, name: string, email: string): Promise<Act
 }
 
 describe('PATCH /groups/:groupId/me requires an account-trusted device and returns a minimal projection', () => {
-  it('trusted rename -> 200 {_id,name} only; group-only (claimed) key -> 403; cross-group duplicate -> 409', async (t) => {
+  it('trusted rename -> 200 {_id,name} only; group-only (guest-joined) key -> 403; cross-group duplicate -> 409', async (t) => {
     const db = new InMemoryMongoStore();
     const { baseUrl, close } = await bootRealApp(t, db);
 
     try {
       const alice = await signup(baseUrl, 'Alice', 'alice-rt@splitr.app');
 
-      // Group 2 first: Alice + Bob + Dave. Bob is invited to two groups before claiming, so his
-      // group 1 claim link must stay group-only (trusting it would expose group 2 to group 1's inviter).
+      // Group 2: Alice + Bob + Dave.
       const g2 = await signedFetch(baseUrl, 'POST', '/groups', alice, {
         name: 'Flat',
         category: 'apartment',
@@ -122,29 +127,28 @@ describe('PATCH /groups/:groupId/me requires an account-trusted device and retur
       });
       assert.equal(g2.status, 201);
 
-      // Group 1: Alice + Bob (Bob claims via the claim link -> trustedForAccount: false)
+      // Group 1: Alice alone; Bob joins it as a guest via the invite link with an email nobody uses
+      // yet -> group-only key (trustedForAccount: false).
       const g1 = await signedFetch(baseUrl, 'POST', '/groups', alice, {
         name: 'Trip',
         category: 'trip',
-        members: [
-          { name: 'Alice', email: 'alice-rt@splitr.app' },
-          { name: 'Bob', email: 'bob-rt@splitr.app' },
-        ],
+        members: [{ name: 'Alice', email: 'alice-rt@splitr.app' }],
       });
       assert.equal(g1.status, 201);
       const g1Id: string = g1.json.group._id;
-      const bobId: string = g1.json.group.members[1];
       const bobKp = generateTestKeyPair();
-      const claim = await fetch(`${baseUrl}/groups/${g1Id}/claim`, {
+      const join = await fetch(`${baseUrl}/groups/${g1Id}/join`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-group-secret': g1.json.groupSecret },
-        body: JSON.stringify({ claimToken: g1.json.claimTokens[bobId], publicKeyJwk: bobKp.publicKeyJwk }),
+        body: JSON.stringify({ name: 'Bob', email: 'bob-guest-rt@splitr.app', publicKeyJwk: bobKp.publicKeyJwk }),
       });
-      assert.equal(claim.status, 200);
-      assert.equal(((await claim.json()) as any).trustedForAccount, false);
+      assert.equal(join.status, 200);
+      const joinJson: any = await join.json();
+      assert.equal(joinJson.trustedForAccount, false);
+      const bobId: string = joinJson.personId;
       const bob: Actor = { personId: bobId, keyPair: bobKp };
 
-      // Sanity: Bob's claimed key is a working group key but not account-trusted
+      // Sanity: Bob's guest key is a working group key but not account-trusted
       assert.equal((await signedFetch(baseUrl, 'GET', `/groups/${g1Id}/expenses`, bob)).status, 200);
       assert.equal((await signedFetch(baseUrl, 'GET', '/users/me/groups', bob)).status, 403);
 

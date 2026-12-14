@@ -338,7 +338,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       claimCount += 1;
       return claimCount === 1 ? pendingDoc : null;
     });
-    t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [] }));
+    t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [], emailVerifiedAt: new Date() }));
     t.mock.method(Person, 'updateOne', async () => ({}));
     t.mock.method(Group, 'find', () =>
       createQueryMock([{ _id: groupId, groupSecret: 'g-sec-1' }])
@@ -432,7 +432,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
         person: personId,
       }));
       t.mock.method(Person, 'findById', () =>
-        createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', publicKeys: [...existing5] })
+        createQueryMock({ _id: personId, name: 'Alice', email: 'alice@example.com', publicKeys: [...existing5], emailVerifiedAt: new Date() })
       );
       let personPublicKeysUpdated: any[] = [];
       let personUpdateCalled = false;

@@ -9,6 +9,7 @@ import {
   requireGroupOwner as _requireGroupOwner,
   requireSelfBodyField as _requireSelfBodyField,
   allowMemberOrInviteSecret as _allowMemberOrInviteSecret,
+  optionalTrustedAccountDevice as _optionalTrustedAccountDevice,
   requireTrustedDevice as _requireTrustedDevice,
   verifyPollToken as _verifyPollToken,
 } from './auth/groupAccess';
@@ -25,6 +26,7 @@ const requireGroupMember = _requireGroupMember;
 const requireGroupOwner = _requireGroupOwner;
 const requireSelfBodyField = _requireSelfBodyField;
 const allowMemberOrInviteSecret = _allowMemberOrInviteSecret;
+const optionalTrustedAccountDevice = _optionalTrustedAccountDevice;
 const verifyPollToken = _verifyPollToken;
 const enforceIdempotency = _enforceIdempotency;
 const requireTrustedDevice = _requireTrustedDevice;
@@ -39,6 +41,7 @@ export {
   requireGroupOwner,
   requireSelfBodyField,
   allowMemberOrInviteSecret,
+  optionalTrustedAccountDevice,
   verifyPollToken,
   enforceIdempotency,
   requireTrustedDevice,

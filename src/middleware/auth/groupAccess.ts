@@ -6,7 +6,7 @@ import { GROUP_INVITE_EXPIRED_MESSAGE, newGroupInviteExpiry } from '@/utils/invi
 import { safeStringEqual, sha256Hex } from '@/utils/crypto';
 import { logger, serializeError, updateTraceContext } from '@/utils/logger';
 import { TRUSTED_DEVICE_REQUIRED_MESSAGE } from '@contract/index';
-import { authenticateGroupDevice } from './deviceSignature';
+import { authenticateAccountDevice, authenticateGroupDevice } from './deviceSignature';
 
 const authLogger = logger.child({ component: 'auth' });
 
@@ -232,6 +232,34 @@ export const allowMemberOrInviteSecret = async (
   if (!authSucceeded) return;
 
   await requireGroupMember(req, res, next);
+};
+
+/**
+ * For routes that also serve anonymous link holders (join / claim): when device signature headers
+ * are present they must be a valid signature from a trusted ACCOUNT device (then
+ * `res.locals.verifiedPersonId` / `verifiedKeyKid` identify the signer); without them the request
+ * continues anonymously.
+ */
+export const optionalTrustedAccountDevice = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  const hasDeviceHeaders = Boolean(
+    req.headers['x-person-id'] !== undefined ||
+      req.headers['x-nonce'] !== undefined ||
+      req.headers['x-signature'] !== undefined
+  );
+  if (!hasDeviceHeaders) {
+    next();
+    return;
+  }
+  let authSucceeded = false;
+  await authenticateAccountDevice(req, res, () => {
+    authSucceeded = true;
+  });
+  if (!authSucceeded) return;
+  requireTrustedDevice(req, res, next);
 };
 
 /**

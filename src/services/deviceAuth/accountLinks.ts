@@ -101,14 +101,14 @@ export const completeAccountLink = async (
   };
 };
 
-/** Unlocks all groups the verified member belongs to for this device's account key. */
+/** Unlocks the member's groups for this device's account key (invited-only groups need a verified email). */
 export const unlockInvitedGroups = async (
   personId: string,
   publicKeyJwk: Record<string, any>,
   deviceLabel?: string,
   actor?: QueryInvalidationActor
 ) => {
-  const { kid, secrets: groups } = await authorizeKeyAcrossAllGroups(
+  const { kid, secrets: groups, lockedCount } = await authorizeKeyAcrossAllGroups(
     personId,
     publicKeyJwk,
     deviceLabel
@@ -118,6 +118,9 @@ export const unlockInvitedGroups = async (
     personId,
     kid,
     groupCount: groups.length,
+    lockedCount,
   });
-  return { groups };
+  // lockedGroupCount > 0: groups that invited this email stay locked until the account holder
+  // verifies the email (POST /users/me/email-verification).
+  return { groups, lockedGroupCount: lockedCount };
 };

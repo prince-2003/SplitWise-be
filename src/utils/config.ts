@@ -50,7 +50,13 @@ const envSchema = z.object({
   GROUP_INVITE_TTL_DAYS: optionalString,
   SENTRY_DSN: optionalString,
   SENTRY_ENVIRONMENT: optionalString,
+  GMAIL_CLIENT_ID: optionalString,
+  GMAIL_CLIENT_SECRET: optionalString,
+  GMAIL_REFRESH_TOKEN: optionalString,
+  GMAIL_SENDER: optionalString,
 });
+
+const GMAIL_KEYS = ["GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN", "GMAIL_SENDER"] as const;
 
 type ParsedEnv = z.infer<typeof envSchema>;
 
@@ -233,6 +239,20 @@ function collectWarnings(env: ParsedEnv): string[] {
   }
   if (env.SENTRY_DSN && !/^https:\/\//.test(env.SENTRY_DSN)) {
     warnings.push("SENTRY_DSN should be an https:// URL: error reporting may not work");
+  }
+  // Email codes: never fatal (the request endpoint answers 503 instead), but loud in production
+  // because without them nobody can create an account or verify an email.
+  const gmailSet = GMAIL_KEYS.filter((key) => Boolean(env[key]));
+  if (gmailSet.length > 0 && gmailSet.length < GMAIL_KEYS.length) {
+    const missing = GMAIL_KEYS.filter((key) => !env[key]).join(", ");
+    warnings.push(`Gmail email delivery is partially configured (missing ${missing}): email codes are disabled`);
+  } else if (gmailSet.length === 0 && isProd) {
+    warnings.push(
+      "GMAIL_CLIENT_ID/GMAIL_CLIENT_SECRET/GMAIL_REFRESH_TOKEN/GMAIL_SENDER are unset: email codes answer 503, so new accounts and email verification are unavailable"
+    );
+  }
+  if (env.GMAIL_SENDER && !/^[^\s@<>",]+@[^\s@<>",]+\.[^\s@<>",]+$/.test(env.GMAIL_SENDER)) {
+    warnings.push("GMAIL_SENDER must be a bare email address (e.g. no-reply@example.com): email codes are disabled");
   }
   return warnings;
 }

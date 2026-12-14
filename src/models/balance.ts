@@ -15,6 +15,8 @@ export interface IBalance extends Document {
   deviceLinkToken?: string | null;
   deviceLinkExpiresAt?: Date | null;
   deviceLinkTrusted?: boolean;
+  /** Member who added this person to the group (informational); null on legacy rows. */
+  invitedBy?: Types.ObjectId | null;
 }
 
 const balanceSchema = new Schema<IBalance>({
@@ -34,6 +36,7 @@ const balanceSchema = new Schema<IBalance>({
   deviceLinkToken: { type: String, default: null },
   deviceLinkExpiresAt: { type: Date, default: null },
   deviceLinkTrusted: { type: Boolean, default: false },
+  invitedBy: { type: Schema.Types.ObjectId, ref: 'Person', default: null },
 });
 
 balanceSchema.index({ person: 1, group: 1 }, { unique: true });

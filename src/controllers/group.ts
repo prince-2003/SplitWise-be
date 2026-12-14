@@ -7,6 +7,7 @@ import {
   joinGroup,
   getGroupById,
   claimMemberToken,
+  previewClaimToken,
   inviteMember,
   getGroupInviteSecret,
   rotateGroupInviteSecret,
@@ -27,6 +28,13 @@ import {
 import { createNudge } from '@/services/nudges';
 import { persistIdempotency } from '@/controllers/helpers';
 import { NotFoundError, sendErrorResponse } from '@/utils/errors';
+import { stripMemberUpiIds } from '@/services/group/shared';
+
+/** The signing trusted account device, when optionalTrustedAccountDevice verified one. */
+const signerOf = (res: Response): { personId: string; kid: string } | undefined =>
+  res.locals.verifiedPersonId && res.locals.verifiedKeyKid
+    ? { personId: String(res.locals.verifiedPersonId), kid: String(res.locals.verifiedKeyKid) }
+    : undefined;
 
 export const createGroupHandler = async (req: Request, res: Response) => {
   try {
@@ -86,7 +94,8 @@ export const getGroupHandler = async (req: Request, res: Response) => {
     if (!group) {
       throw new NotFoundError('Group not found.');
     }
-    return res.status(200).json(group);
+    // Anonymous invite-link preview: never expose members' payment handles (UPI IDs).
+    return res.status(200).json(res.locals.inviteSecretVerified ? stripMemberUpiIds(group) : group);
   } catch (error) {
     return sendErrorResponse(res, error);
   }
@@ -96,7 +105,11 @@ export const joinGroupHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
     const { name, email, publicKeyJwk, deviceLabel } = req.body;
-    const result = await joinGroup(groupId, { name, email, publicKeyJwk, deviceLabel });
+    const result = await joinGroup(
+      groupId,
+      { name, email, publicKeyJwk, deviceLabel },
+      signerOf(res)
+    );
     return res.status(200).json(result);
   } catch (error) {
     return sendErrorResponse(res, error);
@@ -130,9 +143,24 @@ export const addMemberToGroupHandler = async (req: Request, res: Response) => {
 export const claimMemberTokenHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const { claimToken, publicKeyJwk, deviceLabel } = req.body;
-    const result = await claimMemberToken(groupId, claimToken, publicKeyJwk, deviceLabel);
+    const { claimToken, publicKeyJwk, deviceLabel, emailProofToken, replaceExistingDevices } =
+      req.body;
+    const result = await claimMemberToken(groupId, claimToken, publicKeyJwk, deviceLabel, {
+      signer: signerOf(res),
+      emailProofToken,
+      replaceExistingDevices,
+    });
     return res.status(200).json(result);
+  } catch (error) {
+    return sendErrorResponse(res, error);
+  }
+};
+
+/** POST /groups/:groupId/claim/preview (invite secret): who the seat is for, email masked. */
+export const previewClaimHandler = async (req: Request, res: Response) => {
+  try {
+    const { groupId } = req.params;
+    return res.status(200).json(await previewClaimToken(groupId, req.body.claimToken));
   } catch (error) {
     return sendErrorResponse(res, error);
   }
@@ -245,10 +273,13 @@ export const inviteMemberHandler = async (req: Request, res: Response) => {
   try {
     const { groupId, personId } = req.params;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
-    const body = await inviteMember(groupId, personId);
+    const body = await inviteMember(groupId, personId, verifiedPersonId);
     await persistIdempotency(groupId, verifiedPersonId, res, 200, body);
     return res.status(200).json(body);
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.details?.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(error.details.retryAfterSeconds));
+    }
     return sendErrorResponse(res, error);
   }
 };
