@@ -2,15 +2,13 @@
  * Branded one-time-code email (subject, plain text and HTML).
  *
  * The HTML is table-based with inline styles so it renders in Gmail, Outlook and Apple Mail;
- * it uses no web fonts that must load, no tracking pixels and no remote assets other than the logo.
+ * it uses no web fonts that must load, no tracking pixels, no images and no links. The logo is
+ * drawn with HTML so it shows even when the mail client blocks images (Gmail does in Spam), and the
+ * message never points at the shared *.vercel.app domain, which spam filters treat as suspicious.
  * Every interpolated value is HTML-escaped.
  */
 
 export type CodeEmailPurpose = 'sign_in' | 'verify_email';
-
-export const EMAIL_APP_URL = 'https://splitr-gray.vercel.app';
-export const EMAIL_LOGO_URL = `${EMAIL_APP_URL}/pwa-192x192.png`;
-export const EMAIL_PRIVACY_URL = `${EMAIL_APP_URL}/privacy`;
 
 const FONT_STACK =
   "'Plus Jakarta Sans', -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
@@ -73,8 +71,7 @@ export function renderCodeEmail(code: string, purpose: CodeEmailPurpose = 'sign_
     IGNORE_LINE,
     '',
     '--',
-    `Splitr · Privacy: ${EMAIL_PRIVACY_URL}`,
-    "Please don't reply to this email.",
+    "Splitr · Please don't reply to this email.",
     '',
   ].join('\r\n');
 
@@ -107,7 +104,7 @@ export function renderCodeEmail(code: string, purpose: CodeEmailPurpose = 'sign_
           <td style="padding:0 4px 20px 4px;">
             <table role="presentation" cellpadding="0" cellspacing="0" border="0">
               <tr>
-                <td style="vertical-align:middle;"><img src="${e(EMAIL_LOGO_URL)}" width="48" height="48" alt="Splitr" style="display:block;width:48px;height:48px;border:0;border-radius:12px;"></td>
+                <td width="44" height="44" align="center" valign="middle" style="width:44px;height:44px;background-color:${INK};border:1px solid #27272A;border-radius:12px;font-family:${FONT_STACK};font-size:24px;line-height:44px;font-weight:800;color:#FFFFFF;mso-line-height-rule:exactly;">S<span style="color:${ACCENT};">&bull;</span></td>
                 <td class="sp-ink" style="vertical-align:middle;padding-left:12px;font-family:${FONT_STACK};font-size:22px;font-weight:800;letter-spacing:-0.02em;color:${INK};">Splitr</td>
               </tr>
             </table>
@@ -129,7 +126,7 @@ export function renderCodeEmail(code: string, purpose: CodeEmailPurpose = 'sign_
         </tr>
         <tr>
           <td class="sp-muted" style="padding:20px 4px 0 4px;font-family:${FONT_STACK};font-size:12px;line-height:1.6;color:#71717A;">
-            Splitr &middot; <a href="${e(EMAIL_PRIVACY_URL)}" style="color:${ACCENT};text-decoration:underline;">Privacy</a> &middot; Please don't reply to this email.
+            Splitr &middot; Please don't reply to this email.
           </td>
         </tr>
       </table>

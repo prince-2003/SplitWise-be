@@ -97,20 +97,16 @@ export function toBase64Url(value: string | Buffer): string {
 /** Builds an RFC 2822 multipart/alternative message (CRLF line endings, base64 bodies). */
 export function buildMimeMessage(
   config: Pick<GmailConfig, 'sender' | 'senderName'>,
-  email: OutgoingEmail,
-  now: Date = new Date()
+  email: OutgoingEmail
 ): string {
   if (!isSimpleEmailAddress(config.sender)) throw new Error('Invalid sender address.');
   if (!isSimpleEmailAddress(email.to)) throw new Error('Invalid recipient address.');
   const boundary = `splitr_${randomBytes(12).toString('hex')}`;
-  const senderDomain = config.sender.split('@')[1];
-  const messageId = `<${randomBytes(16).toString('hex')}@${senderDomain}>`;
   const headers = [
     `From: ${formatDisplayName(config.senderName || 'Splitr')} <${config.sender}>`,
     `To: <${email.to}>`,
     `Subject: ${encodeHeaderText(email.subject)}`,
-    `Date: ${now.toUTCString().replace('GMT', '+0000')}`,
-    `Message-ID: ${messageId}`,
+    // Date and Message-ID are left to Gmail: a self-made @gmail.com Message-ID looks forged.
     'MIME-Version: 1.0',
     'Auto-Submitted: auto-generated',
     'X-Auto-Response-Suppress: All',

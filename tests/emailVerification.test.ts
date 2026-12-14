@@ -1057,15 +1057,17 @@ describe('Gmail sender and template', () => {
     });
   });
 
-  it('template: subject, preheader, logo, privacy footer, no tracking, escaping; production without creds refuses to send', async () => {
+  it('template: subject, preheader, HTML logo, no images or links, escaping; production without creds refuses to send', async () => {
     const r = renderCodeEmail('042317', 'sign_in');
     assert.equal(r.subject, 'Your Splitr code: 042317');
     assert.ok(r.html.includes('Your sign-in code'));
     assert.ok(r.html.includes('Expires in 10 minutes.'));
-    assert.ok(r.html.includes('https://splitr-gray.vercel.app/pwa-192x192.png'));
-    assert.ok(r.html.includes('alt="Splitr"'));
-    assert.ok(r.html.includes('https://splitr-gray.vercel.app/privacy'));
-    assert.equal((r.html.match(/<img /g) || []).length, 1, 'only the logo image, no tracking pixel');
+    // No images or links at all: the HTML logo shows even with images blocked, and nothing points
+    // at the shared *.vercel.app domain that spam filters distrust.
+    assert.equal((r.html.match(/<img /g) || []).length, 0, 'no images, so no tracking pixel either');
+    assert.equal((r.html.match(/<a /g) || []).length, 0, 'no links');
+    assert.ok(!r.html.includes('vercel.app') && !r.text.includes('vercel.app'));
+    assert.ok(r.html.includes('>S<span'), 'HTML-drawn logo mark');
     assert.ok(r.text.includes('042317') && r.text.includes("Please don't reply to this email."));
     assert.ok(renderCodeEmail('123456', 'verify_email').html.includes('Confirm your email'));
     assert.throws(() => renderCodeEmail('<b>1</b>'));
