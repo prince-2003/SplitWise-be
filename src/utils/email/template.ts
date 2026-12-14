@@ -2,13 +2,24 @@
  * Branded one-time-code email (subject, plain text and HTML).
  *
  * The HTML is table-based with inline styles so it renders in Gmail, Outlook and Apple Mail;
- * it uses no web fonts that must load, no tracking pixels, no images and no links. The logo is
- * drawn with HTML so it shows even when the mail client blocks images (Gmail does in Spam), and the
- * message never points at the shared *.vercel.app domain, which spam filters treat as suspicious.
+ * it uses no web fonts that must load, no tracking pixels, no remote images and no links. The logo
+ * travels inside the message as an inline (CID) attachment, so nothing is fetched from a remote
+ * host and the message never points at the shared *.vercel.app domain, which spam filters treat as
+ * suspicious. If a client still blocks it (Gmail does in Spam), the dark rounded tile remains.
  * Every interpolated value is HTML-escaped.
  */
 
+import { SPLITR_LOGO_CID, SPLITR_LOGO_FILENAME, SPLITR_LOGO_PNG_BASE64 } from './logo';
+
 export type CodeEmailPurpose = 'sign_in' | 'verify_email';
+
+/** An image shipped inside the message and referenced from the HTML as `cid:<cid>`. */
+export interface InlineImage {
+  cid: string;
+  filename: string;
+  contentType: 'image/png';
+  base64: string;
+}
 
 const FONT_STACK =
   "'Plus Jakarta Sans', -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
@@ -21,6 +32,7 @@ export interface RenderedEmail {
   subject: string;
   text: string;
   html: string;
+  inlineImages: InlineImage[];
 }
 
 export function escapeHtml(value: string): string {
@@ -104,7 +116,7 @@ export function renderCodeEmail(code: string, purpose: CodeEmailPurpose = 'sign_
           <td style="padding:0 4px 20px 4px;">
             <table role="presentation" cellpadding="0" cellspacing="0" border="0">
               <tr>
-                <td width="44" height="44" align="center" valign="middle" style="width:44px;height:44px;background-color:${INK};border:1px solid #27272A;border-radius:12px;font-family:${FONT_STACK};font-size:24px;line-height:44px;font-weight:800;color:#FFFFFF;mso-line-height-rule:exactly;">S<span style="color:${ACCENT};">&bull;</span></td>
+                <td width="44" height="44" style="width:44px;height:44px;background-color:${INK};border:1px solid #3F3F46;border-radius:13px;"><img src="cid:${SPLITR_LOGO_CID}" width="44" height="44" alt="" style="display:block;width:44px;height:44px;border:0;border-radius:12px;"></td>
                 <td class="sp-ink" style="vertical-align:middle;padding-left:12px;font-family:${FONT_STACK};font-size:22px;font-weight:800;letter-spacing:-0.02em;color:${INK};">Splitr</td>
               </tr>
             </table>
@@ -137,5 +149,17 @@ export function renderCodeEmail(code: string, purpose: CodeEmailPurpose = 'sign_
 </html>
 `;
 
-  return { subject, text, html };
+  return {
+    subject,
+    text,
+    html,
+    inlineImages: [
+      {
+        cid: SPLITR_LOGO_CID,
+        filename: SPLITR_LOGO_FILENAME,
+        contentType: 'image/png',
+        base64: SPLITR_LOGO_PNG_BASE64,
+      },
+    ],
+  };
 }

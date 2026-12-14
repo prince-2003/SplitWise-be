@@ -1004,9 +1004,31 @@ describe('Gmail sender and template', () => {
     assert.equal(parts.length, 4); // preamble, text, html, closing
     const decode = (part: string) => Buffer.from(part.split('\r\n\r\n')[1].replace(/\r\n/g, ''), 'base64').toString('utf8');
     assert.match(parts[1], /Content-Type: text\/plain; charset=UTF-8/);
-    assert.match(parts[2], /Content-Type: text\/html; charset=UTF-8/);
     assert.ok(decode(parts[1]).includes('123456'));
-    assert.ok(decode(parts[2]).includes('123456'));
+    // HTML + embedded logo travel as multipart/related inside the alternative.
+    assert.match(parts[2], /^\r\nContent-Type: multipart\/related; boundary="([^"]+)"/);
+    const related = /multipart\/related; boundary="([^"]+)"/.exec(parts[2])![1];
+    const rel = parts[2].split(`--${related}`);
+    assert.equal(rel.length, 4); // container header, html, image, closing
+    assert.match(rel[1], /Content-Type: text\/html; charset=UTF-8/);
+    assert.ok(decode(rel[1]).includes('123456'));
+    assert.ok(decode(rel[1]).includes('cid:splitr-logo@splitr'));
+    assert.match(rel[2], /Content-Type: image\/png; name="splitr-logo\.png"/);
+    assert.match(rel[2], /\r\nContent-ID: <splitr-logo@splitr>\r\n/);
+    assert.match(rel[2], /\r\nContent-Disposition: inline; filename="splitr-logo\.png"\r\n/);
+    const logoBytes = Buffer.from(rel[2].split('\r\n\r\n')[1].replace(/\r\n/g, ''), 'base64');
+    assert.equal(logoBytes.toString('base64'), rendered.inlineImages[0].base64);
+    // Without inline images the HTML is a plain text/html alternative.
+    const plain = buildMimeMessage(config, { to: 'user@example.com', ...rendered, inlineImages: [] });
+    assert.doesNotMatch(plain, /multipart\/related/);
+    assert.match(plain, /Content-Type: text\/html; charset=UTF-8/);
+    // Malformed CIDs never reach the headers.
+    const bad = buildMimeMessage(config, {
+      to: 'user@example.com',
+      ...rendered,
+      inlineImages: [{ ...rendered.inlineImages[0], cid: 'x>\r\nBcc: y@z.z' }],
+    });
+    assert.doesNotMatch(bad, /Bcc:/);
     assert.equal(encodeHeaderText('Your Splitr code: 123456'), 'Your Splitr code: 123456');
     assert.throws(() => encodeHeaderText('a\r\nBcc: x@y.z'));
     assert.throws(() => buildMimeMessage(config, { to: 'a@b.c>\r\nBcc: x@y.z', ...rendered }));
@@ -1062,12 +1084,18 @@ describe('Gmail sender and template', () => {
     assert.equal(r.subject, 'Your Splitr code: 042317');
     assert.ok(r.html.includes('Your sign-in code'));
     assert.ok(r.html.includes('Expires in 10 minutes.'));
-    // No images or links at all: the HTML logo shows even with images blocked, and nothing points
-    // at the shared *.vercel.app domain that spam filters distrust.
-    assert.equal((r.html.match(/<img /g) || []).length, 0, 'no images, so no tracking pixel either');
+    // Only the embedded logo (cid:, nothing remote, so no tracking pixel) and no links; nothing
+    // points at the shared *.vercel.app domain that spam filters distrust.
+    const imgs = r.html.match(/<img [^>]*>/g) || [];
+    assert.equal(imgs.length, 1);
+    assert.match(imgs[0], /src="cid:splitr-logo@splitr"/);
+    assert.ok(!/src="https?:/.test(r.html), 'no remote images');
     assert.equal((r.html.match(/<a /g) || []).length, 0, 'no links');
     assert.ok(!r.html.includes('vercel.app') && !r.text.includes('vercel.app'));
-    assert.ok(r.html.includes('>S<span'), 'HTML-drawn logo mark');
+    assert.equal(r.inlineImages.length, 1);
+    const png = Buffer.from(r.inlineImages[0].base64, 'base64');
+    assert.equal(png.subarray(1, 4).toString('ascii'), 'PNG');
+    assert.equal(png.readUInt32BE(16), 96, 'logo is 96px wide');
     assert.ok(r.text.includes('042317') && r.text.includes("Please don't reply to this email."));
     assert.ok(renderCodeEmail('123456', 'verify_email').html.includes('Confirm your email'));
     assert.throws(() => renderCodeEmail('<b>1</b>'));

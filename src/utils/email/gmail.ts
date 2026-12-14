@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'crypto';
+import type { InlineImage } from './template';
 
 /**
  * Minimal Gmail API sender over HTTPS (SMTP is blocked on the host).
@@ -32,6 +33,8 @@ export interface OutgoingEmail {
   subject: string;
   text: string;
   html: string;
+  /** Images referenced from the HTML as cid:<cid>; sent in a multipart/related part. */
+  inlineImages?: InlineImage[];
 }
 
 export class EmailSendError extends Error {
@@ -85,8 +88,8 @@ function formatDisplayName(name: string): string {
   return encodeHeaderText(name);
 }
 
-function base64Lines(value: string): string {
-  const b64 = Buffer.from(value, 'utf8').toString('base64');
+function base64Lines(value: string | Buffer): string {
+  const b64 = (typeof value === 'string' ? Buffer.from(value, 'utf8') : value).toString('base64');
   return (b64.match(/.{1,76}/g) || []).join('\r\n');
 }
 
@@ -112,19 +115,49 @@ export function buildMimeMessage(
     'X-Auto-Response-Suppress: All',
     `Content-Type: multipart/alternative; boundary="${boundary}"`,
   ];
-  const part = (type: string, body: string) =>
+  const textPart = (b: string, type: string, body: string) =>
     [
-      `--${boundary}`,
+      `--${b}`,
       `Content-Type: ${type}; charset=UTF-8`,
       'Content-Transfer-Encoding: base64',
       '',
       base64Lines(body),
     ].join('\r\n');
+  // Only well-formed CIDs/filenames reach the headers (no quotes, spaces or line breaks).
+  const images = (email.inlineImages ?? []).filter(
+    (img) => /^[A-Za-z0-9._@-]+$/.test(img.cid) && /^[A-Za-z0-9._-]+$/.test(img.filename)
+  );
+  // multipart/alternative { text/plain, HTML } where HTML is text/html or, with inline images,
+  // multipart/related { text/html, image/png with Content-ID ... }.
+  let htmlPart: string;
+  if (images.length === 0) {
+    htmlPart = textPart(boundary, 'text/html', email.html);
+  } else {
+    const related = `splitr_rel_${randomBytes(12).toString('hex')}`;
+    htmlPart = [
+      `--${boundary}`,
+      `Content-Type: multipart/related; boundary="${related}"`,
+      '',
+      textPart(related, 'text/html', email.html),
+      ...images.map((img) =>
+        [
+          `--${related}`,
+          `Content-Type: ${img.contentType}; name="${img.filename}"`,
+          'Content-Transfer-Encoding: base64',
+          `Content-ID: <${img.cid}>`,
+          `Content-Disposition: inline; filename="${img.filename}"`,
+          '',
+          base64Lines(Buffer.from(img.base64, 'base64')),
+        ].join('\r\n')
+      ),
+      `--${related}--`,
+    ].join('\r\n');
+  }
   return [
     ...headers,
     '',
-    part('text/plain', email.text),
-    part('text/html', email.html),
+    textPart(boundary, 'text/plain', email.text),
+    htmlPart,
     `--${boundary}--`,
     '',
   ].join('\r\n');
