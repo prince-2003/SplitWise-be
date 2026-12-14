@@ -36,6 +36,9 @@ const SENSITIVE_KEY_EXACT = new Set([
   "otpcode",
   "verificationcode",
   "approvalcode",
+  "emailcode",
+  "codehash",
+  "prooftokenhash",
   "authorization",
   "x-group-secret",
   "x-poll-token",
@@ -45,6 +48,7 @@ const SENSITIVE_KEY_EXACT = new Set([
   "token",
   "secret",
   "email",
+  "maskedemail",
 ]);
 
 const traceStorage = new AsyncLocalStorage<TraceContext>();

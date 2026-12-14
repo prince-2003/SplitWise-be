@@ -4,6 +4,7 @@ import http from 'http';
 import mongoose from 'mongoose';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
+import { seedEmailProof } from './helpers/emailProof';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Person } from '@/models/user';
 import { respondDeviceApprovalSchema } from '@/middleware/validate';
@@ -94,7 +95,12 @@ async function signup(baseUrl: string, name: string, email: string): Promise<Act
   const res = await fetch(`${baseUrl}/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, email, publicKeyJwk: keyPair.publicKeyJwk }),
+    body: JSON.stringify({
+      name,
+      email,
+      publicKeyJwk: keyPair.publicKeyJwk,
+      emailProofToken: await seedEmailProof(email),
+    }),
   });
   assert.equal(res.status, 201);
   const data: any = await res.json();

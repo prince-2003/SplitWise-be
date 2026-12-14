@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { Group, GROUP_CATEGORIES } from "@/models/group";
 import { Person, IPerson } from "@/models/user";
+import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { generateToken } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
 import { newClaimTokenExpiry, newGroupInviteExpiry } from "@/utils/inviteExpiry";
@@ -37,6 +38,10 @@ export const createGroup = async (
   for (const m of members) {
     const email = m.email.trim().toLowerCase();
     const memberName = m.name.trim().toLowerCase();
+    if (isDeletedAccountEmail(email)) {
+      // A deleted account's placeholder email must never be re-invited (and re-claimed).
+      throw new BadRequestError("This email cannot be used.");
+    }
     if (seenEmails.has(email)) {
       throw new ConflictError(`Duplicate member email "${email}" in group.`);
     }
@@ -130,6 +135,7 @@ export const createGroup = async (
       // account-level credentials must not get a claimToken handed to the creator: they unlock the
       // group from their own trusted device via POST /users/device-auth/unlock-invited instead.
       const isCreator = Boolean(callerIdStr) && docIdStr === callerIdStr;
+      const invitedBy = callerPerson && !isCreator ? callerPerson._id : null;
       if (!isCreator && personHasAccountCredentials(doc)) {
         return {
           person: doc._id,
@@ -139,6 +145,7 @@ export const createGroup = async (
           claimToken: null,
           claimTokenExpiresAt: null,
           publicKeys: [],
+          invitedBy,
         };
       }
       const ct = generateToken();
@@ -151,6 +158,7 @@ export const createGroup = async (
         claimToken: ct,
         claimTokenExpiresAt,
         publicKeys: [],
+        invitedBy,
       };
     });
     await Balance.insertMany(balanceDocs, { session });

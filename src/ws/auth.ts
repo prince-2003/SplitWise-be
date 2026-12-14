@@ -3,9 +3,15 @@ import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Group } from "@/models/group";
 import { Person } from "@/models/user";
 import { getCoordinationAdapter } from "@/utils/coordination";
-import { sha256Hex, verifyEcdsaSignature } from "@/utils/crypto";
-import { extractKidInfo, findMatchingKeyEntry } from "@/utils/deviceKeys";
+import { sha256Hex } from "@/utils/crypto";
+import {
+  DeviceKeyVerifier,
+  extractKidInfo,
+  isValidKeyId,
+  loadTrustedBalanceKeyEntries,
+} from "@/utils/deviceKeys";
 import { logger } from "@/utils/logger";
+import { recordSignatureFailure, signatureBlockRemainingMs } from "@/utils/signatureFailureLimiter";
 import { AuthedSocket, sendJson } from "./rooms";
 import { TIMESTAMP_WINDOW_MS, WS_SERVER_EVENTS } from "@contract/index";
 
@@ -28,7 +34,9 @@ export async function verifyWsDeviceAuth(msg: {
   nonce?: unknown;
   timestamp?: unknown;
   signature?: unknown;
-}): Promise<{
+  /** Canonical kid of the signing key (lookup hint only; optional for legacy clients). */
+  kid?: unknown;
+}, clientIp?: string): Promise<{
   personId: string;
   groupId?: string;
   kid: string;
@@ -47,6 +55,19 @@ export async function verifyWsDeviceAuth(msg: {
     return null;
   }
 
+  // Failed-signature limiter keyed by person + IP (shared with HTTP): reject before any lookup/verification.
+  if (signatureBlockRemainingMs(personId, clientIp) > 0) {
+    wsAuthLogger.warn("ws.auth_device.rate_limited", { personId });
+    return null;
+  }
+
+  // TODO: make kid mandatory once old cached PWA clients have expired.
+  let kid: string | undefined;
+  if (msg.kid !== undefined && msg.kid !== null) {
+    if (!isValidKeyId(msg.kid)) return null;
+    kid = msg.kid;
+  }
+
   const tsStr = timestamp !== undefined && timestamp !== null ? String(timestamp) : "";
   if (!/^\d{10,16}$/.test(tsStr)) {
     return null;
@@ -58,9 +79,11 @@ export async function verifyWsDeviceAuth(msg: {
 
   const hasGroupScope = groupId !== undefined;
   const canonical = `WS:/ws:${tsStr}:${nonce}:${sha256Hex(Buffer.from(""))}`;
-  let balances: any[] = [];
+  const verifier = new DeviceKeyVerifier(canonical, signature, kid);
+  let groupBalanceEntries: any[] = [];
   let nonceKey: string;
   let matchedPersonKeyEntry: any = undefined;
+  let matchedBalanceEntry: any = undefined;
 
   if (hasGroupScope) {
     if (!isHexObjectId(groupId)) {
@@ -76,53 +99,45 @@ export async function verifyWsDeviceAuth(msg: {
       return null;
     }
     const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
-    if (balance) balances = [balance];
+    if (balance && Array.isArray(balance.publicKeys)) groupBalanceEntries = balance.publicKeys;
     nonceKey = `${groupId}:${personId}:${nonce}`;
   } else {
     nonceKey = `account:${personId}:${nonce}`;
     const person = await Person.findById(personId).select("publicKeys").lean();
     const personEntries = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
-    matchedPersonKeyEntry = findMatchingKeyEntry(personEntries, canonical, signature);
+    matchedPersonKeyEntry = verifier.find(personEntries);
 
-    if (!matchedPersonKeyEntry) {
-      const groups = await Group.find({ members: personId }).select("_id").lean();
-      const groupIds = groups.map((g: any) => g._id);
-      balances =
-        groupIds.length > 0
-          ? await Balance.find({ person: personId, group: { $in: groupIds } }).lean()
-          : [];
+    // With a kid, a key already verified (and failed) above can't succeed from a Balance either.
+    if (!matchedPersonKeyEntry && !(kid && verifier.hasTriedKeys)) {
+      matchedBalanceEntry = verifier.find(await loadTrustedBalanceKeyEntries(personId, kid));
     }
   }
 
-  let matchedBalance: any = undefined;
-  let matchedEntry: any = matchedPersonKeyEntry;
-  if (!matchedEntry) {
-    for (const b of balances) {
-      const rawEntries = Array.isArray(b?.publicKeys) ? b.publicKeys : [];
-      const candidateEntries = hasGroupScope
-        ? rawEntries
-        : rawEntries.filter((e: any) => e && e.trustedForAccount !== false);
-      const found = findMatchingKeyEntry(candidateEntries, canonical, signature);
-      if (found) {
-        matchedBalance = b;
-        matchedEntry = found;
-        break;
-      }
-    }
+  let matchedEntry: any = matchedPersonKeyEntry ?? matchedBalanceEntry;
+  if (!matchedEntry && hasGroupScope) {
+    matchedEntry = verifier.find(groupBalanceEntries);
   }
 
   if (!matchedEntry) {
-    // Check if this is a previously revoked device reconnecting to receive its revocation notice
+    // Check if this is a previously revoked device reconnecting to receive its revocation notice.
+    // The verifier only considers revocations matching the kid (or, for legacy clients without a
+    // kid, a bounded number of them) and never re-verifies a key it already tried.
     const pendingRevocations = await DeviceAuthRequest.find({
       person: personId,
       kind: "revocation",
       status: "pending",
       expiresAt: { $gt: new Date() },
     }).lean();
-    const matchedRev = pendingRevocations.find(
-      (r) => r.publicKeyJwk && verifyEcdsaSignature(r.publicKeyJwk, canonical, signature)
+    const matchedRevEntry = verifier.find(
+      pendingRevocations
+        .filter((r) => r.publicKeyJwk)
+        .map((r) => ({ jwk: r.publicKeyJwk, kid: r.kid, rev: r }))
     );
-    if (!matchedRev) return null;
+    const matchedRev = matchedRevEntry?.rev;
+    if (!matchedRev) {
+      recordSignatureFailure(personId, clientIp);
+      return null;
+    }
 
     if (!(await consumeWsNonce(nonceKey))) {
       wsAuthLogger.warn("ws.auth_device.nonce_replay", {
@@ -151,7 +166,7 @@ export async function verifyWsDeviceAuth(msg: {
   const { canonicalKid, legacyKid } = extractKidInfo(matchedEntry);
 
   return {
-    personId: matchedBalance?.person?.toString() || personId.toString(),
+    personId: personId.toString(),
     ...(hasGroupScope ? { groupId: String(groupId) } : {}),
     kid: canonicalKid || "",
     legacyKid,

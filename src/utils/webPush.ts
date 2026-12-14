@@ -5,6 +5,7 @@ import https from 'https';
 import net from 'net';
 import webpush, { type Urgency } from 'web-push';
 import { Person } from '@/models/user';
+import { getCoordinationAdapter } from '@/utils/coordination';
 import { logger, serializeError } from '@/utils/logger';
 
 const pushLogger = logger.child({ component: 'webPush' });
@@ -421,7 +422,53 @@ export function resolveVapidKeys(
   return keys;
 }
 
-export type PushKind = 'nudge' | 'settlement_pending' | 'expense_confirm' | 'member_recovery_issued';
+export interface DeviceApprovalPushPayload {
+  kind: 'device_approval_request';
+  title: 'New sign-in request';
+  body: string;
+  tag: 'splitr-device-approval';
+  url: '/';
+}
+
+const UNKNOWN_DEVICE_LABEL = 'a new device';
+
+/**
+ * The device label is typed by whoever requests the sign-in, so it is attacker-controlled text
+ * shown in an OS notification. Only letters, spaces, parentheses and hyphens survive (no digits,
+ * so no fake "approval code"; no dots, slashes or colons, so no URLs), max 40 characters.
+ */
+export function sanitizePushDeviceLabel(label: string | null | undefined): string {
+  const cleaned = String(label ?? '')
+    .normalize('NFKC')
+    .replace(/[^\p{L} ()-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40)
+    .trim();
+  return /\p{L}{2,}/u.test(cleaned) ? cleaned : UNKNOWN_DEVICE_LABEL;
+}
+
+/**
+ * Security push to the account's trusted devices when a new device asks to sign in. Never
+ * carries the approval code (the approver must read it off the new device's screen), the email,
+ * or anything else that would help an attacker phish the approval.
+ */
+export function buildDeviceApprovalPushPayload(deviceLabel?: string | null): DeviceApprovalPushPayload {
+  return {
+    kind: 'device_approval_request',
+    title: 'New sign-in request',
+    body: `Someone is trying to sign in to Splitr on ${sanitizePushDeviceLabel(deviceLabel)}. Open Splitr to approve or deny.`,
+    tag: 'splitr-device-approval',
+    url: '/',
+  };
+}
+
+export type PushKind =
+  | 'nudge'
+  | 'settlement_pending'
+  | 'expense_confirm'
+  | 'member_recovery_issued'
+  | 'device_approval_request';
 
 /**
  * Push-service collapse key: an undelivered message for the same kind+group is
@@ -470,11 +517,6 @@ export async function sendPushToPerson(
     kind?: 'nudge' | 'settlement_pending' | 'expense_confirm' | 'member_recovery_issued';
   }
 ): Promise<{ enabled: boolean; sent: number; pruned: number }> {
-  const cfg = getVapidConfig();
-  if (!cfg.enabled || !cfg.publicKey || !cfg.privateKey) {
-    return { enabled: false, sent: 0, pruned: 0 };
-  }
-
   // Always rebuild from a fixed template so callers can never leak amounts/PII into a push.
   const safePayload =
     payload.kind === 'settlement_pending'
@@ -484,8 +526,64 @@ export async function sendPushToPerson(
         : payload.kind === 'member_recovery_issued'
           ? buildMemberRecoveryIssuedPushPayload(payload.groupId)
           : buildNudgePushPayload(payload.groupId);
+  return deliverPush(personId, safePayload, {
+    // Security alerts should wake the device; everything else can wait for
+    // the push service's normal (battery-friendly) delivery.
+    urgency: safePayload.kind === 'member_recovery_issued' ? 'high' : 'normal',
+    topic: pushTopicFor(safePayload.kind, safePayload.groupId),
+  });
+}
+
+/** Approval pushes per account per window (on top of the approval-request resend cooldown). */
+export const MAX_DEVICE_APPROVAL_PUSHES = 3;
+export const DEVICE_APPROVAL_PUSH_WINDOW_MS = 10 * 60 * 1000;
+
+/**
+ * Tells the account's trusted devices (subscriptions registered by a still-current account key,
+ * or legacy ones without a kid) that a new device is asking to sign in. Capped per account so a
+ * stranger repeatedly typing someone's email cannot spam their phone.
+ */
+export async function sendDeviceApprovalPush(
+  personId: string,
+  deviceLabel?: string | null
+): Promise<{ enabled: boolean; sent: number; pruned: number; capped?: boolean }> {
+  const cfg = getVapidConfig();
+  if (!cfg.enabled) return { enabled: false, sent: 0, pruned: 0 };
+  const count = await getCoordinationAdapter().incrementWindow(
+    `approval-push:${personId}`,
+    DEVICE_APPROVAL_PUSH_WINDOW_MS
+  );
+  if (count > MAX_DEVICE_APPROVAL_PUSHES) {
+    pushLogger.info('web_push.device_approval_capped', { personId, count });
+    return { enabled: true, sent: 0, pruned: 0, capped: true };
+  }
+  return deliverPush(personId, buildDeviceApprovalPushPayload(deviceLabel), {
+    urgency: 'high',
+    topic: pushTopicFor('device_approval_request', personId),
+    // Shorter TTL: the request itself expires in minutes.
+    ttlSeconds: 600,
+    onlyTrustedDevices: true,
+  });
+}
+
+async function deliverPush(
+  personId: string,
+  safePayload: { kind: PushKind },
+  opts: { urgency: Urgency; topic: string; ttlSeconds?: number; onlyTrustedDevices?: boolean }
+): Promise<{ enabled: boolean; sent: number; pruned: number }> {
+  const cfg = getVapidConfig();
+  if (!cfg.enabled || !cfg.publicKey || !cfg.privateKey) {
+    return { enabled: false, sent: 0, pruned: 0 };
+  }
+
   const person = await Person.findById(personId).select('+pushSubscriptions').lean();
-  const subs = Array.isArray(person?.pushSubscriptions) ? person.pushSubscriptions : [];
+  let subs = Array.isArray(person?.pushSubscriptions) ? person.pushSubscriptions : [];
+  if (opts.onlyTrustedDevices) {
+    const trustedKids = new Set(
+      (Array.isArray(person?.publicKeys) ? person.publicKeys : []).map((k: any) => k?.kid)
+    );
+    subs = subs.filter((s: any) => !s?.kid || trustedKids.has(s.kid));
+  }
   if (subs.length === 0) {
     return { enabled: true, sent: 0, pruned: 0 };
   }
@@ -502,11 +600,9 @@ export async function sendPushToPerson(
         serializedPayload,
         { publicKey: cfg.publicKey, privateKey: cfg.privateKey, subject: cfg.subject },
         {
-          ttlSeconds: 86400,
-          // Security alerts should wake the device; everything else can wait for
-          // the push service's normal (battery-friendly) delivery.
-          urgency: safePayload.kind === 'member_recovery_issued' ? 'high' : 'normal',
-          topic: pushTopicFor(safePayload.kind, safePayload.groupId),
+          ttlSeconds: opts.ttlSeconds ?? 86400,
+          urgency: opts.urgency,
+          topic: opts.topic,
         }
       );
       const result = await webPushTransport.send(sub.endpoint, request);

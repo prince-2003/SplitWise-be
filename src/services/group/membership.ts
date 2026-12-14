@@ -19,7 +19,9 @@ import {
   ConflictError,
   ForbiddenError,
   NotFoundError,
+  TooManyRequestsError,
 } from "@/utils/errors";
+import { getCoordinationAdapter } from "@/utils/coordination";
 import { readPaise } from "@/utils/money";
 import {
   notifyGroupKicked,
@@ -36,69 +38,60 @@ import {
   formatSafeGroup,
   groupLogger,
   issueOneTimeClaimTokenWithExpiry,
+  maskEmail,
+  personHasAccountCredentials,
 } from "./shared";
+import { signInWithEmailProof } from "@/services/user";
 
 const DELETED_EMAIL_REJECTION = "This email cannot be used.";
 
 /**
  * A Person is "pristine" when nothing about it predates this request: no account
  * device keys, passkeys or recovery codes, no Balance in any group, no group
- * membership and no device-auth request. Only a pristine Person may have a
- * self-asserted (unverified) email bound to a new account-trusted device key;
- * otherwise anyone who knows an invited user's email could take over that account.
- * Mirrors the guard in `createPerson` (services/user.ts).
+ * membership and no device-auth request, i.e. nobody is using this email yet.
  */
 const isPristinePerson = async (
   person: Pick<IPerson, "publicKeys" | "passkeys" | "recoveryCodes"> & { _id?: any },
-  session: mongoose.ClientSession
+  session?: mongoose.ClientSession
 ): Promise<boolean> => {
   const hasAny = (v: unknown) => Array.isArray(v) && v.length > 0;
   if (hasAny(person.publicKeys) || hasAny(person.passkeys) || hasAny(person.recoveryCodes)) {
     return false;
   }
+  const withSession = <Q extends { session: (s: mongoose.ClientSession) => Q }>(q: Q): Q =>
+    session ? q.session(session) : q;
   // Sequential (not Promise.all): operations sharing one transaction session must not run concurrently.
-  if (await Balance.exists({ person: person._id }).session(session)) return false;
-  if (await Group.exists({ members: person._id }).session(session)) return false;
-  if (await DeviceAuthRequest.exists({ person: person._id }).session(session)) return false;
+  if (await withSession(Balance.exists({ person: person._id }))) return false;
+  if (await withSession(Group.exists({ members: person._id }))) return false;
+  if (await withSession(DeviceAuthRequest.exists({ person: person._id }))) return false;
   return true;
 };
 
+export const EMAIL_IN_USE_CODE = "EMAIL_IN_USE";
+const EMAIL_IN_USE_MESSAGE =
+  "This email is already used on Splitr. Sign in with it on this device first, then open the invite link again.";
+export const JOIN_ACCOUNT_MISMATCH_CODE = "JOIN_ACCOUNT_MISMATCH";
+
 /**
- * An invitee's first device may become account-trusted when it claims its personal
- * invite link, but only if the account holds nothing beyond this one invite: no
- * account keys, passkeys or recovery codes, no device keys or membership in any
- * other group, and no device-auth request. The claim token is a one-time secret
- * held by the invitee (and the inviter who issued it), so trusting the claimant
- * can never expose another group's data. Anything more (e.g. invited to a second
- * group, or already has a device) stays group-only until a trusted device approves.
+ * Who may join a group with an invite link as `email`:
+ *  - "trusted":    the request is signed by a trusted device of the account that owns `email`
+ *                  (checked by the caller), or (legacy unsigned clients) the key presented is
+ *                  already one of that account's keys: an unsigned key proves nothing, but it can
+ *                  only ever be used by its holder, so this grants nobody new access;
+ *  - "group_only": nobody uses the email yet (pristine Person): a guest seat in this group;
+ *  - "refused":    the email belongs to someone (an account, pending invites or seats) and the
+ *                  caller has not proven to be them; letting them in would impersonate that person.
  */
-const isFirstDeviceForInvitee = async (
+const classifyJoiner = async (
   person: Pick<IPerson, "publicKeys" | "passkeys" | "recoveryCodes"> & { _id?: any },
-  groupId: string,
-  session: mongoose.ClientSession
-): Promise<boolean> => {
-  const hasAny = (v: unknown) => Array.isArray(v) && v.length > 0;
-  if (hasAny(person.publicKeys) || hasAny(person.passkeys) || hasAny(person.recoveryCodes)) {
-    return false;
-  }
-  // Sequential (not Promise.all): operations sharing one transaction session must not run concurrently.
-  if (
-    await Balance.exists({ person: person._id, group: { $ne: groupId } }).session(session)
-  ) {
-    return false;
-  }
-  if (
-    await Balance.exists({ person: person._id, "publicKeys.0": { $exists: true } }).session(
-      session
-    )
-  ) {
-    return false;
-  }
-  if (await Group.exists({ members: person._id, _id: { $ne: groupId } }).session(session)) {
-    return false;
-  }
-  if (await DeviceAuthRequest.exists({ person: person._id }).session(session)) return false;
-  return true;
+  kid: string,
+  signedByOwner: boolean,
+  session?: mongoose.ClientSession
+): Promise<"trusted" | "group_only" | "refused"> => {
+  if (signedByOwner) return "trusted";
+  const personKeys = Array.isArray(person.publicKeys) ? person.publicKeys : [];
+  if (personKeys.some((k: any) => k?.kid === kid)) return "trusted";
+  return (await isPristinePerson(person, session)) ? "group_only" : "refused";
 };
 
 export const addMember = async (
@@ -194,7 +187,8 @@ export const addMember = async (
       const issued = await issueOneTimeClaimTokenWithExpiry(
         personIdStr,
         groupId,
-        session
+        session,
+        { invitedBy: actor?.personId }
       );
 
       const ids = [
@@ -240,13 +234,30 @@ export const joinGroup = async (
     email: string;
     publicKeyJwk: Record<string, any>;
     deviceLabel?: string;
-  }
+  },
+  /** Set when the request was signed by a trusted account device (optionalTrustedAccountDevice). */
+  signer?: { personId: string; kid: string }
 ) => {
   if (isDeletedAccountEmail(input.email)) {
     throw new BadRequestError(DELETED_EMAIL_REJECTION);
   }
 
   const { safeJwk, kid } = parsePublicKeyJwk(input.publicKeyJwk);
+  if (signer) {
+    if (signer.kid !== kid) {
+      throw new BadRequestError("publicKeyJwk must be the key that signed this request.");
+    }
+    // A signed-in device may only join as its own account.
+    const owner = await Person.findOne({ email: input.email.trim().toLowerCase() })
+      .select("_id")
+      .lean();
+    if (!owner || String(owner._id) !== signer.personId) {
+      throw new ForbiddenError(
+        "You are signed in to a different account than this email. Switch accounts to join with it.",
+        { code: JOIN_ACCOUNT_MISMATCH_CODE }
+      );
+    }
+  }
 
   const preGroup = await Group.findById(groupId)
     .populate("members", "name email")
@@ -288,6 +299,11 @@ export const joinGroup = async (
   const addedAt = new Date().toISOString();
   const label = (input.deviceLabel || "Primary device").slice(0, 60);
 
+  // Cheap pre-check outside the transaction (re-checked inside on fresh data).
+  if ((await classifyJoiner(person, kid, Boolean(signer))) === "refused") {
+    throw new ConflictError(EMAIL_IN_USE_MESSAGE, { code: EMAIL_IN_USE_CODE });
+  }
+
   const { updatedGroup, trustedForAccount, memberIds, convertedFromDirect } =
     await runInTransaction(
     async (session) => {
@@ -323,33 +339,11 @@ export const joinGroup = async (
           .select("publicKeys passkeys recoveryCodes")
           .session(session)
           .lean()) ?? person;
-      const personKeys = Array.isArray(freshPerson.publicKeys)
-        ? freshPerson.publicKeys
-        : [];
-
-      // The joiner's email is self-asserted. Account trust is granted only when:
-      //  - this exact key is already account-trusted on the Person (the user's own
-      //    trusted browser joining another group), or
-      //  - the Person is pristine (brand-new identity bootstrapping via its first join).
-      // A pre-existing Person (invited-but-unclaimed, passkey/recovery-only, deleted,
-      // or already keyed) only ever gets a group-scoped key here.
-      const sameKidInPerson = personKeys.some((k: any) => k?.kid === kid);
-      let trusted = sameKidInPerson;
-      if (!sameKidInPerson && (await isPristinePerson(freshPerson, session))) {
-        // Race-safe bind: only applies while the Person still has no account credentials.
-        const bound = await Person.updateOne(
-          {
-            _id: person._id,
-            "publicKeys.0": { $exists: false },
-            "passkeys.0": { $exists: false },
-            "recoveryCodes.0": { $exists: false },
-          },
-          { $set: { publicKeys: [{ kid, jwk: safeJwk, label, addedAt }] } },
-          { session }
-        );
-        // Not bound (concurrent enrollment won) -> downgrade to group-only rather than fail.
-        trusted = (bound?.matchedCount ?? 0) > 0;
+      const joiner = await classifyJoiner(freshPerson, kid, Boolean(signer), session);
+      if (joiner === "refused") {
+        throw new ConflictError(EMAIL_IN_USE_MESSAGE, { code: EMAIL_IN_USE_CODE });
       }
+      const trusted = joiner === "trusted";
 
       const deviceEntry = buildDeviceEntry(safeJwk, {
         kid,
@@ -454,119 +448,196 @@ export const joinGroup = async (
   };
 };
 
+/** `code` values of the claim responses that ask the client to prove identity first. */
+export const CLAIM_REQUIRES_DEVICE_APPROVAL = "CLAIM_REQUIRES_DEVICE_APPROVAL";
+export const CLAIM_REQUIRES_EMAIL_VERIFICATION = "CLAIM_REQUIRES_EMAIL_VERIFICATION";
+export const CLAIM_ACCOUNT_MISMATCH = "CLAIM_ACCOUNT_MISMATCH";
+const INVALID_CLAIM_MESSAGE = "Invalid or already-claimed invite token.";
+
+/** Loads the unclaimed seat behind a live claim token (lazily stamping legacy tokens). */
+const loadClaimSeat = async (groupId: string, claimToken: string) => {
+  const seat = await Balance.findOne({ group: groupId, claimToken })
+    .select("person claimTokenExpiresAt")
+    .lean();
+  if (!seat) {
+    throw new ForbiddenError(INVALID_CLAIM_MESSAGE);
+  }
+  let expiresAt = seat.claimTokenExpiresAt ? new Date(seat.claimTokenExpiresAt) : null;
+  if (!expiresAt) {
+    // Legacy token issued before expiry existed: stamp lazily so it keeps working for one TTL.
+    expiresAt = newClaimTokenExpiry();
+    await Balance.updateOne(
+      { _id: seat._id, claimToken, claimTokenExpiresAt: { $in: [null] } },
+      { $set: { claimTokenExpiresAt: expiresAt } }
+    );
+  } else if (expiresAt.getTime() <= Date.now()) {
+    throw new ForbiddenError(CLAIM_TOKEN_EXPIRED_MESSAGE);
+  }
+  const person = await Person.findById(seat.person)
+    .select("name email publicKeys passkeys recoveryCodes")
+    .lean();
+  if (!person || isDeletedAccountEmail(person.email)) {
+    throw new ForbiddenError(INVALID_CLAIM_MESSAGE);
+  }
+  return { seat, person, expiresAt };
+};
+
 /**
- * Exchanges a one-time public claimToken to register the member's ECDSA P-256 Public Key.
- * The claimToken is atomically invalidated so it can never be reused.
+ * What an anonymous holder of the group link + claim token sees before claiming: who the seat is
+ * for, with the email masked. No UPI IDs, no account state.
+ */
+export const previewClaimToken = async (
+  groupId: string,
+  claimToken: string
+): Promise<{ personId: string; name: string; maskedEmail: string; expiresAt: Date }> => {
+  const { person, expiresAt } = await loadClaimSeat(groupId, claimToken);
+  return {
+    personId: String(person._id),
+    name: person.name,
+    maskedEmail: maskEmail(person.email),
+    expiresAt,
+  };
+};
+
+export type ClaimResult = {
+  status: "claimed";
+  personId: string;
+  person: { _id: string; name: string; email: string };
+  trustedForAccount: true;
+  /** Groups this device can now open (this one, or every group after an email proof). */
+  groups: { groupId: string; groupSecret: string }[];
+  emailVerified: boolean;
+  replacedDevices: boolean;
+};
+
+/**
+ * Claims an invitee's seat. A claim link only says WHICH seat; it never proves who the caller is.
+ * Identity comes from exactly one of:
+ *  (a) a request signed by a trusted account key of the invitee (that device is already signed in
+ *      as the invitee) whose email is verified: the key is bound to this group's seat, nothing else
+ *      changes (an unverified account gets CLAIM_REQUIRES_EMAIL_VERIFICATION: verify, then retry);
+ *  (b) an `emailProofToken` (purpose sign_in) for the invitee's email: same rules as
+ *      POST /users + proof (signInWithEmailProof): a placeholder becomes a verified account with this
+ *      key; an unverified account with other devices needs `replaceExistingDevices` (409 otherwise);
+ *      a verified account with credentials needs device approval.
+ * Otherwise nothing is written and the client is told what to do next (409 with a `code`):
+ *  - invitee already has an account            -> CLAIM_REQUIRES_DEVICE_APPROVAL (sign in, then retry signed);
+ *  - invitee never signed in                    -> CLAIM_REQUIRES_EMAIL_VERIFICATION (email code, retry with proof);
+ *  - signed by a different account              -> CLAIM_ACCOUNT_MISMATCH (switch account).
+ * The token stays valid in those cases so the retry can use it.
  */
 export const claimMemberToken = async (
   groupId: string,
   claimToken: string,
   publicKeyJwk: Record<string, any>,
-  deviceLabel?: string
-): Promise<{
-  personId: string;
-  person: { _id: string; name: string; email: string };
-  trustedForAccount: boolean;
-}> => {
+  deviceLabel?: string,
+  opts: {
+    signer?: { personId: string; kid: string };
+    emailProofToken?: string;
+    replaceExistingDevices?: boolean;
+  } = {}
+): Promise<ClaimResult> => {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
-
-  const existingDoc = await Balance.findOne({ group: groupId, claimToken })
-    .select("person claimTokenExpiresAt")
-    .lean();
-  if (!existingDoc) {
-    throw new ForbiddenError("Invalid or already-claimed invite token.");
-  }
-  if (!existingDoc.claimTokenExpiresAt) {
-    // Legacy token issued before expiry existed: stamp lazily so it keeps working for one TTL.
-    await Balance.updateOne(
-      { _id: existingDoc._id, claimToken, claimTokenExpiresAt: { $in: [null] } },
-      { $set: { claimTokenExpiresAt: newClaimTokenExpiry() } }
-    );
-  } else if (new Date(existingDoc.claimTokenExpiresAt).getTime() <= Date.now()) {
-    throw new ForbiddenError(CLAIM_TOKEN_EXPIRED_MESSAGE);
-  }
-
-  const personIdStr = existingDoc.person.toString();
-  const addedAt = new Date().toISOString();
+  const { seat, person } = await loadClaimSeat(groupId, claimToken);
+  const personIdStr = String(person._id);
+  const maskedEmail = maskEmail(person.email);
   const label = (deviceLabel || "Primary device").slice(0, 60);
+  const personSummary = { _id: personIdStr, name: person.name, email: person.email };
 
-  const { claimed, person, trustedForAccount } = await runInTransaction(async (session) => {
-    const person = await Person.findById(personIdStr)
-      .select("name email publicKeys passkeys recoveryCodes")
-      .session(session)
-      .lean();
-
-    // The invitee's very first device becomes their account device (see
-    // isFirstDeviceForInvitee); otherwise the claim is strictly group-only.
-    let trusted = false;
-    if (person && (await isFirstDeviceForInvitee(person, groupId, session))) {
-      // Race-safe bind: only applies while the Person still has no account credentials.
-      const bound = await Person.updateOne(
-        {
-          _id: personIdStr,
-          "publicKeys.0": { $exists: false },
-          "passkeys.0": { $exists: false },
-          "recoveryCodes.0": { $exists: false },
-        },
-        { $set: { publicKeys: [{ kid, jwk: safeJwk, label, addedAt }] } },
-        { session }
+  if (opts.signer) {
+    if (opts.signer.kid !== kid) {
+      throw new BadRequestError("publicKeyJwk must be the key that signed this request.");
+    }
+    if (opts.signer.personId !== personIdStr) {
+      throw new ConflictError(
+        `This invite is for ${maskedEmail}. Switch to that account on this device to accept it.`,
+        { code: CLAIM_ACCOUNT_MISMATCH, maskedEmail }
       );
-      trusted = (bound?.matchedCount ?? 0) > 0;
     }
-
-    const deviceEntry = buildDeviceEntry(safeJwk, {
-      kid,
-      label,
-      addedAt,
-      trustedForAccount: trusted,
-    });
-
-    const claimed = await Balance.findOneAndUpdate(
-      { group: groupId, claimToken, claimTokenExpiresAt: { $gt: new Date() } },
-      {
-        $set: { claimToken: null, claimTokenExpiresAt: null },
-        $push: {
-          publicKeys: {
-            $each: [deviceEntry],
-            $slice: -MAX_DEVICES,
-          },
-        },
-      },
-      { returnDocument: 'after', session }
+    // An unverified (pre-verification) account has not proven it owns this email, and the seat
+    // was offered to that email: same gate as unlock-invited. Verify the email, then retry.
+    const verified = await Person.findById(personIdStr).select("emailVerifiedAt").lean();
+    if (!verified?.emailVerifiedAt) {
+      throw new ConflictError(
+        `Confirm that ${maskedEmail} is your email to accept this invite.`,
+        { code: CLAIM_REQUIRES_EMAIL_VERIFICATION, maskedEmail }
+      );
+    }
+    // (a) The invitee's own signed-in, verified device: bind it to this seat.
+    const balance = await Balance.findOne({ _id: seat._id }).select("publicKeys").lean();
+    const keys = (Array.isArray(balance?.publicKeys) ? balance!.publicKeys : []).filter(
+      (k: any) => k?.kid !== kid
     );
+    keys.push(buildDeviceEntry(safeJwk, { kid, label, trustedForAccount: true }));
+    while (keys.length > MAX_DEVICES) keys.shift();
+    const claimed = await Balance.findOneAndUpdate(
+      { _id: seat._id, claimToken, claimTokenExpiresAt: { $gt: new Date() } },
+      { $set: { claimToken: null, claimTokenExpiresAt: null, publicKeys: keys } },
+      { returnDocument: "after" }
+    );
+    if (!claimed) throw new ForbiddenError(INVALID_CLAIM_MESSAGE);
+    const group = await Group.findById(groupId).select("+groupSecret").lean();
+    emitGroupAndMembersInvalidation(
+      ((group?.members as any[]) || []).map((m: any) => String(m)),
+      groupId,
+      [["group", groupId, "devices"]],
+      { personId: personIdStr, kid }
+    );
+    groupLogger.info("group.member_token_claimed", { groupId, personId: personIdStr, kid, via: "signed" });
+    return {
+      status: "claimed",
+      personId: personIdStr,
+      person: personSummary,
+      trustedForAccount: true,
+      groups: group?.groupSecret ? [{ groupId, groupSecret: group.groupSecret }] : [],
+      emailVerified: true,
+      replacedDevices: false,
+    };
+  }
 
-    if (!claimed) {
-      // Aborts the transaction, so a Person key bound above is rolled back.
-      throw new ForbiddenError("Invalid or already-claimed invite token.");
+  if (opts.emailProofToken) {
+    // (b) Proof of the invitee's inbox: the shared sign-in rules decide (create/bind/409/approval).
+    const result = await signInWithEmailProof({
+      name: person.name,
+      email: person.email,
+      publicKeyJwk,
+      deviceLabel: label,
+      emailProofToken: opts.emailProofToken,
+      replaceExistingDevices: opts.replaceExistingDevices,
+    });
+    if (result.status === "requires_device_approval") {
+      throw new ConflictError(
+        `This invite is for an existing Splitr account (${maskedEmail}). Approve this device from one of its signed-in devices, then open the invite again.`,
+        { code: CLAIM_REQUIRES_DEVICE_APPROVAL, maskedEmail }
+      );
     }
-    return { claimed, person, trustedForAccount: trusted };
-  });
+    // The key is now an account key and was authorized in every group (this seat included).
+    await Balance.updateOne(
+      { _id: seat._id, claimToken },
+      { $set: { claimToken: null, claimTokenExpiresAt: null } }
+    );
+    groupLogger.info("group.member_token_claimed", { groupId, personId: personIdStr, kid, via: "email_proof" });
+    return {
+      status: "claimed",
+      personId: personIdStr,
+      person: personSummary,
+      trustedForAccount: true,
+      groups: result.groups,
+      emailVerified: true,
+      replacedDevices: result.replacedDevices,
+    };
+  }
 
-  notifyQueryInvalidation(
-    [personIdStr],
-    [
-      ["group", groupId, "devices"],
-      ["account", "devices"],
-    ],
-    { personId: personIdStr, kid }
+  if (personHasAccountCredentials(person)) {
+    throw new ConflictError(
+      `This invite is for an existing Splitr account (${maskedEmail}). Sign in to it on this device, then open the invite again.`,
+      { code: CLAIM_REQUIRES_DEVICE_APPROVAL, maskedEmail }
+    );
+  }
+  throw new ConflictError(
+    `Confirm that ${maskedEmail} is your email to accept this invite.`,
+    { code: CLAIM_REQUIRES_EMAIL_VERIFICATION, maskedEmail }
   );
-
-  groupLogger.info("group.member_token_claimed", {
-    groupId,
-    personId: personIdStr,
-    kid,
-    trustedForAccount,
-  });
-
-  return {
-    personId: claimed.person.toString(),
-    person: {
-      _id: personIdStr,
-      name: person?.name || "",
-      email: person?.email || "",
-    },
-    trustedForAccount,
-  };
 };
 
 /**
@@ -805,11 +876,19 @@ export const leaveGroup = async (
 /**
  * Issues a fresh one-time claim link token (new token, new expiry) for a member who has not
  * claimed their seat yet. Any previously shared token for the slot stops working.
- * Registered users get `claimToken: null`: they unlock the group from their own device instead.
+ * Any member may do this: a claim link only points at a seat, claiming it still needs the
+ * invitee's own identity (signed-in device or email code), so the link is not a credential.
+ * Rate-limited per group + invitee. Registered users get `claimToken: null`: they unlock the
+ * group from their own device.
  */
+export const INVITE_REISSUE_RATE_LIMITED_CODE = "INVITE_REISSUE_RATE_LIMITED";
+export const MAX_INVITE_REISSUES_PER_WINDOW = 5;
+export const INVITE_REISSUE_WINDOW_MS = 60 * 60 * 1000;
+
 export const inviteMember = async (
   groupId: string,
-  personId: string
+  personId: string,
+  actorPersonId: string
 ): Promise<{ claimToken: string | null; expiresAt: Date | null; message?: string }> => {
   const group = await Group.findOne({ _id: groupId, members: personId }).select("_id").lean();
   if (!group) throw new NotFoundError("Member not found in this group.");
@@ -817,8 +896,28 @@ export const inviteMember = async (
   const balance = await Balance.findOne({ person: personId, group: groupId })
     .select("publicKeys")
     .lean();
+
   if (Array.isArray(balance?.publicKeys) && balance!.publicKeys!.length > 0) {
     throw new ConflictError("This member has already claimed their seat.");
+  }
+
+  const target = await Person.findById(personId).select("email").lean();
+  if (!target || isDeletedAccountEmail(target.email)) {
+    throw new BadRequestError(DELETED_EMAIL_REJECTION);
+  }
+
+  const reissues = await getCoordinationAdapter().incrementWindow(
+    `invite-reissue:${groupId}:${personId}`,
+    INVITE_REISSUE_WINDOW_MS
+  );
+  if (reissues > MAX_INVITE_REISSUES_PER_WINDOW) {
+    throw new TooManyRequestsError(
+      "Too many new invite links for this member. Please try again later.",
+      {
+        code: INVITE_REISSUE_RATE_LIMITED_CODE,
+        retryAfterSeconds: Math.ceil(INVITE_REISSUE_WINDOW_MS / 1000),
+      }
+    );
   }
 
   if (balance) {
@@ -831,6 +930,7 @@ export const inviteMember = async (
   groupLogger.info("group.member_invite_reissued", {
     groupId,
     personId,
+    actorPersonId,
     issued: Boolean(issued.claimToken),
   });
   if (!issued.claimToken) {

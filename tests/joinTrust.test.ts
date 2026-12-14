@@ -9,6 +9,7 @@ import { buildDeletedEmail } from '@/utils/accountConstants';
 import * as wsMod from '@/ws/deviceAuthWs';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
+import { seedEmailProof } from './helpers/emailProof';
 
 async function bootRealApp(t: any, db: InMemoryMongoStore) {
   db.install(t);
@@ -99,7 +100,12 @@ async function signup(baseUrl: string, name: string, email: string, kp: TestKeyP
   const res = await fetch(`${baseUrl}/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, email, publicKeyJwk: kp.publicKeyJwk }),
+    body: JSON.stringify({
+      name,
+      email,
+      publicKeyJwk: kp.publicKeyJwk,
+      emailProofToken: await seedEmailProof(email),
+    }),
   });
   assert.equal(res.status, 201);
   const json: any = await res.json();
@@ -128,7 +134,7 @@ function silenceWs(t: any) {
 }
 
 describe('joinGroup account-trust hardening (pre-invited account takeover)', () => {
-  it('brand-new joiner is trusted; pre-invited keyless email joined via another group is group-only and cannot unlock the account; same trusted key stays trusted', async (t) => {
+  it('brand-new joiner is group-only until it proves the email; an email already in use is refused; a proven key stays trusted', async (t) => {
     const db = new InMemoryMongoStore();
     const { baseUrl, close } = await bootRealApp(t, db);
 
@@ -161,7 +167,7 @@ describe('joinGroup account-trust hardening (pre-invited account takeover)', () 
       const groupM = createdM.json.group._id as string;
       const secretM = createdM.json.groupSecret as string;
 
-      // 1. Brand-new email bootstraps via join -> account-trusted, key bound to Person.
+      // 1. Brand-new email joins -> group-only; nothing is bound to the Person.
       const daveKp = generateTestKeyPair();
       const daveJoin = await joinViaLink(baseUrl, groupA, secretA, {
         name: 'Dave',
@@ -169,42 +175,59 @@ describe('joinGroup account-trust hardening (pre-invited account takeover)', () 
         publicKeyJwk: daveKp.publicKeyJwk,
       });
       assert.equal(daveJoin.status, 200);
-      assert.equal(daveJoin.json.trustedForAccount, true);
+      assert.equal(daveJoin.json.trustedForAccount, false);
       const daveId = daveJoin.json.personId as string;
       const davePerson = db.collections.persons.find((p) => p._id === daveId);
-      assert.deepEqual(davePerson.publicKeys.map((k: any) => k.kid), [daveKp.kid]);
+      assert.equal(davePerson.publicKeys.length, 0);
       const dave = { personId: daveId, keyPair: daveKp };
+      const daveUnlockBefore = await signedFetch(baseUrl, 'POST', '/users/device-auth/unlock-invited', dave, {
+        publicKeyJwk: daveKp.publicKeyJwk,
+      });
+      assert.equal(daveUnlockBefore.status, 403, 'a group-only key cannot act for the account');
+
+      // 1b. Dave proves the inbox with the same key -> account-trusted.
+      const daveUpgrade = await fetch(`${baseUrl}/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Dave',
+          email: 'dave@jt.test',
+          publicKeyJwk: daveKp.publicKeyJwk,
+          emailProofToken: await seedEmailProof('dave@jt.test'),
+        }),
+      });
+      assert.equal(daveUpgrade.status, 201);
+      const daveUpgradeJson: any = await daveUpgrade.json();
+      assert.equal(daveUpgradeJson.keyRegistered, true);
+      assert.equal(daveUpgradeJson._id, daveId);
+      assert.deepEqual(
+        db.collections.persons.find((p) => p._id === daveId).publicKeys.map((k: any) => k.kid),
+        [daveKp.kid]
+      );
       const daveUnlock = await signedFetch(baseUrl, 'POST', '/users/device-auth/unlock-invited', dave, {
         publicKeyJwk: daveKp.publicKeyJwk,
       });
       assert.equal(daveUnlock.status, 200);
 
-      // 2. Attack: Mallory joins HER group claiming Bob's (pre-invited, never claimed) email.
+      // 2. Attack: Mallory joins HER group claiming Bob's (pre-invited, never claimed) email -> refused.
       const attackerKp = generateTestKeyPair();
       const hijack = await joinViaLink(baseUrl, groupM, secretM, {
         name: 'Bob',
         email: 'bob@jt.test',
         publicKeyJwk: attackerKp.publicKeyJwk,
       });
-      assert.equal(hijack.status, 200);
-      assert.equal(hijack.json.personId, bobId);
-      assert.equal(hijack.json.trustedForAccount, false);
+      assert.equal(hijack.status, 409);
+      assert.equal(hijack.json.code, 'EMAIL_IN_USE');
 
       const bobPerson = db.collections.persons.find((p) => p._id === bobId);
       assert.equal(bobPerson.publicKeys.length, 0, 'attacker key must not be bound to Bob account');
-      const hijackBal = db.collections.balances.find((b) => b.person === bobId && b.group === groupM);
-      assert.equal(hijackBal.publicKeys[0].kid, attackerKp.kid);
-      assert.equal(hijackBal.publicKeys[0].trustedForAccount, false);
-
-      const asAttacker = { personId: bobId, keyPair: attackerKp };
-      const unlock = await signedFetch(baseUrl, 'POST', '/users/device-auth/unlock-invited', asAttacker, {
-        publicKeyJwk: attackerKp.publicKeyJwk,
-      });
-      assert.equal(unlock.status, 403);
-      const nudges = await signedFetch(baseUrl, 'GET', '/users/me/nudges', asAttacker);
-      assert.equal(nudges.status, 403);
-      const accountLink = await signedFetch(baseUrl, 'POST', '/users/device-auth/account-link', asAttacker, {});
-      assert.equal(accountLink.status, 403);
+      assert.equal(
+        db.collections.balances.find((b) => b.person === bobId && b.group === groupM),
+        undefined,
+        'Bob must not be added to the attacker group'
+      );
+      const groupMDoc = db.collections.groups.find((g) => g._id === groupM);
+      assert.ok(!groupMDoc.members.map(String).includes(bobId));
       // Bob's Group A balance still has no attacker key and its claim token is intact.
       const bobBalA = db.collections.balances.find((b) => b.person === bobId && b.group === groupA);
       assert.equal(bobBalA.publicKeys.length, 0);
@@ -235,7 +258,7 @@ describe('joinGroup account-trust hardening (pre-invited account takeover)', () 
     }
   });
 
-  it('Person with passkeys, recovery codes, or a device-auth request (but no publicKeys) only gets a group-only key on join', async (t) => {
+  it('Person with passkeys, recovery codes, or a device-auth request (but no publicKeys) cannot be joined as by someone else', async (t) => {
     const db = new InMemoryMongoStore();
     db.install(t);
     silenceWs(t);
@@ -284,13 +307,18 @@ describe('joinGroup account-trust hardening (pre-invited account takeover)', () 
       [darId, 'Pending User', 'dar@jt.test'],
     ]) {
       const kp = generateTestKeyPair();
-      const res = await joinGroup(groupId, { name, email, publicKeyJwk: kp.publicKeyJwk });
-      assert.equal(res.personId, id);
-      assert.equal(res.trustedForAccount, false, `${email} must be group-only`);
+      // The email belongs to someone: a self-asserted join would impersonate them in this group.
+      await assert.rejects(
+        joinGroup(groupId, { name, email, publicKeyJwk: kp.publicKeyJwk }),
+        (err: any) => err?.statusCode === 409 && err?.details?.code === 'EMAIL_IN_USE',
+        String(email)
+      );
       const p = db.collections.persons.find((x) => x._id === id);
       assert.equal(p.publicKeys.length, 0, `${email} Person.publicKeys must stay empty`);
-      const bal = db.collections.balances.find((b) => b.person === id && b.group === groupId);
-      assert.equal(bal.publicKeys[0].trustedForAccount, false);
+      assert.equal(
+        db.collections.balances.some((b) => b.person === id && b.group === groupId),
+        false
+      );
     }
   });
 

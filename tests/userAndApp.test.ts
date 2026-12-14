@@ -31,7 +31,7 @@ import {
 } from './helpers/testUtils';
 
 describe('services/user & controllers/user', () => {
-  it('createPerson performs atomic upsert, handles 11000 race, and registers Person.publicKeys[] only when 0 keys exist', async (t) => {
+  it('createPerson performs an atomic upsert, handles 11000 races and never binds a key without email proof', async (t) => {
     const personId = newObjectId();
     const kp1 = generateTestKeyPair();
     const kp2 = generateTestKeyPair();
@@ -49,66 +49,28 @@ describe('services/user & controllers/user', () => {
     assert.deepEqual(capturedArgs.update, { $setOnInsert: { name: 'Alice', email: 'alice@example.com' } });
     assert.deepEqual(capturedArgs.opts, { upsert: true, returnDocument: 'after' });
 
-    // Brand new person with publicKeyJwk -> atomically attaches key in $setOnInsert
-    t.mock.method(Balance, 'exists', async () => null);
-    t.mock.method(Group, 'exists', async () => null);
-    t.mock.method(DeviceAuthRequest, 'exists', async () => null);
-    let atomicSetOnInsert: any = null;
+    // Without an email proof a key is NEVER attached: not to a brand-new email, not to a
+    // keyless placeholder (e.g. an "Add friend" person) and not to an existing account.
+    let pushedKey = false;
+    let setOnInsertSeen: any = null;
     t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => {
-      atomicSetOnInsert = update.$setOnInsert;
-      return {
-        _id: personId,
-        email: 'alice@example.com',
-        name: 'Alice',
-        publicKeys: update.$setOnInsert.publicKeys || [],
-      };
+      if (update.$push || update.$set?.publicKeys) pushedKey = true;
+      setOnInsertSeen = update.$setOnInsert;
+      return { _id: personId, email: 'alice@example.com', name: 'Alice', publicKeys: [] };
     });
-
     const pWithKey = await createPerson({
       email: 'alice@example.com',
       name: 'Alice',
       publicKeyJwk: kp1.publicKeyJwk,
       deviceLabel: 'Laptop',
     });
-    assert.equal(atomicSetOnInsert.publicKeys.length, 1);
-    assert.equal(pWithKey.publicKeys!.length, 1);
-    assert.equal(pWithKey.publicKeys![0].kid, kp1.kid);
-    assert.equal(pWithKey.publicKeys![0].label, 'Laptop');
+    assert.deepEqual(setOnInsertSeen, { name: 'Alice', email: 'alice@example.com' });
+    assert.equal(pWithKey.publicKeys!.length, 0);
+    assert.equal(pushedKey, false);
 
-    // Existing empty addFriend person (0 keys, 0 passkeys, 0 recoveryCodes, 0 Balance/Group/DeviceAuth) -> attaches key
-    let fallbackFilter: any = null;
-    let callIdx = 0;
-    t.mock.method(Person, 'findOneAndUpdate', async (filter: any, update: any) => {
-      callIdx += 1;
-      if (callIdx === 1) {
-        return { _id: personId, email: 'friend@example.com', name: 'Friend', publicKeys: [] };
-      }
-      fallbackFilter = filter;
-      return {
-        _id: personId,
-        email: 'friend@example.com',
-        name: 'Friend',
-        publicKeys: update.$push.publicKeys.$each,
-      };
-    });
-    const pFriend = await createPerson({
-      email: 'friend@example.com',
-      name: 'Friend',
-      publicKeyJwk: kp1.publicKeyJwk,
-      deviceLabel: 'Friend Phone',
-    });
-    assert.deepEqual(fallbackFilter, {
-      _id: personId,
-      'publicKeys.0': { $exists: false },
-      'passkeys.0': { $exists: false },
-      'recoveryCodes.0': { $exists: false },
-    });
-    assert.equal(pFriend.publicKeys!.length, 1);
-
-    // Existing person who ALREADY has a key in Person.publicKeys -> NEVER adds kp2
-    let pushedSecondKey = false;
+    // The same device of an existing account is recognised (keyRegistered) without any write
     t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => {
-      if (update.$push) pushedSecondKey = true;
+      if (update.$push || update.$set?.publicKeys) pushedKey = true;
       return {
         _id: personId,
         email: 'alice@example.com',
@@ -121,40 +83,41 @@ describe('services/user & controllers/user', () => {
       name: 'Alice',
       publicKeyJwk: kp2.publicKeyJwk,
     });
-    assert.equal(pushedSecondKey, false);
+    assert.equal(pushedKey, false);
     assert.equal(pExistingPersonKey.publicKeys!.length, 1);
 
-    // Existing pre-invited person with 0 keys in Person.publicKeys but existing Balance/Group -> NEVER adds kp2
-    t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => {
-      if (update.$push) pushedSecondKey = true;
-      return { _id: personId, email: 'alice@example.com', name: 'Alice', publicKeys: [] };
+    // Controller: brand-new email + key but no emailProofToken -> { keyRegistered: false } only,
+    // and nothing is written (no placeholder Person for an unproven address).
+    let anonymousWrite = false;
+    t.mock.method(Person, 'findOneAndUpdate', async () => {
+      anonymousWrite = true;
+      return null;
     });
-    t.mock.method(Balance, 'exists', async () => ({ _id: newObjectId() }));
-    await createPerson({
-      email: 'alice@example.com',
-      name: 'Alice',
-      publicKeyJwk: kp2.publicKeyJwk,
-    });
-    assert.equal(pushedSecondKey, false);
-
-    // Controller returns { _id, name, email, keyRegistered } without leaking publicKeys
-    t.mock.method(Balance, 'exists', async () => null);
-    t.mock.method(Group, 'exists', async () => null);
-    t.mock.method(DeviceAuthRequest, 'exists', async () => null);
-    t.mock.method(Person, 'findOneAndUpdate', async (_filter: any, update: any) => ({
-      _id: personId,
-      email: 'new@example.com',
-      name: 'New',
-      publicKeys: update.$setOnInsert.publicKeys || [],
-    }));
+    t.mock.method(Person, 'findOne', async () => null);
     const reqNew = createMockReq({
       body: { email: 'new@example.com', name: 'New', publicKeyJwk: kp1.publicKeyJwk },
     });
     const resNew = createMockRes();
     await createPersonHandler(reqNew, resNew as any);
     assert.equal(resNew.statusCode, 201);
-    assert.equal(resNew.body.keyRegistered, true);
-    assert.equal('publicKeys' in resNew.body, false);
+    assert.deepEqual(resNew.body, { keyRegistered: false });
+    assert.equal(anonymousWrite, false);
+
+    // Controller: an already-registered device gets its profile echoed (never publicKeys)
+    t.mock.method(Person, 'findOne', async () => ({
+      _id: personId,
+      email: 'alice@example.com',
+      name: 'Alice',
+      publicKeys: [{ kid: kp1.kid, jwk: kp1.publicKeyJwk, label: 'Laptop' }],
+    }));
+    const reqKnown = createMockReq({
+      body: { email: 'alice@example.com', name: 'Alice', publicKeyJwk: kp1.publicKeyJwk },
+    });
+    const resKnown = createMockRes();
+    await createPersonHandler(reqKnown, resKnown as any);
+    assert.equal(resKnown.statusCode, 201);
+    assert.equal(resKnown.body.keyRegistered, true);
+    assert.equal('publicKeys' in resKnown.body, false);
 
     // Simulate E11000 race -> falls back to Person.findOne({ email })
     t.mock.method(Person, 'findOneAndUpdate', async () => {
@@ -187,7 +150,7 @@ describe('services/user & controllers/user', () => {
     assert.equal(pMasked.name, 'Probe Name');
 
     // Controller maps ValidationError to 400
-    t.mock.method(Person, 'findOneAndUpdate', async () => {
+    t.mock.method(Person, 'findOne', async () => {
       const err: any = new Error('Email is invalid');
       err.name = 'ValidationError';
       throw err;

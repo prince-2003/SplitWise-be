@@ -24,6 +24,12 @@ import {
   unlockInvitedGroupsHandler,
 } from '@/controllers/deviceAuth';
 import {
+  getMyEmailVerificationHandler,
+  requestEmailCodeHandler,
+  verifyEmailCodeHandler,
+  verifyMyEmailHandler,
+} from '@/controllers/emailVerification';
+import {
   authenticateAccountDevice,
   enforceIdempotency,
   requireTrustedDevice,
@@ -34,6 +40,8 @@ import {
   createUserSchema,
   deleteAccountSchema,
   deviceAuthRequestSchema,
+  emailCodeRequestSchema,
+  emailCodeVerifySchema,
   pushSubscribeSchema,
   pushUnsubscribeSchema,
   respondDeviceApprovalSchema,
@@ -41,6 +49,7 @@ import {
   updateUpiSchema,
   validateBody,
   validateObjectIdParams,
+  verifyMyEmailSchema,
 } from '@/middleware/validate';
 import { Router } from 'express';
 
@@ -48,6 +57,25 @@ const userRouter = Router();
 
 // Note: GET /users and GET /users/:personId are intentionally disabled to prevent PII/balance enumeration.
 userRouter.post('/', validateBody(createUserSchema), createPersonHandler);
+
+// One-time email codes (email ownership proof). Unauthenticated; never reveal account existence.
+userRouter.post('/email-code/request', validateBody(emailCodeRequestSchema), requestEmailCodeHandler);
+userRouter.post('/email-code/verify', validateBody(emailCodeVerifySchema), verifyEmailCodeHandler);
+
+// Existing accounts verify their email once from a signed-in (trusted) device.
+userRouter.get(
+  '/me/email-verification',
+  authenticateAccountDevice,
+  getMyEmailVerificationHandler
+);
+userRouter.post(
+  '/me/email-verification',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(verifyMyEmailSchema),
+  enforceIdempotency,
+  verifyMyEmailHandler
+);
 
 // Authenticated email -> personId resolution for "Add friend" (POST /users no longer returns ids
 // of existing accounts to anonymous callers).

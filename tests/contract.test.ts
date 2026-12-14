@@ -12,6 +12,7 @@ import {
   splitEvenBasisPoints,
   splitEvenPaise,
 } from '../contract/index';
+import { computeKid } from '@/utils/crypto';
 
 const dir = join(__dirname, '..', 'contract');
 const v = JSON.parse(readFileSync(join(dir, 'vectors.json'), 'utf8'));
@@ -22,6 +23,10 @@ test('canonical request vectors', () => {
     assert.equal(sha(c.body), c.bodyHash);
     assert.equal(buildCanonicalRequest({ ...c, bodyHash: sha(c.body) }), c.canonical);
   }
+});
+test('kid vectors (shared with the web client: first 16 hex of sha256(`${x}:${y}`))', () => {
+  assert.ok(v.kid.length > 0);
+  for (const c of v.kid) assert.equal(computeKid({ x: c.x, y: c.y }), c.kid);
 });
 test('normalizeSignedPath vectors', () => {
   for (const c of v.normalizePath) assert.equal(normalizeSignedPath(c.input), c.output);

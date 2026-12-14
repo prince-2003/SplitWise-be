@@ -17,6 +17,7 @@ import {
   leaveGroupHandler,
   listMyDevicesHandler,
   listTemplatesHandler,
+  previewClaimHandler,
   recoverMemberDeviceHandler,
   revokeMyDeviceHandler,
   rotateInviteSecretHandler,
@@ -30,6 +31,7 @@ import {
   authenticateAccountDevice,
   authenticateGroupDevice,
   enforceIdempotency,
+  optionalTrustedAccountDevice,
   requireGroupMember,
   requireGroupOwner,
   requireTrustedDevice,
@@ -38,6 +40,7 @@ import {
 import {
   addMemberSchema,
   archiveGroupSchema,
+  claimPreviewSchema,
   claimTokenSchema,
   completeDeviceLinkSchema,
   createGroupSchema,
@@ -81,11 +84,13 @@ groupRouter.get(
   getGroupHandler
 );
 
+// Anonymous (new guest email) or signed by a trusted device of the account that owns `email`.
 groupRouter.post(
   '/:groupId/join',
   validateObjectIdParams('groupId'),
   verifyInviteSecret,
   validateBody(joinGroupSchema),
+  optionalTrustedAccountDevice,
   joinGroupHandler
 );
 
@@ -99,11 +104,22 @@ groupRouter.post(
   addMemberToGroupHandler
 );
 
+// Who a claim link is for (masked email), before claiming.
+groupRouter.post(
+  '/:groupId/claim/preview',
+  validateObjectIdParams('groupId'),
+  verifyInviteSecret,
+  validateBody(claimPreviewSchema),
+  previewClaimHandler
+);
+
+// Claiming needs identity: a signature from the invitee's trusted device, or an email proof.
 groupRouter.post(
   '/:groupId/claim',
   validateObjectIdParams('groupId'),
   verifyInviteSecret,
   validateBody(claimTokenSchema),
+  optionalTrustedAccountDevice,
   claimMemberTokenHandler
 );
 
@@ -187,12 +203,14 @@ groupRouter.post(
   recoverMemberDeviceHandler
 );
 
-// Any member can re-issue a fresh one-time claim link for a teammate who has not claimed yet
+// Any member (trusted device) can re-issue a fresh one-time claim link for a teammate who has not
+// claimed yet; the previous link stops working. Rate-limited per group + invitee.
 groupRouter.post(
   '/:groupId/members/:personId/invite',
   validateObjectIdParams('groupId', 'personId'),
   authenticateGroupDevice,
   requireGroupMember,
+  requireTrustedDevice,
   enforceIdempotency,
   inviteMemberHandler
 );

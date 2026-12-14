@@ -24,6 +24,31 @@ export const formatSafeMember = (m: any) =>
       }
     : { _id: m };
 
+/**
+ * Shows which address an invite is for without revealing it: first 2 characters of the local
+ * part (1 if it is that short), then "***", then the full domain. "ash@gmail.com" -> "as***@gmail.com".
+ */
+export const maskEmail = (email: string): string => {
+  const normalized = String(email || "").trim().toLowerCase();
+  const at = normalized.lastIndexOf("@");
+  if (at <= 0) return "***";
+  const local = normalized.slice(0, at);
+  const keep = local.length > 2 ? 2 : 1;
+  return `${local.slice(0, keep)}***@${normalized.slice(at + 1)}`;
+};
+
+/** Group view for anonymous invite-link holders: no payment handles (UPI IDs) of members. */
+export const stripMemberUpiIds = <T extends { members?: any[] }>(group: T): T => ({
+  ...group,
+  members: Array.isArray(group.members)
+    ? group.members.map((m: any) => {
+        if (!m || typeof m !== "object") return m;
+        const { upiId: _upi, ...rest } = m;
+        return rest;
+      })
+    : group.members,
+});
+
 export const formatSafeGroup = (group: any) => ({
   _id: group._id,
   name: group.name,
@@ -113,15 +138,22 @@ export const personIdHasAccountCredentials = async (
 export const issueOneTimeClaimTokenWithExpiry = async (
   personId: string,
   groupId: string,
-  session?: mongoose.ClientSession
+  session?: mongoose.ClientSession,
+  opts?: { invitedBy?: string | null }
 ): Promise<{ claimToken: string | null; expiresAt: Date | null }> => {
   const none = { claimToken: null, expiresAt: null };
+  const invitedBy = opts?.invitedBy && opts.invitedBy !== personId ? opts.invitedBy : null;
   const query = Balance.findOne({ person: personId, group: groupId });
   if (session) query.session(session);
   const existing = await query;
   if (existing) {
     const hasKey = Array.isArray(existing.publicKeys) && existing.publicKeys.length > 0;
     if (hasKey) return none;
+    if (invitedBy && existing.invitedBy?.toString() !== invitedBy) {
+      // Re-added (e.g. after a kick): the new inviter is the one who may re-send the link.
+      existing.invitedBy = new mongoose.Types.ObjectId(invitedBy);
+      await existing.save(session ? { session } : undefined);
+    }
   }
 
   const isRegistered = await personIdHasAccountCredentials(personId, session);
@@ -169,6 +201,7 @@ export const issueOneTimeClaimTokenWithExpiry = async (
         claimToken,
         claimTokenExpiresAt: expiresAt,
         publicKeys: [],
+        invitedBy,
       },
     ],
     session ? { session } : undefined

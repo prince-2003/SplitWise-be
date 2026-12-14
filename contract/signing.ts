@@ -7,6 +7,8 @@ export const HEADER_PERSON_ID = 'x-person-id';
 export const HEADER_NONCE = 'x-nonce';
 export const HEADER_TIMESTAMP = 'x-timestamp';
 export const HEADER_SIGNATURE = 'x-signature';
+/** Lookup hint only: canonical kid of the signing key. NOT part of the signed canonical string. */
+export const HEADER_KEY_ID = 'x-key-id';
 
 /** Accepted clock skew / replay window for signed requests (milliseconds). */
 export const TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;

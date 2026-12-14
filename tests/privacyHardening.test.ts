@@ -28,7 +28,7 @@ describe('privacy hardening: enumeration, error leakage, recovery-link alerts', 
     t.mock.method(Balance, 'exists', async () => ({ _id: newObjectId() }));
     t.mock.method(Group, 'exists', async () => ({ _id: newObjectId() }));
     t.mock.method(DeviceAuthRequest, 'exists', async () => null);
-    t.mock.method(Person, 'findOneAndUpdate', async () => ({
+    t.mock.method(Person, 'findOne', async () => ({
       _id: existingId,
       email: 'victim@example.com',
       name: 'Stored Victim Name',
@@ -56,14 +56,14 @@ describe('privacy hardening: enumeration, error leakage, recovery-link alerts', 
     assert.equal(keyless.statusCode, 201);
     assert.deepEqual(keyless.body, { keyRegistered: false });
 
-    // Brand-new account with its key attached keeps the full response
-    const newId = newObjectId();
-    t.mock.method(Person, 'findOneAndUpdate', async (_f: any, update: any) => ({
-      _id: newId,
-      email: 'fresh@example.com',
-      name: 'Fresh',
-      publicKeys: update.$setOnInsert.publicKeys || [],
-    }));
+    // A brand-new email without an email proof gets the very same answer (no account is bound and
+    // the response does not reveal that the email is unknown).
+    let wrote = false;
+    t.mock.method(Person, 'findOneAndUpdate', async () => {
+      wrote = true;
+      return null;
+    });
+    t.mock.method(Person, 'findOne', async () => null);
     const fresh = createMockRes();
     await createPersonHandler(
       createMockReq({
@@ -72,12 +72,8 @@ describe('privacy hardening: enumeration, error leakage, recovery-link alerts', 
       fresh as any
     );
     assert.equal(fresh.statusCode, 201);
-    assert.deepEqual(fresh.body, {
-      _id: newId,
-      name: 'Fresh',
-      email: 'fresh@example.com',
-      keyRegistered: true,
-    });
+    assert.deepEqual(fresh.body, { keyRegistered: false });
+    assert.equal(wrote, false, 'no placeholder Person is created for an unproven email');
   });
 
   it('POST /users/me/contacts resolves a friend id for an authenticated caller, echoing only request values', async (t) => {
@@ -109,7 +105,7 @@ describe('privacy hardening: enumeration, error leakage, recovery-link alerts', 
     assert.equal(res.statusCode, 400);
     assert.deepEqual(res.body, { message: 'Invalid input.' });
 
-    t.mock.method(Person, 'findOneAndUpdate', async () => {
+    t.mock.method(Person, 'findOne', async () => {
       throw vErr;
     });
     const ctrlRes = createMockRes();

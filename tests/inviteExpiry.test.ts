@@ -7,6 +7,7 @@ import { Person } from '@/models/user';
 import { Group } from '@/models/group';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
+import { seedEmailProof } from './helpers/emailProof';
 
 async function bootRealApp(t: any, db: InMemoryMongoStore) {
   db.install(t);
@@ -100,7 +101,12 @@ async function signup(baseUrl: string, name: string, email: string): Promise<Act
   const res = await fetch(`${baseUrl}/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, email, publicKeyJwk: kp.publicKeyJwk }),
+    body: JSON.stringify({
+      name,
+      email,
+      publicKeyJwk: kp.publicKeyJwk,
+      emailProofToken: await seedEmailProof(email),
+    }),
   });
   assert.equal(res.status, 201);
   const json: any = await res.json();
@@ -180,6 +186,7 @@ describe('claim token expiry', () => {
       const res = await postJson(app.baseUrl, `/groups/${groupId}/claim`, { 'x-group-secret': secret }, {
         claimToken: created.json.claimTokens[kimId],
         publicKeyJwk: generateTestKeyPair().publicKeyJwk,
+        emailProofToken: await seedEmailProof('kim@ie.test'),
       });
       assert.equal(res.status, 200);
       const bal: any = await Balance.findOne({ person: kimId, group: groupId }).lean();
@@ -245,6 +252,7 @@ describe('POST /groups/:id/members/:personId/invite', () => {
       const ok = await postJson(app.baseUrl, `/groups/${groupId}/claim`, { 'x-group-secret': secret }, {
         claimToken: first.json.claimToken,
         publicKeyJwk: generateTestKeyPair().publicKeyJwk,
+        emailProofToken: await seedEmailProof('kim@ie.test'),
       });
       assert.equal(ok.status, 200);
 

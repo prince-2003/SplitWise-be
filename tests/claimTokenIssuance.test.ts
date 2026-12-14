@@ -7,6 +7,7 @@ import { Person } from '@/models/user';
 import { issueOneTimeClaimToken } from '@/services/group/shared';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
+import { seedEmailProof } from './helpers/emailProof';
 
 /**
  * Regression suite: an inviter must never be handed a claimToken for a member slot that belongs
@@ -107,7 +108,12 @@ async function signup(baseUrl: string, name: string, email: string): Promise<Act
   const res = await fetch(`${baseUrl}/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, email, publicKeyJwk: kp.publicKeyJwk }),
+    body: JSON.stringify({
+      name,
+      email,
+      publicKeyJwk: kp.publicKeyJwk,
+      emailProofToken: await seedEmailProof(email),
+    }),
   });
   assert.equal(res.status, 201);
   const json: any = await res.json();

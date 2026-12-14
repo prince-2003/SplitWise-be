@@ -1,5 +1,7 @@
 import mongoose from 'mongoose';
+import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
+import { Group } from '@/models/group';
 import { Person } from '@/models/user';
 import { computeKid, sha256Hex, validatePublicKeyJwk, verifyEcdsaSignature } from '@/utils/crypto';
 import { AppError, BadRequestError } from '@/utils/errors';
@@ -54,15 +56,136 @@ export function matchesKid(kid: string, jwk: Record<string, any>, storedKid?: st
   return getAllKidsForJwk(jwk, storedKid).includes(kid);
 }
 
-export function findMatchingKeyEntry(
-  entries: any[],
-  canonical: string,
-  signature: string
-): any | undefined {
-  return entries.find((entry: any) => {
-    const k = entry && entry.jwk ? entry.jwk : entry;
-    return k && verifyEcdsaSignature(k, canonical, signature);
-  });
+/** Canonical kid format: 16 lowercase hex chars (`computeKid`). */
+export const KEY_ID_PATTERN = /^[0-9a-f]{16}$/;
+
+export function isValidKeyId(kid: unknown): kid is string {
+  return typeof kid === 'string' && KEY_ID_PATTERN.test(kid);
+}
+
+/**
+ * Max signature verifications per request for legacy clients that send no `x-key-id`.
+ * TODO: remove once all clients send `x-key-id` / WS `kid`; the header will become mandatory.
+ */
+export const MAX_LEGACY_VERIFY_CANDIDATES = 8;
+
+/** Max balances scanned (in memory, hash-only) when no balance stores the requested kid verbatim. */
+const LEGACY_KID_BALANCE_SCAN_LIMIT = 50;
+
+/**
+ * Verifies one request signature against candidate key entries with a hard bound on ECDSA work.
+ * - With a `kid`: only entries matching that kid are verified (normally exactly one).
+ * - Without a `kid` (legacy client): at most MAX_LEGACY_VERIFY_CANDIDATES keys are verified.
+ * Identical public keys (the same device key is usually stored in every group's Balance) are
+ * verified once per request, across every `find()` call on the same verifier.
+ */
+export class DeviceKeyVerifier {
+  private readonly tried = new Set<string>();
+  private legacyBudget = MAX_LEGACY_VERIFY_CANDIDATES;
+  /** Number of ECDSA verifications performed so far. */
+  verifications = 0;
+
+  constructor(
+    private readonly canonical: string,
+    private readonly signature: string,
+    readonly kid?: string
+  ) {}
+
+  /** True when at least one key has already been verified (and failed) for this request. */
+  get hasTriedKeys(): boolean {
+    return this.verifications > 0;
+  }
+
+  find(entries: any[]): any | undefined {
+    for (const entry of entries) {
+      const k = entry && entry.jwk ? entry.jwk : entry;
+      if (!k) continue;
+      if (this.kid) {
+        if (!matchesKid(this.kid, k, entry?.kid)) continue;
+      }
+      if (k.x && k.y) {
+        const id = `${k.x}:${k.y}`;
+        if (this.tried.has(id)) continue;
+        this.tried.add(id);
+      }
+      if (!this.kid) {
+        if (this.legacyBudget <= 0) return undefined;
+        this.legacyBudget -= 1;
+      }
+      this.verifications += 1;
+      if (verifyEcdsaSignature(k, this.canonical, this.signature)) return entry;
+    }
+    return undefined;
+  }
+}
+
+function sortByAddedAtDesc(entries: any[]): any[] {
+  const ts = (e: any) => {
+    const t = new Date(e?.addedAt ?? 0).getTime();
+    return Number.isFinite(t) ? t : 0;
+  };
+  return entries
+    .map((e, i) => ({ e, i, t: ts(e) }))
+    .sort((a, b) => b.t - a.t || a.i - b.i)
+    .map((x) => x.e);
+}
+
+/**
+ * Loads the account-trusted (`trustedForAccount !== false`) key entries from the person's
+ * Balances across groups they are a member of.
+ *
+ * With a `kid` we only load balances that store that kid (`publicKeys.kid`), so an account in
+ * ~1000 groups never loads/iterates every Balance. Stored kids are canonical for all keys
+ * registered through `validatePublicKeyJwk`; only very old entries may carry a legacy-form
+ * `kid`, so when the exact-kid query matches nothing we do ONE bounded fallback scan
+ * (newest LEGACY_KID_BALANCE_SCAN_LIMIT balances, hash comparison only, no ECDSA) that
+ * recognises legacy-form kids via `matchesKid`.
+ *
+ * Without a `kid` (legacy client) all trusted entries are returned, most recently added
+ * first; the verifier caps how many are actually verified.
+ */
+export async function loadTrustedBalanceKeyEntries(
+  personId: string,
+  kid?: string
+): Promise<any[]> {
+  const groups = await Group.find({ members: personId }).select('_id').lean();
+  const groupIds = groups.map((g: any) => g._id);
+  if (groupIds.length === 0) return [];
+
+  const collect = (balances: any[]): any[] => {
+    const out: any[] = [];
+    for (const b of balances) {
+      if (!Array.isArray(b?.publicKeys)) continue;
+      for (const entry of b.publicKeys) {
+        if (!entry || entry.trustedForAccount === false) continue;
+        if (kid && !matchesKid(kid, entry.jwk ?? entry, entry.kid)) continue;
+        out.push(entry);
+      }
+    }
+    return out;
+  };
+
+  if (!kid) {
+    const all = await Balance.find({ person: personId, group: { $in: groupIds } })
+      .select('publicKeys')
+      .lean();
+    return sortByAddedAtDesc(collect(all));
+  }
+
+  const exact = collect(
+    await Balance.find({ person: personId, group: { $in: groupIds }, 'publicKeys.kid': kid })
+      .select('publicKeys')
+      .lean()
+  );
+  if (exact.length > 0) return exact;
+
+  return collect(
+    await Balance.find({ person: personId, group: { $in: groupIds } })
+      .select('publicKeys')
+      .sort({ _id: -1 })
+      .limit(LEGACY_KID_BALANCE_SCAN_LIMIT)
+      .lean()
+  );
 }
 
 export function extractKidInfo(entry: any): { canonicalKid?: string; legacyKid?: string } {

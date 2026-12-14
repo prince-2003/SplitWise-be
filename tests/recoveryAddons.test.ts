@@ -278,7 +278,7 @@ describe('services/recoveryCodes', () => {
 
     // 3. Valid recovery code (with messy casing/spaces) succeeds and authorizes device key
     t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
-    t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [] }));
+    t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [], emailVerifiedAt: new Date() }));
     t.mock.method(Person, 'updateOne', async () => ({ modifiedCount: 1 }));
     t.mock.method(Group, 'find', () =>
       createQueryMock([{ _id: gid, groupSecret: 'sec-1', members: [personId] }])
@@ -717,7 +717,7 @@ describe('models & services/passkey', () => {
       }
       return { modifiedCount: 1 };
     });
-    t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [] }));
+    t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [], emailVerifiedAt: new Date() }));
     t.mock.method(Group, 'find', () =>
       createQueryMock([{ _id: gid, groupSecret: 'group-sec-passkey', members: [personId] }])
     );
@@ -924,6 +924,7 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
           email: 'alice@example.com',
           name: 'Alice',
           publicKeys: [{ kid: trustedKp.kid, jwk: trustedKp.publicKeyJwk, label: 'Primary' }],
+          emailVerifiedAt: new Date(),
           passkeys: [],
           recoveryCodes: [],
           recoveryCodesGeneratedAt: null,
@@ -1217,6 +1218,7 @@ describe('HTTP Express wiring for /users/passkeys and /users/recovery-codes', ()
           email: 'alice@example.com',
           name: 'Alice',
           publicKeys: [{ kid: trustedKp.kid, jwk: trustedKp.publicKeyJwk, label: 'Primary' }],
+          emailVerifiedAt: new Date(),
           passkeys: [],
         })
       );

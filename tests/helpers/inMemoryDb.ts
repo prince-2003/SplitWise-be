@@ -10,6 +10,7 @@ import { IdempotencyRecord } from '@/models/idempotency';
 import { WebAuthnChallenge } from '@/models/webauthnChallenge';
 import { Nudge } from '@/models/nudge';
 import { RecurringTemplate } from '@/models/recurringTemplate';
+import { EmailVerification } from '@/models/emailVerification';
 
 type CollectionName =
   | 'persons'
@@ -21,7 +22,8 @@ type CollectionName =
   | 'idempotencyRecords'
   | 'webauthnChallenges'
   | 'nudges'
-  | 'recurringTemplates';
+  | 'recurringTemplates'
+  | 'emailVerifications';
 
 function cloneValue<T>(val: T): T {
   if (val === null || val === undefined) return val;
@@ -180,6 +182,7 @@ export class InMemoryMongoStore {
     webauthnChallenges: [],
     nudges: [],
     recurringTemplates: [],
+    emailVerifications: [],
   };
 
   private snapshots = new Map<any, Record<CollectionName, any[]>>();
@@ -216,6 +219,13 @@ export class InMemoryMongoStore {
       for (const c of this.collections.webauthnChallenges) {
         if (seen.has(c.challengeId)) throw makeDuplicateKeyError(`Duplicate WebAuthnChallenge ${c.challengeId}`);
         seen.add(c.challengeId);
+      }
+    } else if (col === 'emailVerifications') {
+      const seen = new Set<string>();
+      for (const v of this.collections.emailVerifications) {
+        const k = `${v.emailHash}:${v.purpose}`;
+        if (seen.has(k)) throw makeDuplicateKeyError(`Duplicate EmailVerification ${k}`);
+        seen.add(k);
       }
     }
   }
@@ -322,6 +332,11 @@ export class InMemoryMongoStore {
       doc.to = normalizeId(doc.to);
       if (doc.readAt === undefined) doc.readAt = null;
       if (!doc.createdAt) doc.createdAt = now;
+    } else if (col === 'emailVerifications') {
+      if (doc.attempts === undefined) doc.attempts = 0;
+      for (const f of ['codeHash', 'codeExpiresAt', 'proofTokenHash', 'proofExpiresAt']) {
+        if (doc[f] === undefined) doc[f] = null;
+      }
     } else if (col === 'recurringTemplates') {
       doc.group = normalizeId(doc.group);
       doc.createdBy = normalizeId(doc.createdBy);
@@ -818,6 +833,7 @@ export class InMemoryMongoStore {
     this.attachModel(t, WebAuthnChallenge, 'webauthnChallenges');
     this.attachModel(t, Nudge, 'nudges');
     this.attachModel(t, RecurringTemplate, 'recurringTemplates');
+    this.attachModel(t, EmailVerification, 'emailVerifications');
 
     t.mock.method(mongoose, 'startSession', async () => {
       let inTx = false;

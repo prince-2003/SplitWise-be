@@ -15,6 +15,7 @@ import {
   joinGroup,
   kickMember,
   leaveGroup,
+  previewClaimToken,
 } from "./group/membership";
 import {
   completeDeviceLink,
@@ -37,6 +38,7 @@ export {
   addMember,
   joinGroup,
   claimMemberToken,
+  previewClaimToken,
   inviteMember,
   getGroupInviteSecret,
   rotateGroupInviteSecret,
