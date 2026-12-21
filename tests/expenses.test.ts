@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { after, before, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'http';
 import express from 'express';
@@ -38,6 +38,7 @@ import { Expense } from '@/models/expenses';
 import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
 import { Settlement } from '@/models/settlement';
+import { Person } from '@/models/user';
 import { IdempotencyRecord } from '@/models/idempotency';
 import {
   createMockReq,
@@ -49,6 +50,10 @@ import {
 } from './helpers/testUtils';
 
 describe('services/expenses & controllers/expenses', () => {
+  // These tests stub models by hand; the deleted-account lookup sees no deleted people.
+  before(() => mock.method(Person, 'find', () => createQueryMock([])));
+  after(() => mock.restoreAll());
+
   it('runInTransaction commits on success, retries transient errors, and aborts on failure', async (t) => {
     const sessions: ReturnType<typeof createMockSession>[] = [];
     t.mock.method(mongoose, 'startSession', async () => {

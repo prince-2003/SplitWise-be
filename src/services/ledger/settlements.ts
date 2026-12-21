@@ -9,7 +9,7 @@ import { serializeError } from "@/utils/logger";
 import { fromPaise, readPaise, toPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { PaginationQuery, PersistInTx, expensesLogger, idOf } from "./shared";
+import { PaginationQuery, PersistInTx, expensesLogger, idOf, findDeletedPersonIds } from "./shared";
 import { applyKittySetAside, simplifyBalances, KittySetAside } from "./kitty";
 import { addDeltaPaise, applyBalanceDeltas, readNetPaise } from "./balances";
 
@@ -177,6 +177,12 @@ export const recordSettlement = async (
 
     if (recordedBy !== fromPersonId && recordedBy !== toPersonId) {
       throw new ForbiddenError("You can only record payments you made or received.");
+    }
+
+    // A payment to a deleted account would wait forever for their confirmation. The creditor
+    // marking money received FROM a deleted account still works (it applies immediately).
+    if (!creditorRecorded && (await findDeletedPersonIds([toPersonId], session)).size > 0) {
+      throw new BadRequestError("This person deleted their account, so they can't confirm a payment.");
     }
 
     const amountPaise = toPaise(amount);

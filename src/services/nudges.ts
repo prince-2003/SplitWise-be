@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { computeSimplifiedDebts } from '@/services/ledger/settlements';
+import { findDeletedPersonIds } from '@/services/ledger/shared';
 import { Group } from '@/models/group';
 import { Nudge } from '@/models/nudge';
 import { Person } from '@/models/user';
@@ -68,6 +69,9 @@ export async function createNudge(
     const isRecipientMember = group.members.some((m) => m.toString() === toPersonId);
     if (!isRecipientMember) {
       throw new BadRequestError('Recipient is not a member of this group.');
+    }
+    if ((await findDeletedPersonIds([toPersonId], session)).size > 0) {
+      throw new BadRequestError('This person deleted their account.');
     }
 
     const simplified = await computeGroupSimplifiedDebts(groupId, session);

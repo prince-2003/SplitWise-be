@@ -3,6 +3,8 @@ import { ExpenseStatus, IExpense } from "@/models/expenses";
 import { sendPushToPerson } from "@/utils/webPush";
 import { logger, serializeError } from "@/utils/logger";
 import { fromPaise, readPaise } from "@/utils/money";
+import { Person } from "@/models/user";
+import { isDeletedAccountEmail } from "@/utils/accountConstants";
 
 /** Writes the idempotency record inside the ledger transaction so both commit (or neither) together. */
 export type PersistInTx = (session: ClientSession, body: unknown) => Promise<void>;
@@ -22,6 +24,19 @@ export const readExpenseStatus = (
 export const idOf = (value: any): string | undefined => {
   const raw = value?._id ?? value;
   return raw === undefined || raw === null ? undefined : raw.toString();
+};
+
+/** Ids (of those given) whose account was deleted. They stay in `members` only while unsettled. */
+export const findDeletedPersonIds = async (
+  ids: any[],
+  session?: ClientSession | null
+): Promise<Set<string>> => {
+  const unique = [...new Set(ids.map((id) => idOf(id)).filter((id): id is string => Boolean(id)))];
+  if (unique.length === 0) return new Set();
+  const rows = await Person.find({ _id: { $in: unique } }).select("email").session(session ?? null).lean();
+  return new Set(
+    (rows || []).filter((p: any) => isDeletedAccountEmail(p.email)).map((p: any) => p._id.toString())
+  );
 };
 
 export const notifyPendingPayers = (groupId: string, pendingPayerIds: string[]) => {

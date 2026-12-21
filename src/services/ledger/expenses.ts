@@ -6,7 +6,7 @@ import { runInTransaction } from "@/utils/db";
 import { fromPaise, readPaise, toPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus, PersistInTx } from "./shared";
+import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus, PersistInTx, findDeletedPersonIds } from "./shared";
 import { addExpenseEffect, applyBalanceDeltas } from "./balances";
 import { assertKittyRules } from "./kitty";
 
@@ -25,15 +25,30 @@ const computePendingPayerIds = (payerIds: any[], requesterId: string | undefined
 
 /**
  * Reversing an active expense moves money onto its old payer/participants. Anyone who has left the
- * group can't be settled afterwards, so refuse (409, not 403: the client treats 403 as a revoked device).
+ * group or deleted their account can't be settled with afterwards, so refuse (409, not 403: the
+ * client treats 403 as a revoked device). Flagging such an expense is refused too: nobody can fix it.
  */
-const assertOldPartiesAreMembers = (expense: IExpense, members: any[]) => {
+const assertOldPartiesAreMembers = async (
+  expense: IExpense,
+  members: any[],
+  session: mongoose.ClientSession
+) => {
   const current = new Set(members.map((m) => m.toString()));
   const involved = [expense.paid_by, ...(expense.split_details || []).map((s) => s.id)];
-  if (involved.some((id) => !current.has(idOf(id)!))) {
+  const gone =
+    involved.some((id) => !current.has(idOf(id)!)) ||
+    (await findDeletedPersonIds(involved, session)).size > 0;
+  if (gone) {
     throw new ConflictError(
-      "This expense involves someone who has left the group, so it can't be changed or deleted."
+      "This expense involves someone who has left the group or deleted their account, so it can't be changed, deleted or flagged."
     );
+  }
+};
+
+/** New expense parties must not be deleted accounts (they stay in `members` while unsettled). */
+const assertNoDeletedParties = async (ids: any[], session: mongoose.ClientSession) => {
+  if ((await findDeletedPersonIds(ids, session)).size > 0) {
+    throw new BadRequestError("Someone in this expense has deleted their account. Remove them and try again.");
   }
 };
 
@@ -115,6 +130,7 @@ export const addExpenseToGroup = async (
         );
       }
     }
+    await assertNoDeletedParties(allInvolvedIds, session);
 
     const requesterId = effectiveCreator.toString();
     await assertKittyRules({
@@ -283,7 +299,7 @@ export const deleteExpenseFromGroup = async (
 
     // Pending/rejected expenses never touched balances, so there is nothing to reverse.
     if (readExpenseStatus(expense) === "active") {
-      assertOldPartiesAreMembers(expense, groupDoc.members);
+      await assertOldPartiesAreMembers(expense, groupDoc.members, session);
       const { group, paid_by, split_details } = expense;
       const deltasPaise = new Map<string, number>();
       addExpenseEffect(deltasPaise, paid_by, readPaise(expense), split_details, -1);
@@ -434,6 +450,7 @@ export const updateExpenseInGroup = async (
         throw new BadRequestError(`Person with ID ${personId} is not a member of this group.`);
       }
     }
+    await assertNoDeletedParties(allInvolvedIds, session);
 
     await assertKittyRules({
       groupId: oldExpense.group,
@@ -451,7 +468,7 @@ export const updateExpenseInGroup = async (
     // Re-derive confirmation state from the NEW payer(s): an edit naming someone else re-pends
     // the expense (and an active one has its balance effect reversed in the same transaction).
     const oldStatus = readExpenseStatus(oldExpense);
-    if (oldStatus === "active") assertOldPartiesAreMembers(oldExpense, group.members);
+    if (oldStatus === "active") await assertOldPartiesAreMembers(oldExpense, group.members, session);
     const nextPendingPayerIds = computePendingPayerIds([nextPaidBy], verifiedPersonId);
     const nextStatus: ExpenseStatus = nextPendingPayerIds.length > 0 ? "pending" : "active";
 
@@ -535,7 +552,7 @@ const mutateExpenseDisputes = async (
   groupId: string,
   expenseId: string,
   verifiedPersonId: string,
-  computeDisputes: (expense: IExpense) => any[],
+  computeDisputes: (expense: IExpense, members: any[], session: mongoose.ClientSession) => any[] | Promise<any[]>,
   logEvent: string,
   actor?: QueryInvalidationActor
 ) => {
@@ -555,7 +572,7 @@ const mutateExpenseDisputes = async (
       throw new NotFoundError("Expense not found.");
     }
 
-    const nextDisputes = computeDisputes(expense);
+    const nextDisputes = await computeDisputes(expense, group.members || [], session);
     const updated = await populateExpenseQuery(
       Expense.findByIdAndUpdate(
         expenseId,
@@ -592,7 +609,7 @@ export const disputeExpense = async (
     groupId,
     expenseId,
     verifiedPersonId,
-    (expense) => {
+    async (expense, members, session) => {
       if (readExpenseStatus(expense) !== "active") {
         throw new BadRequestError(
           "Only confirmed expenses can be disputed. Reject it instead if you're a named payer."
@@ -602,6 +619,7 @@ export const disputeExpense = async (
       if (effectiveCreator === verifiedPersonId) {
         throw new BadRequestError("You cannot dispute an expense you added.");
       }
+      await assertOldPartiesAreMembers(expense, members, session);
 
       const existingDisputes = Array.isArray(expense.disputes) ? [...expense.disputes] : [];
       const trimmedReason = typeof reason === "string" ? reason.trim() : "";

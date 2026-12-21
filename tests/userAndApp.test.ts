@@ -312,6 +312,7 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
     const prevPort = process.env.PORT;
     const prevCorsOrigins = process.env.CORS_ORIGINS;
     process.env.PORT = '0';
+    t.mock.method(Person, 'find', () => createQueryMock([]));
 
     let capturedServer: http.Server | undefined;
     let capturedWss: any;
