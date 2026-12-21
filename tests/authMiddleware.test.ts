@@ -128,7 +128,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
 
     const reqBadId = createMockReq({
       params: { groupId: newObjectId() },
-      headers: { 'x-person-id': 'bad-id', 'x-nonce': 'n1', 'x-signature': 'sig' },
+      headers: { 'x-person-id': 'bad-id', 'x-nonce': 'nonce-n1-0123456789', 'x-signature': 'sig' },
     });
     const resBadId = createMockRes();
     await authenticateGroupDevice(reqBadId, resBadId as any, () => {});
@@ -147,7 +147,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
       baseUrl: `/groups/${groupId}`,
       path: '/expenses',
       params: { groupId },
-      headers: { 'x-person-id': personId, 'x-nonce': 'n1', 'x-timestamp': String(Date.now()), 'x-signature': 'sig' },
+      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-n1-0123456789', 'x-timestamp': String(Date.now()), 'x-signature': 'sig' },
     });
     const resNoBal = createMockRes();
     await authenticateGroupDevice(reqNoBal, resNoBal as any, () => {});
@@ -157,7 +157,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
       createQueryMock({ group: groupId, person: personId, publicKeys: [{ kid: kp1.kid, jwk: kp1.publicKeyJwk }] })
     );
     const ts = String(Date.now());
-    const badSig = kp2.signHttp('POST', `/groups/${groupId}/expenses`, 'n1', '{}', ts);
+    const badSig = kp2.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-n1-0123456789', '{}', ts);
     const reqBadSig = createMockReq({
       method: 'POST',
       baseUrl: `/groups/${groupId}`,
@@ -165,7 +165,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
       params: { groupId },
       body: {},
       rawBody: Buffer.from('{}'),
-      headers: { 'x-person-id': personId, 'x-nonce': 'n1', 'x-timestamp': ts, 'x-signature': badSig },
+      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-n1-0123456789', 'x-timestamp': ts, 'x-signature': badSig },
     });
     const resBadSig = createMockRes();
     await authenticateGroupDevice(reqBadSig, resBadSig as any, () => {});
@@ -173,7 +173,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
 
     // Expired timestamp (>5 min) is rejected with 401
     const oldTs = String(Date.now() - 10 * 60_000);
-    const expiredSig = kp1.signHttp('POST', `/groups/${groupId}/expenses`, 'n-old', '{}', oldTs);
+    const expiredSig = kp1.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-old-0123456789', '{}', oldTs);
     const reqExpired = createMockReq({
       method: 'POST',
       baseUrl: `/groups/${groupId}`,
@@ -181,7 +181,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
       params: { groupId },
       body: {},
       rawBody: Buffer.from('{}'),
-      headers: { 'x-person-id': personId, 'x-nonce': 'n-old', 'x-timestamp': oldTs, 'x-signature': expiredSig },
+      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-old-0123456789', 'x-timestamp': oldTs, 'x-signature': expiredSig },
     });
     const resExpired = createMockRes();
     await authenticateGroupDevice(reqExpired, resExpired as any, () => {});
@@ -208,14 +208,14 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     const rawBody = Buffer.from(JSON.stringify({ description: 'Lunch' }), 'utf8');
 
     const ts1 = String(Date.now());
-    const sigTrusted = kpTrusted.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-t', rawBody, ts1);
+    const sigTrusted = kpTrusted.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-t-0123456789', rawBody, ts1);
     const req1 = createMockReq({
       method: 'POST',
       baseUrl: `/groups/${groupId}`,
       path: '/expenses/',
       params: { groupId },
       rawBody,
-      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-t', 'x-timestamp': ts1, 'x-signature': sigTrusted },
+      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-t-0123456789', 'x-timestamp': ts1, 'x-signature': sigTrusted },
     });
     const res1 = createMockRes();
     let next1 = false;
@@ -233,17 +233,17 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     assert.equal(res1.locals.verifiedPersonId, personId);
     assert.equal(res1.locals.verifiedKeyTrusted, true);
     assert.equal(res1.locals.verifiedKeyKid, kpTrusted.kid);
-    assert.equal(res1.locals.idempotencyKey, 'nonce-t');
+    assert.equal(res1.locals.idempotencyKey, 'nonce-t-0123456789');
 
     const ts2 = String(Date.now());
-    const sigUntrusted = kpUntrusted.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-u', rawBody, ts2);
+    const sigUntrusted = kpUntrusted.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-u-0123456789', rawBody, ts2);
     const req2 = createMockReq({
       method: 'POST',
       baseUrl: `/groups/${groupId}`,
       path: '/expenses',
       params: { groupId },
       rawBody,
-      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-u', 'x-timestamp': ts2, 'x-signature': sigUntrusted },
+      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-u-0123456789', 'x-timestamp': ts2, 'x-signature': sigUntrusted },
     });
     const res2 = createMockRes();
     let next2 = false;
@@ -350,7 +350,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     const kp = generateTestKeyPair();
     const rawBody = Buffer.from('{"a":1}');
     const tsRace = String(Date.now());
-    const sig = kp.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-race', rawBody, tsRace);
+    const sig = kp.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-race-0123456789', rawBody, tsRace);
 
     t.mock.method(Balance, 'findOne', () =>
       createQueryMock({ group: groupId, person: personId, publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk }] })
@@ -372,7 +372,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
       path: '/expenses',
       params: { groupId },
       rawBody,
-      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-race', 'x-timestamp': tsRace, 'x-signature': sig },
+      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-race-0123456789', 'x-timestamp': tsRace, 'x-signature': sig },
     });
     const resA = createMockRes();
     let nextA = false;
@@ -456,7 +456,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     for (const statusCode of [200, 201, 204] as const) {
       const method = statusCode === 204 ? 'DELETE' : 'POST';
       const path = statusCode === 204 ? '/expenses/123' : '/expenses';
-      const nonce = `replay-${statusCode}`;
+      const nonce = `replay-nonce-${statusCode}`;
       const tsRep = String(Date.now());
       const sig = kp.signHttp(method, `/groups/${groupId}${path}`, nonce, rawBody, tsRep);
 
@@ -489,7 +489,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     }
 
     const tsMis = String(Date.now());
-    const sigMismatch = kp.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-reuse', rawBody, tsMis);
+    const sigMismatch = kp.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-reuse-0123456789', rawBody, tsMis);
     t.mock.method(IdempotencyRecord, 'findOne', () =>
       createQueryMock({
         statusCode: 201,
@@ -505,7 +505,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
       path: '/expenses',
       params: { groupId },
       rawBody,
-      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-reuse', 'x-timestamp': tsMis, 'x-signature': sigMismatch },
+      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-reuse-0123456789', 'x-timestamp': tsMis, 'x-signature': sigMismatch },
     });
     const resMis = createMockRes();
     await authenticateGroupDevice(reqMis, resMis as any, () => {});
@@ -519,7 +519,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     const kp = generateTestKeyPair();
     const rawBody = Buffer.from('{}');
     const tsFail = String(Date.now());
-    const sig = kp.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-fail', rawBody, tsFail);
+    const sig = kp.signHttp('POST', `/groups/${groupId}/expenses`, 'nonce-fail-0123456789', rawBody, tsFail);
 
     t.mock.method(Balance, 'findOne', () =>
       createQueryMock({ group: groupId, person: personId, publicKeys: [{ kid: kp.kid, jwk: kp.publicKeyJwk }] })
@@ -543,7 +543,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
       path: '/expenses',
       params: { groupId },
       rawBody,
-      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-fail', 'x-timestamp': tsFail, 'x-signature': sig },
+      headers: { 'x-person-id': personId, 'x-nonce': 'nonce-fail-0123456789', 'x-timestamp': tsFail, 'x-signature': sig },
     });
     const res1 = createMockRes();
     await authenticateGroupDevice(req1, res1 as any, () => {});
@@ -553,7 +553,7 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
 
     assert.equal(deleteCalls.length, 1);
     assert.deepEqual(deleteCalls[0], {
-      key: 'nonce-fail',
+      key: 'nonce-fail-0123456789',
       group: groupId,
       person: personId,
       statusCode: 0,

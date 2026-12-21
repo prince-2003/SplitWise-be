@@ -490,7 +490,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
         paid_by: alice.personId,
         split_details: [{ id: bob.personId, share: 19 }],
       };
-      const badNonce = 'reuse-after-400';
+      const badNonce = 'reuse-after-400-nonce';
       const badRes = await signedFetch(baseUrl, 'POST', `/groups/${groupId}/expenses`, alice, badBody, badNonce);
       assert.equal(badRes.status, 400);
       await waitFor(40);

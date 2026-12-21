@@ -24,7 +24,7 @@ The automated holistic suite boots the real server (`src/index.ts`, which mounts
 | Links | `inviteExpiry.test.ts` (claim-token and group-invite expiry, resend) |
 | Ledger | `expenses.test.ts` (paise, backfill), `expenseConfirmation.test.ts`, `settlementConfirmation.test.ts` (also departure cleanup), `kittyRules.test.ts`, `transactionRetry.test.ts`, `idempotencySecrets.test.ts` |
 | Groups and account | `group.test.ts`, `groupDirectAndNudges.test.ts` (1:1 conversion, nudge limits, owner transfer on deletion), `nudgesTemplatesKittyGdpr.test.ts` (nudges, templates, kitty, GDPR), `privacyHardening.test.ts` |
-| Infra and ops | `config.test.ts`, `health.test.ts`, `proxyIp.test.ts`, `coordinationRedis.test.ts`, `loggerAndTrace.test.ts`, `webPushSsrf.test.ts`, `webPushLibrary.test.ts` |
+| Infra and ops | `config.test.ts`, `health.test.ts`, `proxyIp.test.ts`, `loggerAndTrace.test.ts`, `webPushSsrf.test.ts`, `webPushLibrary.test.ts` |
 
 Frontend tests (`../Splitr`): `npm test` (vitest) under `src/core/__tests__`, `src/features/__tests__`, `src/contract/__tests__`.
 

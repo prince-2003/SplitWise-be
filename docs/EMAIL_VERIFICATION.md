@@ -39,7 +39,7 @@ verified account with credentials is never taken over by an inbox alone.
 | Daily guess cap | 30 guesses per address per 24 h, counted only for guesses against a **live** code | Bounds online guessing across many codes (<= 30 / 10^6 per day per address). Calls for an address with no live code are not counted, so anyone can't burn the owner's budget for free. |
 | Purposes | `sign_in` (create account / bind a device) and `verify_email` (existing signed-in account) | A proof is only accepted for the purpose it was issued for. |
 
-### 2.2 Send rate limits (coordination adapter = Redis in prod, in-memory otherwise)
+### 2.2 Send rate limits (coordination adapter, in-memory)
 
 * 60 s resend cooldown per address (`EMAIL_CODE_COOLDOWN`).
 * 3 sends per address per hour (`EMAIL_CODE_RATE_LIMITED`).

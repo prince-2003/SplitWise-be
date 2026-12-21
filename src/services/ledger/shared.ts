@@ -1,7 +1,11 @@
+import type { ClientSession } from "mongoose";
 import { ExpenseStatus, IExpense } from "@/models/expenses";
 import { sendPushToPerson } from "@/utils/webPush";
 import { logger, serializeError } from "@/utils/logger";
 import { fromPaise, readPaise } from "@/utils/money";
+
+/** Writes the idempotency record inside the ledger transaction so both commit (or neither) together. */
+export type PersistInTx = (session: ClientSession, body: unknown) => Promise<void>;
 
 export const expensesLogger = logger.child({ component: "expenses" });
 

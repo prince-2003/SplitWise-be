@@ -32,6 +32,7 @@ export const verifyEmailCodeHandler = async (req: Request, res: Response) => {
       email: req.body.email,
       purpose: req.body.purpose,
       code: req.body.code,
+      ip: req.ip,
     });
     return res.status(200).json(result);
   } catch (error: any) {

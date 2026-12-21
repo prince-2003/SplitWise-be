@@ -230,6 +230,33 @@ describe('claimToken issuance never targets registered users', () => {
     }
   });
 
+  it('addMember: a full group (50 members) is refused with 400', async (t) => {
+    const db = new InMemoryMongoStore();
+    const { baseUrl, close } = await bootRealApp(t, db);
+    try {
+      const alice = await signup(baseUrl, 'Alice', 'alice3@ct.test');
+      const created = await signedFetch(baseUrl, 'POST', '/groups', alice, {
+        name: 'Big',
+        category: 'apartment',
+        members: [{ name: 'Alice', email: 'alice3@ct.test' }],
+      });
+      const groupId = created.json.group._id as string;
+      const group = db.collections.groups.find((g: any) => String(g._id) === groupId);
+      while (group.members.length < 50) {
+        // Real persons: the service populates members, which drops dangling ids.
+        const id = new mongoose.Types.ObjectId();
+        db.collections.persons.push({ _id: id, name: `Filler ${group.members.length}`, email: `f${group.members.length}@ct.test` });
+        group.members.push(id);
+      }
+      const res = await signedFetch(baseUrl, 'POST', `/groups/${groupId}/members`, alice, {
+        member: { name: 'Dan', email: 'dan3@ct.test' },
+      });
+      assert.equal(res.status, 400);
+    } finally {
+      await close();
+    }
+  });
+
   it('issueOneTimeClaimToken: passkey/recovery-code-only users get no token and stale tokens are invalidated', async (t) => {
     const db = new InMemoryMongoStore();
     const { baseUrl, close } = await bootRealApp(t, db);

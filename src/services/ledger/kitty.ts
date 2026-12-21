@@ -111,3 +111,106 @@ export const assertKittyRules = async (args: {
     }
   }
 };
+
+export interface KittySetAside {
+  setAsidePaise: number;
+  holderId: string;
+  stakes: Array<{ personId: string; paise: number }>;
+}
+
+/**
+ * Settle-up must not tell the holder to pay out money still sitting in the kitty. Moves the pool
+ * out of the raw balances: holder += pool, each contributor -= their pro-rata stake (top-ups minus
+ * refunds, largest-remainder rounding). Pure; stored Balance docs are never changed. The client
+ * implements the identical algorithm.
+ */
+export const applyKittySetAside = (
+  balancesPaise: Map<string, number>,
+  group: { kittyEnabled?: boolean | null; kittyHolder?: any; members?: any[] },
+  expenses: any[]
+): { balances: Map<string, number>; kitty: KittySetAside | null } => {
+  const unchanged = { balances: balancesPaise, kitty: null };
+  const holderId = idOf(group.kittyHolder);
+  if (!group.kittyEnabled || !holderId) return unchanged;
+  const setAside = Math.max(computeKittyPoolPaise(expenses), 0);
+  if (setAside === 0) return unchanged;
+
+  const contribution = new Map<string, number>();
+  for (const m of group.members ?? []) {
+    const id = idOf(m);
+    if (id && id !== holderId) contribution.set(id, 0);
+  }
+  for (const e of expenses) {
+    if (!e || e.deletedAt || readExpenseStatus(e) !== "active") continue;
+    if (e.kind === "kitty_topup") {
+      const payer = idOf(e.paid_by);
+      if (payer && contribution.has(payer)) contribution.set(payer, contribution.get(payer)! + readPaise(e));
+    } else if (e.kind === "kitty_refund") {
+      for (const s of e.split_details ?? []) {
+        const id = idOf(s.id);
+        if (id && contribution.has(id)) contribution.set(id, contribution.get(id)! - readPaise(s));
+      }
+    }
+  }
+  let total = 0;
+  for (const [id, v] of contribution) {
+    if (v < 0) contribution.set(id, 0);
+    else total += v;
+  }
+  if (total === 0) return unchanged;
+
+  // BigInt: setAside * contribution can exceed 2^53 for large groups' paise.
+  const rows = [...contribution].map(([personId, c]) => {
+    const num = BigInt(setAside) * BigInt(c);
+    return { personId, alloc: Number(num / BigInt(total)), rem: num % BigInt(total) };
+  });
+  let left = setAside - rows.reduce((s, r) => s + r.alloc, 0);
+  [...rows]
+    .sort((a, b) => (a.rem === b.rem ? (a.personId < b.personId ? -1 : 1) : a.rem > b.rem ? -1 : 1))
+    .forEach((r) => {
+      if (left > 0) {
+        r.alloc += 1;
+        left -= 1;
+      }
+    });
+
+  const balances = new Map(balancesPaise);
+  balances.set(holderId, (balances.get(holderId) ?? 0) + setAside);
+  const stakes: KittySetAside["stakes"] = [];
+  for (const r of rows) {
+    if (r.alloc <= 0) continue;
+    balances.set(r.personId, (balances.get(r.personId) ?? 0) - r.alloc);
+    stakes.push({ personId: r.personId, paise: r.alloc });
+  }
+  return { balances, kitty: { setAsidePaise: setAside, holderId, stakes } };
+};
+
+export interface SimplifiedDebtPaise {
+  fromPersonId: string;
+  toPersonId: string;
+  amountPaise: number;
+}
+
+/** Greedy debt simplification: repeatedly match the largest debtor with the largest creditor. */
+export const simplifyBalances = (balancesPaise: Map<string, number>): SimplifiedDebtPaise[] => {
+  const debtors: { id: string; paise: number }[] = [];
+  const creditors: { id: string; paise: number }[] = [];
+  for (const [id, paise] of balancesPaise) {
+    if (paise < 0) debtors.push({ id, paise: -paise });
+    else if (paise > 0) creditors.push({ id, paise });
+  }
+  const edges: SimplifiedDebtPaise[] = [];
+  while (debtors.length > 0 && creditors.length > 0) {
+    let d = 0;
+    for (let i = 1; i < debtors.length; i++) if (debtors[i].paise > debtors[d].paise) d = i;
+    let c = 0;
+    for (let i = 1; i < creditors.length; i++) if (creditors[i].paise > creditors[c].paise) c = i;
+    const amountPaise = Math.min(debtors[d].paise, creditors[c].paise);
+    edges.push({ fromPersonId: debtors[d].id, toPersonId: creditors[c].id, amountPaise });
+    debtors[d].paise -= amountPaise;
+    creditors[c].paise -= amountPaise;
+    if (debtors[d].paise === 0) debtors.splice(d, 1);
+    if (creditors[c].paise === 0) creditors.splice(c, 1);
+  }
+  return edges;
+};

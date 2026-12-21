@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { Group } from "@/models/group";
+import { Expense } from "@/models/expenses";
 import { Balance } from "@/models/balance";
 import { Settlement, readSettlementStatus } from "@/models/settlement";
 import { sendPushToPerson } from "@/utils/webPush";
@@ -8,60 +9,59 @@ import { serializeError } from "@/utils/logger";
 import { fromPaise, readPaise, toPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { PaginationQuery, expensesLogger } from "./shared";
+import { PaginationQuery, PersistInTx, expensesLogger, idOf } from "./shared";
+import { applyKittySetAside, simplifyBalances, KittySetAside } from "./kitty";
 import { addDeltaPaise, applyBalanceDeltas, readNetPaise } from "./balances";
 
-export const getSettlements = async (groupId: string) => {
-  const rawBalancesQuery = Balance.find({ group: groupId }).populate('person', 'name');
-  if (typeof (rawBalancesQuery as any).limit === 'function') {
-    rawBalancesQuery.limit(200);
+/**
+ * The single settle-up computation: reads ALL balances, sets aside money still in the trip kitty,
+ * then simplifies. Used by both getSettlements and the nudge debt check so they cannot drift.
+ */
+export const computeSimplifiedDebts = async (groupId: string, session?: mongoose.ClientSession) => {
+  const balanceQuery = Balance.find({ group: groupId }).populate("person", "name");
+  const groupQuery = Group.findById(groupId).select("kittyEnabled kittyHolder members");
+  if (session) {
+    balanceQuery.session(session);
+    groupQuery.session(session);
   }
-  const rawBalances = await rawBalancesQuery.lean();
+  const [rawBalances, group] = await Promise.all([balanceQuery.lean(), groupQuery.lean()]);
 
-  const debtors: { person: any; paise: number }[] = [];
-  const creditors: { person: any; paise: number }[] = [];
-
-  for (const b of rawBalances) {
-    const paise = readPaise(b);
-    if (paise < 0) {
-      debtors.push({ person: b.person, paise: -paise });
-    } else if (paise > 0) {
-      creditors.push({ person: b.person, paise });
-    }
+  const people = new Map<string, any>();
+  const raw = new Map<string, number>();
+  for (const b of rawBalances as any[]) {
+    const id = idOf(b.person);
+    if (!id) continue;
+    people.set(id, b.person);
+    raw.set(id, (raw.get(id) ?? 0) + readPaise(b));
   }
 
-  const transactions: { from: any; to: any; amount: number }[] = [];
-
-  while (debtors.length > 0 && creditors.length > 0) {
-    let maxDebtorIdx = 0;
-    for (let i = 1; i < debtors.length; i++) {
-      if (debtors[i].paise > debtors[maxDebtorIdx].paise) maxDebtorIdx = i;
-    }
-    let maxCreditorIdx = 0;
-    for (let i = 1; i < creditors.length; i++) {
-      if (creditors[i].paise > creditors[maxCreditorIdx].paise) maxCreditorIdx = i;
-    }
-
-    const debtor = debtors[maxDebtorIdx];
-    const creditor = creditors[maxCreditorIdx];
-    const transferPaise = Math.min(debtor.paise, creditor.paise);
-
-    if (transferPaise > 0) {
-      transactions.push({
-        from: debtor.person,
-        to: creditor.person,
-        amount: fromPaise(transferPaise),
-      });
-    }
-
-    debtor.paise -= transferPaise;
-    creditor.paise -= transferPaise;
-
-    if (debtor.paise === 0) debtors.splice(maxDebtorIdx, 1);
-    if (creditor.paise === 0) creditors.splice(maxCreditorIdx, 1);
+  let balances = raw;
+  let kitty: KittySetAside | null = null;
+  if ((group as any)?.kittyEnabled && (group as any)?.kittyHolder) {
+    const expenseQuery = Expense.find({
+      group: groupId,
+      deletedAt: null,
+      $or: [{ kind: { $in: ["kitty_topup", "kitty_refund"] } }, { source: "kitty" }],
+    }).select("kind source amount amountPaise status deletedAt paid_by split_details");
+    if (session) expenseQuery.session(session);
+    ({ balances, kitty } = applyKittySetAside(raw, group as any, (await expenseQuery.lean()) || []));
   }
-  return transactions;
+  return { edges: simplifyBalances(balances), people, kitty };
 };
+
+/** Same edges as getSettlements plus the kitty set-aside info (null when not applied). */
+export const getSettlementsWithKitty = async (groupId: string) => {
+  const { edges, people, kitty } = await computeSimplifiedDebts(groupId);
+  const settlements = edges.map((e) => ({
+    from: people.get(e.fromPersonId) ?? { _id: e.fromPersonId },
+    to: people.get(e.toPersonId) ?? { _id: e.toPersonId },
+    amount: fromPaise(e.amountPaise),
+  }));
+  return { settlements, kitty };
+};
+
+export const getSettlements = async (groupId: string) =>
+  (await getSettlementsWithKitty(groupId)).settlements;
 
 const settlementLogger = expensesLogger.child({ feature: "settlements" });
 
@@ -155,7 +155,8 @@ export const recordSettlement = async (
   amount: number,
   note?: string,
   actor?: QueryInvalidationActor,
-  recordedById?: string
+  recordedById?: string,
+  persist?: PersistInTx
 ) => {
   const recordedBy = recordedById ?? actor?.personId ?? fromPersonId;
   const creditorRecorded = recordedBy === toPersonId && recordedBy !== fromPersonId;
@@ -222,6 +223,8 @@ export const recordSettlement = async (
       }],
       { session }
     );
+
+    await persist?.(session, created[0]);
 
     return { settlement: created[0], memberIds: Array.from(memberIdsSet) };
   });
@@ -296,7 +299,8 @@ export const confirmSettlement = async (
   groupId: string,
   settlementId: string,
   verifiedPersonId: string,
-  actor?: QueryInvalidationActor
+  actor?: QueryInvalidationActor,
+  persist?: PersistInTx
 ) => {
   const { view, memberIds } = await runInTransaction(async (session) => {
     const { settlement, group, status } = await loadSettlementForUpdate(groupId, settlementId, session);
@@ -335,8 +339,11 @@ export const confirmSettlement = async (
     );
     await applySettlementDeltas(groupId, fromId, toId, amountPaise, session);
 
+    const confirmedView = await fetchSettlementView(settlementId, session);
+    await persist?.(session, confirmedView);
+
     return {
-      view: await fetchSettlementView(settlementId, session),
+      view: confirmedView,
       memberIds: Array.from(members),
     };
   });

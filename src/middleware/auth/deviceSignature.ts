@@ -78,6 +78,12 @@ export function parseDeviceHeaders(req: Request, res: Response): ParsedDeviceHea
     return null;
   }
 
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(nonce)) {
+    authLogger.warn('auth.device_headers.invalid_nonce');
+    res.status(400).json({ message: 'Invalid x-nonce format.' });
+    return null;
+  }
+
   updateTraceContext({ personId });
 
   const remainingBlockMs = signatureBlockRemainingMs(personId, req.ip);
@@ -218,6 +224,7 @@ export const authenticateGroupDevice = async (
       });
       res.status(403).json({
         message: 'Device public key not registered for this member. Claim your invite first.',
+        code: 'DEVICE_REVOKED',
       });
       return;
     }
@@ -232,7 +239,7 @@ export const authenticateGroupDevice = async (
         method: parsed.method,
         path: parsed.apiPath,
       });
-      res.status(403).json({ message: 'Invalid ECDSA device signature.' });
+      res.status(403).json({ message: 'Invalid ECDSA device signature.', code: 'INVALID_SIGNATURE' });
       return;
     }
 
@@ -293,6 +300,7 @@ export const authenticateAccountDevice = async (
       });
       res.status(403).json({
         message: 'No trusted device public key registered for this account.',
+        code: 'DEVICE_REVOKED',
       });
       return;
     }
@@ -304,7 +312,7 @@ export const authenticateAccountDevice = async (
         method: parsed.method,
         path: parsed.apiPath,
       });
-      res.status(403).json({ message: 'Invalid ECDSA device signature.' });
+      res.status(403).json({ message: 'Invalid ECDSA device signature.', code: 'INVALID_SIGNATURE' });
       return;
     }
 

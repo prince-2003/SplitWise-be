@@ -23,7 +23,29 @@ export interface IGroup extends Document {
   archivedBy?: Types.ObjectId | null;
   kittyEnabled?: boolean;
   kittyHolder?: Types.ObjectId | null;
+  /** Audit trail of kitty enable/disable/holder changes; capped to the last KITTY_LOG_MAX. */
+  kittyLog?: IKittyLogEntry[];
 }
+
+export const KITTY_LOG_MAX = 100;
+
+export interface IKittyLogEntry {
+  type: 'enabled' | 'disabled' | 'holder_changed' | 'holder_cleared';
+  holderId: Types.ObjectId | null;
+  by: Types.ObjectId | null;
+  at: Date;
+}
+
+/** Appends kitty log entries to a group doc, keeping only the newest KITTY_LOG_MAX. */
+export const pushKittyLog = (
+  group: { kittyLog?: IKittyLogEntry[] },
+  ...entries: Array<{ type: IKittyLogEntry['type']; holderId?: unknown; by?: unknown }>
+) => {
+  const at = new Date();
+  group.kittyLog = [...(group.kittyLog ?? []), ...entries.map((e) => ({ holderId: null, by: null, ...e, at } as IKittyLogEntry))].slice(
+    -KITTY_LOG_MAX
+  );
+};
 
 const groupSchema = new Schema<IGroup>({
   name: {
@@ -78,6 +100,16 @@ const groupSchema = new Schema<IGroup>({
     type: Schema.Types.ObjectId,
     ref: 'Person',
     default: null,
+  },
+  kittyLog: {
+    type: [{
+      _id: false,
+      type: { type: String, enum: ['enabled', 'disabled', 'holder_changed', 'holder_cleared'], required: true },
+      holderId: { type: Schema.Types.ObjectId, ref: 'Person', default: null },
+      by: { type: Schema.Types.ObjectId, ref: 'Person', default: null },
+      at: { type: Date, required: true },
+    }],
+    default: [],
   },
 }, {
   timestamps: true

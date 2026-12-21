@@ -4,7 +4,7 @@ export const EMAIL_VERIFICATION_PURPOSES = ['sign_in', 'verify_email'] as const;
 export type EmailVerificationPurpose = (typeof EMAIL_VERIFICATION_PURPOSES)[number];
 
 /**
- * One document per (email, purpose): requesting a new code overwrites the previous one, so at most
+ * One document per (email, purpose): requesting a code while one is still valid re-sends it, so at most
  * one code (and at most one unexpired proof token) is ever live for an address and purpose.
  * Nothing here is reversible to the address or the code: `emailHash` and `codeHash` are peppered
  * HMACs and `proofTokenHash` is a SHA-256 of a 256-bit random token.
@@ -17,6 +17,11 @@ export interface IEmailVerification extends Document {
   codeExpiresAt: Date | null;
   /** Wrong-or-right guesses counted against the current code (max 5). */
   attempts: number;
+  /** Random salt the current code is derived from (lets a resend re-send the same code without storing it). */
+  codeSalt: string | null;
+  /** Sends in the current hourly window (persisted so restarts do not reset the cap). */
+  sendCount: number;
+  sendWindowStart: Date | null;
   /** SHA-256 of the single-use emailProofToken issued after a correct code; null once used. */
   proofTokenHash: string | null;
   proofExpiresAt: Date | null;
@@ -31,6 +36,9 @@ const emailVerificationSchema = new Schema<IEmailVerification>(
     codeHash: { type: String, default: null },
     codeExpiresAt: { type: Date, default: null },
     attempts: { type: Number, default: 0 },
+    codeSalt: { type: String, default: null },
+    sendCount: { type: Number, default: 0 },
+    sendWindowStart: { type: Date, default: null },
     proofTokenHash: { type: String, default: null },
     proofExpiresAt: { type: Date, default: null },
     expiresAt: { type: Date, required: true },

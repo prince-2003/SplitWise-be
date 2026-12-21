@@ -1,3 +1,4 @@
+import type { ClientSession } from 'mongoose';
 import { Request, Response, NextFunction } from 'express';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { sha256Hex } from '@/utils/crypto';
@@ -411,7 +412,8 @@ export const saveIdempotencyResult = async (
   nonce: string | undefined,
   statusCode: number,
   responseBody: any,
-  meta?: { method?: string; path?: string; bodyHash?: string }
+  meta?: { method?: string; path?: string; bodyHash?: string },
+  session?: ClientSession
 ): Promise<boolean> => {
   if (!nonce) return true;
   // Never persist live secrets (recovery codes, link/claim tokens, group secrets) in the
@@ -430,10 +432,11 @@ export const saveIdempotencyResult = async (
           responseRedacted: redacted,
         },
       },
-      { upsert: true }
+      { upsert: true, session }
     );
     return true;
   } catch (err) {
+    if (session) throw err; // inside a transaction: fail the ledger write too, never commit it unrecorded
     authLogger.error('auth.idempotency.save_failed', {
       groupId: groupId ?? null,
       personId,

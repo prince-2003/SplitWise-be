@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Expense } from "@/models/expenses";
-import { Group } from "@/models/group";
+import { Group, pushKittyLog } from "@/models/group";
 import { Settlement } from "@/models/settlement";
 import { Person, IPerson } from "@/models/user";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
@@ -66,6 +66,9 @@ const isPristinePerson = async (
   if (await withSession(DeviceAuthRequest.exists({ person: person._id }))) return false;
   return true;
 };
+
+/** Same limit createGroup enforces via validate.ts. */
+export const MAX_GROUP_MEMBERS = 50;
 
 export const EMAIL_IN_USE_CODE = "EMAIL_IN_USE";
 const EMAIL_IN_USE_MESSAGE =
@@ -157,6 +160,9 @@ export const addMember = async (
       );
       if (alreadyMember) {
         throw new ConflictError("Person is already a member of this group.");
+      }
+      if (existingGroup.members.length >= MAX_GROUP_MEMBERS) {
+        throw new BadRequestError(`A group can have at most ${MAX_GROUP_MEMBERS} members.`);
       }
 
       const targetName = (person.name || memberDetails.name).trim().toLowerCase();
@@ -320,6 +326,9 @@ export const joinGroup = async (
 
       if (existingGroup.members.some((m: any) => m._id.toString() === personIdStr)) {
         throw new ConflictError("Person is already a member of this group.");
+      }
+      if (existingGroup.members.length >= MAX_GROUP_MEMBERS) {
+        throw new BadRequestError(`A group can have at most ${MAX_GROUP_MEMBERS} members.`);
       }
 
       const resolvedNameLower = (person.name || input.name).trim().toLowerCase();
@@ -651,7 +660,7 @@ export const claimMemberToken = async (
  * - pending expenses that reference the departing member (creator, payer or split) -> 'rejected'
  * Confirmed/active history is never touched.
  */
-const closePendingLedgerItemsForDeparture = async (
+export const closePendingLedgerItemsForDeparture = async (
   groupId: string,
   personId: string,
   session: mongoose.ClientSession
@@ -740,6 +749,7 @@ export const kickMember = async (
     );
     if (group.kittyHolder?.toString() === targetPersonId) {
       group.kittyHolder = null;
+      pushKittyLog(group, { type: "holder_cleared", holderId: null, by: ownerPersonId });
     }
     // Rotate groupSecret so the removed member immediately loses read and enrollment access
     group.groupSecret = randomUUID();
@@ -829,6 +839,7 @@ export const leaveGroup = async (
     group.members = group.members.filter((m) => m.toString() !== personId);
     if (group.kittyHolder?.toString() === personId) {
       group.kittyHolder = null;
+      pushKittyLog(group, { type: "holder_cleared", holderId: null, by: personId });
     }
     group.groupSecret = randomUUID();
     group.groupSecretExpiresAt = newGroupInviteExpiry();

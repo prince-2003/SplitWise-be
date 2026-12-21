@@ -1,4 +1,5 @@
-import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'crypto';
+import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, verify } from 'crypto';
+import { getRecoveryCodePepper } from '@/services/recoveryCodes';
 import { logger, serializeError } from '@/utils/logger';
 
 /** Constant-time UTF-8 string comparison. */
@@ -19,10 +20,10 @@ export function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
-/** Computes SHA-256 hex digest of a client IP for privacy-preserving logs. */
+/** Peppered HMAC-SHA256 of a client IP (privacy-preserving logs and rate-limit keys; IPv4 space is too small for a plain hash). */
 export function hashIp(ip: string | undefined): string {
   if (!ip) return 'unknown';
-  return sha256Hex(ip);
+  return createHmac('sha256', getRecoveryCodePepper()).update(`splitr:ip:v1:${ip}`).digest('hex');
 }
 
 /** Computes canonical 16-char hex kid for an ECDSA P-256 JWK. */

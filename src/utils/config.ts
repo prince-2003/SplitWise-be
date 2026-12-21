@@ -35,7 +35,6 @@ const envSchema = z.object({
   TRUST_PROXY_HOPS: optionalString,
   LOG_LEVEL: optionalString,
   REDIS_URL: optionalString,
-  REDIS_COMMAND_TIMEOUT_MS: optionalString,
   ALLOW_SINGLE_INSTANCE: optionalString,
   WEBAUTHN_RP_ID: optionalString,
   WEBAUTHN_RP_NAME: optionalString,
@@ -109,7 +108,7 @@ const schema = envSchema.superRefine((env: ParsedEnv, ctx) => {
   if (env.LOG_LEVEL !== undefined && !(LOG_LEVELS as readonly string[]).includes(env.LOG_LEVEL.toLowerCase())) {
     fail("LOG_LEVEL", `must be one of ${LOG_LEVELS.join(", ")}`);
   }
-  for (const key of ["WS_AUTH_TIMEOUT_MS", "WS_MAX_CONNS_PER_IP", "REDIS_COMMAND_TIMEOUT_MS"] as const) {
+  for (const key of ["WS_AUTH_TIMEOUT_MS", "WS_MAX_CONNS_PER_IP"] as const) {
     const raw = env[key];
     if (raw !== undefined && parseIntInRange(raw, 1, 86_400_000) === null) {
       fail(key, "must be a positive integer");

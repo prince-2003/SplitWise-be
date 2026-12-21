@@ -59,6 +59,12 @@ export const formatSafeGroup = (group: any) => ({
   isDirect: Boolean(group.directPairKey),
   kittyEnabled: Boolean(group.kittyEnabled),
   kittyHolder: group.kittyHolder ?? null,
+  kittyLog: (group.kittyLog ?? []).map((e: any) => ({
+    type: e.type,
+    holderId: e.holderId ? String(e.holderId) : null,
+    by: e.by ? String(e.by) : null,
+    at: new Date(e.at).toISOString(),
+  })),
   createdAt: group.createdAt,
 });
 

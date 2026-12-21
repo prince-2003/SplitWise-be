@@ -8,6 +8,7 @@ import {
   getExpensesForGroup,
   getBalances,
   getSettlements,
+  getSettlementsWithKitty,
   deleteExpenseFromGroup,
   updateExpenseInGroup,
   recordSettlement,
@@ -16,8 +17,13 @@ import {
   confirmSettlement,
   rejectSettlement,
 } from "@/services/expenses";
+import type { PersistInTx } from "@/services/ledger/shared";
 import { persistIdempotency } from "@/controllers/helpers";
 import { BadRequestError, ForbiddenError, sendErrorResponse } from "@/utils/errors";
+
+/** Persists the idempotency record inside the ledger transaction (atomic with the write). */
+const persistInTx = (res: Response, groupId: string, personId: string, status: number): PersistInTx =>
+  (session, body) => persistIdempotency(groupId, personId, res, status, body, session);
 
 const handleError = (res: Response, error: unknown) => {
   return sendErrorResponse(res, error);
@@ -50,8 +56,7 @@ export const addExpenseHandler = async (req: Request, res: Response) => {
     const newExpense = await addExpenseToGroup(groupId, expenseData, {
       personId: verifiedPersonId,
       kid: res.locals.verifiedKeyKid,
-    });
-    await persistIdempotency(groupId, verifiedPersonId, res, 201, newExpense);
+    }, persistInTx(res, groupId, verifiedPersonId, 201));
     return res.status(201).json(newExpense);
   } catch (error) {
     return handleError(res, error);
@@ -95,8 +100,11 @@ export const getGroupBalancesHandler = async (req: Request, res: Response) => {
 export const getGroupSettlementsHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const settlements = await getSettlements(groupId);
-    return res.status(200).json(settlements);
+    // Bare array stays the default (old clients); `?kitty=1` opts into `{ settlements, kitty }`.
+    if (req.query.kitty === "1") {
+      return res.status(200).json(await getSettlementsWithKitty(groupId));
+    }
+    return res.status(200).json(await getSettlements(groupId));
   } catch (error) {
     return handleError(res, error);
   }
@@ -136,9 +144,9 @@ export const updateExpenseHandler = async (req: Request, res: Response) => {
       expenseData,
       verifiedPersonId,
       expectedVersion,
-      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid }
+      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid },
+      persistInTx(res, groupId, verifiedPersonId, 200)
     );
-    await persistIdempotency(groupId, verifiedPersonId, res, 200, updatedExpense);
     return res.status(200).json(updatedExpense);
   } catch (error) {
     return handleError(res, error);
@@ -160,8 +168,7 @@ export const deleteExpenseHandler = async (req: Request, res: Response) => {
     await deleteExpenseFromGroup(groupId, expenseId, verifiedPersonId, expectedVersion, {
       personId: verifiedPersonId,
       kid: res.locals.verifiedKeyKid,
-    });
-    await persistIdempotency(groupId, verifiedPersonId, res, 204, null);
+    }, persistInTx(res, groupId, verifiedPersonId, 204));
     return res.status(204).send();
   } catch (error) {
     return handleError(res, error);
@@ -189,9 +196,9 @@ export const recordSettlementHandler = async (req: Request, res: Response) => {
       amount,
       note,
       { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid },
-      verifiedPersonId
+      verifiedPersonId,
+      persistInTx(res, groupId, verifiedPersonId, 201)
     );
-    await persistIdempotency(groupId, verifiedPersonId, res, 201, settlement);
     return res.status(201).json(settlement);
   } catch (error) {
     return handleError(res, error);
@@ -220,8 +227,7 @@ export const confirmSettlementHandler = async (req: Request, res: Response) => {
     const settlement = await confirmSettlement(groupId, settlementId, verifiedPersonId, {
       personId: verifiedPersonId,
       kid: res.locals.verifiedKeyKid,
-    });
-    await persistIdempotency(groupId, verifiedPersonId, res, 200, settlement);
+    }, persistInTx(res, groupId, verifiedPersonId, 200));
     return res.status(200).json(settlement);
   } catch (error) {
     return handleError(res, error);

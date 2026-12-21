@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomInt } from 'crypto';
+import { createHmac, randomBytes } from 'crypto';
 import mongoose from 'mongoose';
 import {
   EmailVerification,
@@ -67,6 +67,15 @@ export const hashEmailProofToken = (token: string): string =>
   sha256Hex(`splitr:email-proof:v1:${token}`);
 const hashProofToken = hashEmailProofToken;
 
+/** The 6-digit code is derived from a stored random salt, so a resend can re-send it without storing it. */
+function deriveCode(emailHash: string, purpose: EmailVerificationPurpose, salt: string): string {
+  const n = createHmac('sha256', getRecoveryCodePepper())
+    .update(`splitr:email-code-derive:v1:${emailHash}:${purpose}:${salt}`)
+    .digest()
+    .readUInt32BE(0);
+  return String(n % 1_000_000).padStart(6, '0');
+}
+
 const logHash = (emailHash: string) => emailHash.slice(0, 12);
 
 function rateLimited(code: string, message: string, retryAfterMs: number): TooManyRequestsError {
@@ -77,7 +86,8 @@ function rateLimited(code: string, message: string, retryAfterMs: number): TooMa
 }
 
 /**
- * Issues (and emails) a fresh 6-digit code for `email` + `purpose`, replacing any earlier one.
+ * Emails a 6-digit code for `email` + `purpose`: a fresh one, or the still-valid earlier one again
+ * (a new request never replaces a live code, so it cannot be used to reset its attempt budget).
  * Never looks the address up: known, unknown and deleted addresses get the identical response,
  * so this endpoint is not an account-existence oracle.
  */
@@ -124,14 +134,33 @@ export async function requestEmailCode(input: {
     );
   }
 
-  const sendCount = await adapter.incrementWindow(
-    `email-code-send:${emailHash}`,
-    EMAIL_CODE_SEND_WINDOW_MS
+  // Per-email hourly send cap lives in Mongo (atomic $inc) so a restart does not reset it.
+  const now = Date.now();
+  const key = { emailHash, purpose };
+  await EmailVerification.updateOne(
+    { ...key, sendWindowStart: { $lte: new Date(now - EMAIL_CODE_SEND_WINDOW_MS) } },
+    { $set: { sendWindowStart: new Date(now), sendCount: 0 } }
   );
-  if (sendCount > MAX_EMAIL_CODE_SENDS_PER_EMAIL) {
+  const bump = async () => {
+    try {
+      return await EmailVerification.findOneAndUpdate(
+        key,
+        {
+          $inc: { sendCount: 1 },
+          $setOnInsert: { sendWindowStart: new Date(now), expiresAt: new Date(now + EMAIL_CODE_TTL_MS) },
+        },
+        { upsert: true, returnDocument: 'after' }
+      ).lean();
+    } catch (err: any) {
+      if (err?.code !== 11000) throw err;
+      return EmailVerification.findOneAndUpdate(key, { $inc: { sendCount: 1 } }, { returnDocument: 'after' }).lean();
+    }
+  };
+  let state = await bump();
+  if (!state || state.sendCount > MAX_EMAIL_CODE_SENDS_PER_EMAIL) {
     verificationLogger.warn('email_code.email_rate_limited', {
       emailHash: logHash(emailHash),
-      sendCount,
+      sendCount: state?.sendCount,
     });
     throw rateLimited(
       EMAIL_CODE_ERRORS.RATE_LIMITED,
@@ -140,27 +169,44 @@ export async function requestEmailCode(input: {
     );
   }
 
-  const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
-  const now = Date.now();
-  const codeExpiresAt = new Date(now + EMAIL_CODE_TTL_MS);
-  const update = {
-    $set: {
-      codeHash: hashCode(emailHash, purpose, code),
-      codeExpiresAt,
-      attempts: 0,
-      // A new code also kills any unused proof token for this address + purpose.
-      proofTokenHash: null,
-      proofExpiresAt: null,
-      expiresAt: codeExpiresAt,
-    },
-  };
-  try {
-    await EmailVerification.findOneAndUpdate({ emailHash, purpose }, update, { upsert: true });
-  } catch (err: any) {
-    if (err?.code !== 11000) throw err;
-    // Concurrent first request for this address won the insert; overwrite it.
-    await EmailVerification.updateOne({ emailHash, purpose }, update);
+  const isLive = (d: typeof state) =>
+    Boolean(d?.codeHash && d.codeSalt && d.codeExpiresAt && d.codeExpiresAt.getTime() > now);
+  let issued = false;
+  if (!isLive(state)) {
+    const salt = randomBytes(16).toString('hex');
+    const codeExpiresAt = new Date(now + EMAIL_CODE_TTL_MS);
+    const windowEnd = (state.sendWindowStart?.getTime() ?? now) + EMAIL_CODE_SEND_WINDOW_MS;
+    // Only replaces a dead code: a concurrent request that won the race keeps its code.
+    const won = await EmailVerification.findOneAndUpdate(
+      { ...key, $or: [{ codeHash: null }, { codeExpiresAt: null }, { codeExpiresAt: { $lte: new Date(now) } }] },
+      {
+        $set: {
+          codeHash: hashCode(emailHash, purpose, deriveCode(emailHash, purpose, salt)),
+          codeSalt: salt,
+          codeExpiresAt,
+          attempts: 0,
+          // A new code also kills any unused proof token for this address + purpose.
+          proofTokenHash: null,
+          proofExpiresAt: null,
+          // Outlive the send window too, or the TTL purge would reset the persisted counters.
+          expiresAt: new Date(Math.max(codeExpiresAt.getTime(), windowEnd)),
+        },
+      },
+      { returnDocument: 'after' }
+    ).lean();
+    if (won) {
+      state = won;
+      issued = true;
+    } else {
+      state = await EmailVerification.findOne(key).lean();
+    }
   }
+  if (!isLive(state)) {
+    throw new ServiceUnavailableError("We couldn't send the email. Please try again in a minute.", {
+      code: EMAIL_CODE_ERRORS.SEND_FAILED,
+    });
+  }
+  const code = deriveCode(emailHash, purpose, state!.codeSalt!);
 
   // Deleted-account placeholders are not real mailboxes: respond identically but never send.
   if (!isDeletedAccountEmail(email)) {
@@ -173,10 +219,12 @@ export async function requestEmailCode(input: {
       });
     } catch (err) {
       // The code never reached the user: drop it so it cannot be guessed while unseen.
-      await EmailVerification.updateOne(
-        { emailHash, purpose, codeHash: update.$set.codeHash },
-        { $set: { codeHash: null, codeExpiresAt: null } }
-      ).catch(() => undefined);
+      if (issued) {
+        await EmailVerification.updateOne(
+          { emailHash, purpose, codeHash: state!.codeHash },
+          { $set: { codeHash: null, codeExpiresAt: null } }
+        ).catch(() => undefined);
+      }
       if (err instanceof EmailUnavailableError) {
         throw new ServiceUnavailableError(
           'Email codes are temporarily unavailable. Please try again later.',
@@ -212,6 +260,7 @@ export async function verifyEmailCode(input: {
   email: string;
   purpose: EmailVerificationPurpose;
   code: string;
+  ip?: string;
 }): Promise<{ emailProofToken: string; expiresInSeconds: number }> {
   const purpose = input.purpose;
   const emailHash = hashEmailForVerification(input.email);
@@ -232,17 +281,14 @@ export async function verifyEmailCode(input: {
     throw expiredCodeError();
   }
 
-  // Daily cap on guesses per address. Counted only for attempts against a live code, so calls for
-  // an address with no code (anyone can make them) cannot burn the owner's budget.
+  // Daily cap on guesses per address + IP. Counted only for attempts against a live code, so calls
+  // for an address with no code cannot burn the owner's budget. A correct guess is terminal, so
+  // counting it too only matters once the cap is hit; then it is refused but the code survives.
   const verifyCount = await getCoordinationAdapter().incrementWindow(
-    `email-code-verify:${emailHash}`,
+    `email-code-verify:${emailHash}:${hashIp(input.ip)}`,
     EMAIL_CODE_VERIFY_WINDOW_MS
   );
   if (verifyCount > MAX_EMAIL_CODE_VERIFIES_PER_EMAIL) {
-    await EmailVerification.updateOne(
-      { _id: reserved._id, codeHash: reserved.codeHash },
-      { $set: { codeHash: null, codeExpiresAt: null } }
-    );
     verificationLogger.warn('email_code.verify_rate_limited', {
       emailHash: logHash(emailHash),
       verifyCount,
@@ -291,7 +337,12 @@ export async function verifyEmailCode(input: {
         codeExpiresAt: null,
         proofTokenHash: hashProofToken(emailProofToken),
         proofExpiresAt,
-        expiresAt: proofExpiresAt,
+        expiresAt: new Date(
+          Math.max(
+            proofExpiresAt.getTime(),
+            (reserved.sendWindowStart?.getTime() ?? 0) + EMAIL_CODE_SEND_WINDOW_MS
+          )
+        ),
       },
     },
     { returnDocument: 'after' }
