@@ -317,6 +317,38 @@ describe('email codes: request / verify', () => {
     }
   });
 
+  it('a new request re-sends a still-valid code (never overwrites it) and send counters survive a restart', async (t) => {
+    const h = await boot(t);
+    try {
+      await post(h.baseUrl, '/users/email-code/request', { email: 'eve@example.com' });
+      const doc = () => h.db.collections.emailVerifications[0];
+      const hash = doc().codeHash;
+      const wrong = h.sent[0].code === '000000' ? '111111' : '000000';
+      await post(h.baseUrl, '/users/email-code/verify', { email: 'eve@example.com', code: wrong });
+      assert.equal(doc().attempts, 1);
+
+      await resetCoordinationAdapter(); // "restart": in-memory cooldowns and counters are gone
+      assert.equal((await post(h.baseUrl, '/users/email-code/request', { email: 'eve@example.com' })).status, 202);
+      assert.equal(h.sent.length, 2);
+      assert.equal(h.sent[1].code, h.sent[0].code, 'same code re-sent');
+      assert.equal(doc().codeHash, hash);
+      assert.equal(doc().attempts, 1, 'a resend does not reset the attempt budget');
+      assert.equal(doc().sendCount, 2);
+
+      await resetCoordinationAdapter();
+      assert.equal((await post(h.baseUrl, '/users/email-code/request', { email: 'eve@example.com' })).status, 202);
+      await resetCoordinationAdapter();
+      const fourth = await post(h.baseUrl, '/users/email-code/request', { email: 'eve@example.com' });
+      assert.equal(fourth.status, 429);
+      assert.equal(fourth.json.code, EMAIL_CODE_ERRORS.RATE_LIMITED);
+
+      const ok = await post(h.baseUrl, '/users/email-code/verify', { email: 'eve@example.com', code: h.sent[0].code });
+      assert.equal(ok.status, 200);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('daily guess cap counts only guesses against a live code (calls without a code cost the owner nothing)', async (t) => {
     const h = await boot(t);
     const realNow = Date.now.bind(Date);
@@ -341,6 +373,8 @@ describe('email codes: request / verify', () => {
           const capped = await post(h.baseUrl, '/users/email-code/verify', { email: 'gus@example.com', code });
           assert.equal(capped.status, 429);
           assert.equal(capped.json.code, EMAIL_CODE_ERRORS.RATE_LIMITED);
+          // Tripping the cap must not destroy the stored code.
+          assert.ok(h.db.collections.emailVerifications[0].codeHash);
         }
       }
     } finally {
@@ -380,7 +414,9 @@ describe('email codes: request / verify', () => {
   it('answers 503 EMAIL_UNAVAILABLE in production when Gmail credentials are missing', async (t) => {
     const h = await boot(t);
     const prev = process.env.NODE_ENV;
+    const prevPepper = process.env.RECOVERY_CODE_PEPPER;
     process.env.NODE_ENV = 'production';
+    process.env.RECOVERY_CODE_PEPPER = 'test-pepper-test-pepper-test-pepper-1234';
     try {
       const r = await post(h.baseUrl, '/users/email-code/request', { email: 'eve@example.com' });
       assert.equal(r.status, 503);
@@ -388,6 +424,8 @@ describe('email codes: request / verify', () => {
       assert.equal(h.sent.length, 0);
     } finally {
       process.env.NODE_ENV = prev;
+      if (prevPepper === undefined) delete process.env.RECOVERY_CODE_PEPPER;
+      else process.env.RECOVERY_CODE_PEPPER = prevPepper;
       await h.close();
     }
   });

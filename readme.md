@@ -1,16 +1,16 @@
 # Splitr Backend (`DevDynamics`)
 
-Backend API server for **Splitr**, an offline-first, zero-password expense-splitting PWA. Built with **Node.js 22**, **Express 5**, **TypeScript**, **MongoDB (Mongoose)**, **ws**, optional **Redis**, **Zod**, and **WebCrypto ECDSA P-256** device authentication. The web client lives in the sibling repo `../Splitr`. Design rationale and behavior: [`docs/FEATURES_AND_DESIGN.md`](docs/FEATURES_AND_DESIGN.md); test scenarios: [`docs/HOLISTIC_TEST_SCENARIOS.md`](docs/HOLISTIC_TEST_SCENARIOS.md).
+Backend API server for **Splitr**, an offline-first, zero-password expense-splitting PWA. Built with **Node.js 22**, **Express 5**, **TypeScript**, **MongoDB (Mongoose)**, **ws**, **Zod**, and **WebCrypto ECDSA P-256** device authentication. The web client lives in the sibling repo `../Splitr`. Design rationale and behavior: [`docs/FEATURES_AND_DESIGN.md`](docs/FEATURES_AND_DESIGN.md); test scenarios: [`docs/HOLISTIC_TEST_SCENARIOS.md`](docs/HOLISTIC_TEST_SCENARIOS.md).
 
 ---
 
 ## Key Features
 
-- **Zero-password identity:** each device holds a non-extractable ECDSA P-256 key; every authenticated request is signed (`x-person-id`, `x-nonce`, `x-timestamp`, `x-signature`) over a canonical string defined in `contract/signing.ts`. Reads and writes are replay-protected (timestamp window plus single-use nonces in Redis/memory, fail-closed) and writes are idempotent (sensitive responses are redacted before caching).
+- **Zero-password identity:** each device holds a non-extractable ECDSA P-256 key; every authenticated request is signed (`x-person-id`, `x-nonce`, `x-timestamp`, `x-signature`) over a canonical string defined in `contract/signing.ts`. Reads and writes are replay-protected (timestamp window plus single-use in-memory nonces) and writes are idempotent (sensitive responses are redacted before caching).
 - **Trusted devices & recovery:** account-trusted vs group-only keys, 6-digit cross-device approval, 5-minute account/device links, WebAuthn passkeys, and one-time backup recovery codes (HMAC with `RECOVERY_CODE_PEPPER`). Max 5 devices per person.
 - **Groups & links:** multi-member groups and 1:1 ledgers (a 1:1 converts to a normal group when someone is added). Per-member claim links expire (`CLAIM_TOKEN_TTL_DAYS`, resendable); the shared invite secret expires and auto-rotates (`GROUP_INVITE_TTL_DAYS`). Members expose a `claimed` flag. Deleting an account hands group ownership to the longest-standing remaining member.
 - **Integer-paise ledger:** transactional expenses and balances; settlements need creditor confirmation; expenses naming another payer stay pending until that payer confirms; a departing member's pending items are cancelled/rejected; trip-kitty rules (holder-only spend/refund, capped refunds) are enforced server-side; disputes, soft-delete and optimistic `version` conflicts for offline sync.
-- **Real-time & push:** authenticated `/ws` hub with per-IP and per-socket limits, Redis fan-out across instances, SSRF-guarded VAPID web push, nudges.
+- **Real-time & push:** authenticated `/ws` hub with per-IP and per-socket limits, in-process fan-out (single instance), SSRF-guarded VAPID web push, nudges.
 - **Hardening:** helmet, rate limiting (`TRUST_PROXY_HOPS`-aware), zod validation, privacy-safe structured logging, GDPR export/deletion.
 
 ---
@@ -34,7 +34,7 @@ src/
 │   └── user.ts, nudges.ts, recoveryCodes.ts
 ├── models/            # Mongoose schemas
 ├── ws/                # WebSocket server, auth, fan-out
-├── utils/             # config (zod env), coordination (Redis/memory), webPush, money, logger, ...
+├── utils/             # config (zod env), coordination (in-memory), webPush, money, logger, ...
 └── scripts/backfillPaise.ts
 tests/                 # node:test suites (see docs/HOLISTIC_TEST_SCENARIOS.md)
 ```
@@ -85,11 +85,11 @@ values), when something is missing or malformed.
 
 **Docker:** the image runs `node -r module-alias/register dist/src/index.js` under `tini` as the
 non-root `node` user, so `SIGTERM` triggers the graceful shutdown. `docker-compose.yml` starts
-Mongo (replica set), Redis, the backend and the frontend (`../Splitr`, nginx serving the PWA and
+Mongo (replica set), the backend and the frontend (`../Splitr`, nginx serving the PWA and
 proxying `/api/*` and `/api/ws` to the backend):
 
 ```bash
-cp .env.example .env   # set MONGO_ROOT_PASSWORD, MONGO_APP_PASSWORD, REDIS_PASSWORD
+cp .env.example .env   # set MONGO_ROOT_PASSWORD, MONGO_APP_PASSWORD
 docker compose up -d --build
 ```
 
@@ -105,7 +105,7 @@ Set these before `NODE_ENV=production` (startup aborts with the offending variab
 - [ ] `MONGODB_URI` on a replica set; `CORS_ORIGINS` = exact frontend origin(s), no `*`.
 - [ ] `RECOVERY_CODE_PEPPER` (>= 32 random chars, e.g. `openssl rand -base64 48`). Keep it stable: rotating it invalidates every outstanding recovery code.
 - [ ] `WEBAUTHN_RP_ID` (registrable domain) and `WEBAUTHN_ORIGINS` (exact https origin(s) of the frontend).
-- [ ] `REDIS_URL` for shared nonces/rate limits/WS fan-out, or `ALLOW_SINGLE_INSTANCE=true` to deliberately run a single instance without it.
+- [ ] `ALLOW_SINGLE_INSTANCE=true`: nonces, rate limits and WS fan-out are in-memory, so run exactly one instance (`REDIS_URL` is ignored).
 - [ ] `TRUST_PROXY_HOPS` matching your real proxy chain (default 1; 0 if directly exposed, 2 for CDN + LB).
 - [ ] `CLAIM_TOKEN_TTL_DAYS` (default 14) and `GROUP_INVITE_TTL_DAYS` (default 30), if the defaults do not suit.
 - [ ] Optional push: both `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` (or neither).

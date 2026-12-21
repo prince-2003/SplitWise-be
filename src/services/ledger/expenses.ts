@@ -6,7 +6,7 @@ import { runInTransaction } from "@/utils/db";
 import { fromPaise, readPaise, toPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus } from "./shared";
+import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus, PersistInTx } from "./shared";
 import { addExpenseEffect, applyBalanceDeltas } from "./balances";
 import { assertKittyRules } from "./kitty";
 
@@ -23,10 +23,25 @@ const computePendingPayerIds = (payerIds: any[], requesterId: string | undefined
   return Array.from(pending);
 };
 
+/**
+ * Reversing an active expense moves money onto its old payer/participants. Anyone who has left the
+ * group can't be settled afterwards, so refuse (409, not 403: the client treats 403 as a revoked device).
+ */
+const assertOldPartiesAreMembers = (expense: IExpense, members: any[]) => {
+  const current = new Set(members.map((m) => m.toString()));
+  const involved = [expense.paid_by, ...(expense.split_details || []).map((s) => s.id)];
+  if (involved.some((id) => !current.has(idOf(id)!))) {
+    throw new ConflictError(
+      "This expense involves someone who has left the group, so it can't be changed or deleted."
+    );
+  }
+};
+
 export const addExpenseToGroup = async (
   groupId: string,
   expenseData: ExpenseMutationInput,
-  actor?: QueryInvalidationActor
+  actor?: QueryInvalidationActor,
+  persist?: PersistInTx
 ): Promise<IExpense> => {
   const {
     description,
@@ -148,6 +163,8 @@ export const addExpenseToGroup = async (
       await applyBalanceDeltas(groupId, deltasPaise, session);
     }
 
+    await persist?.(session, created);
+
     return { newExpense: created, memberIds: Array.from(memberIdsSet), pendingPayerIds };
   });
 
@@ -205,7 +222,8 @@ export const deleteExpenseFromGroup = async (
   expenseId: string,
   verifiedPersonId: string,
   expectedVersion?: number,
-  actor?: QueryInvalidationActor
+  actor?: QueryInvalidationActor,
+  persist?: PersistInTx
 ): Promise<void> => {
   const memberIds = await runInTransaction(async (session) => {
     const expense = await Expense.findOne({ _id: expenseId, group: groupId }).session(session);
@@ -265,6 +283,7 @@ export const deleteExpenseFromGroup = async (
 
     // Pending/rejected expenses never touched balances, so there is nothing to reverse.
     if (readExpenseStatus(expense) === "active") {
+      assertOldPartiesAreMembers(expense, groupDoc.members);
       const { group, paid_by, split_details } = expense;
       const deltasPaise = new Map<string, number>();
       addExpenseEffect(deltasPaise, paid_by, readPaise(expense), split_details, -1);
@@ -277,6 +296,7 @@ export const deleteExpenseFromGroup = async (
       { deletedAt: new Date(), deletedBy: verifiedPersonId },
       { session }
     );
+    await persist?.(session, null);
 
     return (groupDoc.members || []).map((id: any) => id.toString());
   });
@@ -307,7 +327,8 @@ export const updateExpenseInGroup = async (
   newExpenseData: ExpenseMutationInput,
   verifiedPersonId: string,
   expectedVersion?: number,
-  actor?: QueryInvalidationActor
+  actor?: QueryInvalidationActor,
+  persist?: PersistInTx
 ): Promise<IExpense> => {
   const {
     description,
@@ -430,6 +451,7 @@ export const updateExpenseInGroup = async (
     // Re-derive confirmation state from the NEW payer(s): an edit naming someone else re-pends
     // the expense (and an active one has its balance effect reversed in the same transaction).
     const oldStatus = readExpenseStatus(oldExpense);
+    if (oldStatus === "active") assertOldPartiesAreMembers(oldExpense, group.members);
     const nextPendingPayerIds = computePendingPayerIds([nextPaidBy], verifiedPersonId);
     const nextStatus: ExpenseStatus = nextPendingPayerIds.length > 0 ? "pending" : "active";
 
@@ -485,6 +507,8 @@ export const updateExpenseInGroup = async (
       updatePayload,
       { returnDocument: 'after', session }
     );
+
+    await persist?.(session, updated);
 
     return {
       updatedExpense: updated!,

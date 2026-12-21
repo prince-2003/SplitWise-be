@@ -3,7 +3,7 @@ import mongoose from 'mongoose';
 import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Expense } from '@/models/expenses';
-import { Group } from '@/models/group';
+import { Group, pushKittyLog } from '@/models/group';
 import { Nudge } from '@/models/nudge';
 import { Settlement } from '@/models/settlement';
 import { Person, IPerson } from '@/models/user';
@@ -19,6 +19,7 @@ import {
 import { sanitizePasskeySummary } from '@/services/passkey/config';
 import { buildDeletedEmail, isDeletedAccountEmail } from '@/utils/accountConstants';
 import { formatSafeMember, isDuplicateKeyError } from '@/services/group/shared';
+import { closePendingLedgerItemsForDeparture } from '@/services/group/membership';
 import { computeKid } from '@/utils/crypto';
 import { runInTransaction } from '@/utils/db';
 import { newGroupInviteExpiry } from '@/utils/inviteExpiry';
@@ -681,12 +682,16 @@ export const exportMyData = async (personId: string) => {
   const [rawExpenses, rawSettlements] =
     groupIds.length > 0
       ? await Promise.all([
-          Expense.find({ group: { $in: groupIds }, deletedAt: null })
+          Expense.find({
+            group: { $in: groupIds },
+            deletedAt: null,
+            $or: [{ paid_by: personId }, { created_by: personId }, { 'split_details.id': personId }],
+          })
             .sort({ createdAt: -1, _id: -1 })
             .populate('paid_by', 'name')
             .populate('split_details.id', 'name')
             .lean(),
-          Settlement.find({ group: { $in: groupIds } })
+          Settlement.find({ group: { $in: groupIds }, $or: [{ from: personId }, { to: personId }] })
             .sort({ settledAt: -1, _id: -1 })
             .populate('from', 'name')
             .populate('to', 'name')
@@ -718,14 +723,6 @@ export const exportMyData = async (personId: string) => {
   }));
 
   const expenses = (rawExpenses || [])
-    .filter((e: any) => {
-      const paidById = (e.paid_by?._id ?? e.paid_by)?.toString();
-      const createdById = e.created_by ? e.created_by.toString() : null;
-      const inSplits =
-        Array.isArray(e.split_details) &&
-        e.split_details.some((s: any) => (s.id?._id ?? s.id)?.toString() === personId);
-      return paidById === personId || createdById === personId || inSplits;
-    })
     .map((e: any) => ({
       id: e._id.toString(),
       groupId: e.group.toString(),
@@ -751,11 +748,6 @@ export const exportMyData = async (personId: string) => {
     }));
 
   const settlements = (rawSettlements || [])
-    .filter((s: any) => {
-      const fromId = (s.from?._id ?? s.from)?.toString();
-      const toId = (s.to?._id ?? s.to)?.toString();
-      return fromId === personId || toId === personId;
-    })
     .map((s: any) => ({
       id: s._id.toString(),
       groupId: s.group.toString(),
@@ -899,6 +891,7 @@ export const deleteMyAccount = async (
         .map((m) => m.toString())
         .filter((id) => id !== personId);
       invalidations.push({ groupId: gid, coMemberIds });
+      await closePendingLedgerItemsForDeparture(gid, personId, session);
 
       if (!nonZeroGroupIds.has(gid)) {
         const remainingMembers = group.members.filter(
@@ -907,6 +900,7 @@ export const deleteMyAccount = async (
         group.members = remainingMembers;
         if (group.kittyHolder?.toString() === personId) {
           group.kittyHolder = null;
+          pushKittyLog(group, { type: "holder_cleared", holderId: null, by: personId });
         }
         group.groupSecret = randomUUID();
         group.groupSecretExpiresAt = newGroupInviteExpiry();
@@ -932,6 +926,7 @@ export const deleteMyAccount = async (
         let modifiedUnsettled = false;
         if (group.kittyHolder?.toString() === personId) {
           group.kittyHolder = null;
+          pushKittyLog(group, { type: "holder_cleared", holderId: null, by: personId });
           modifiedUnsettled = true;
         }
         if (group.owner?.toString() === personId) {

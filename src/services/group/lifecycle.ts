@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
 import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
-import { Group, GROUP_CATEGORIES } from "@/models/group";
+import { Group, GROUP_CATEGORIES, pushKittyLog } from "@/models/group";
 import { Person, IPerson } from "@/models/user";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { generateToken } from "@/utils/crypto";
@@ -439,10 +439,27 @@ export const updateGroup = async (
       if (updates.category !== undefined) {
         group.category = updates.category;
       }
+      const by = new mongoose.Types.ObjectId(ownerPersonId);
       if (updates.kittyEnabled !== undefined) {
-        group.kittyEnabled = Boolean(updates.kittyEnabled);
+        const next = Boolean(updates.kittyEnabled);
+        if (next !== Boolean(group.kittyEnabled)) {
+          pushKittyLog(group, {
+            type: next ? "enabled" : "disabled",
+            holderId: group.kittyHolder ?? null,
+            by,
+          });
+        }
+        group.kittyEnabled = next;
       }
       if (updates.kittyHolder !== undefined) {
+        const prevHolder = group.kittyHolder?.toString() ?? null;
+        if (updates.kittyHolder !== prevHolder) {
+          pushKittyLog(group, {
+            type: updates.kittyHolder === null ? "holder_cleared" : "holder_changed",
+            holderId: updates.kittyHolder ? (new mongoose.Types.ObjectId(updates.kittyHolder) as any) : null,
+            by,
+          });
+        }
         if (updates.kittyHolder === null) {
           group.kittyHolder = null;
         } else {

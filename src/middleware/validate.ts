@@ -176,7 +176,8 @@ export const expenseSchema = z.object({
           .refine(hasAtMostTwoDecimals, { message: 'Share must have at most 2 decimal places.' }),
       })
     )
-    .min(1, 'At least one split participant is required.'),
+    .min(1, 'At least one split participant is required.')
+    .max(50),
 });
 
 export const disputeExpenseSchema = z.preprocess(
@@ -351,10 +352,12 @@ export const createTemplateSchema = z.object({
         share: z
           .number()
           .nonnegative('Share cannot be negative.')
-          .max(10_000_000),
+          .max(10_000_000)
+          .refine(hasAtMostTwoDecimals, { message: 'Share must have at most 2 decimal places.' }),
       })
     )
-    .min(1, 'At least one split participant is required.'),
+    .min(1, 'At least one split participant is required.')
+    .max(50),
   cadence: z.enum(TEMPLATE_CADENCES),
   dayOfMonth: z.number().int().min(1).max(28).default(1),
   nextDueDate: z.string().trim().min(1).optional(),

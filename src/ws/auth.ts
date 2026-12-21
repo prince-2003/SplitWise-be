@@ -3,7 +3,7 @@ import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Group } from "@/models/group";
 import { Person } from "@/models/user";
 import { getCoordinationAdapter } from "@/utils/coordination";
-import { sha256Hex } from "@/utils/crypto";
+import { hashIp, sha256Hex } from "@/utils/crypto";
 import {
   DeviceKeyVerifier,
   extractKidInfo,
@@ -58,6 +58,12 @@ export async function verifyWsDeviceAuth(msg: {
   // Failed-signature limiter keyed by person + IP (shared with HTTP): reject before any lookup/verification.
   if (signatureBlockRemainingMs(personId, clientIp) > 0) {
     wsAuthLogger.warn("ws.auth_device.rate_limited", { personId });
+    return null;
+  }
+
+  // Per-IP cap on auth attempts (any outcome): bounds DB lookups and signature checks per source.
+  if ((await getCoordinationAdapter().incrementWindow(`ws-auth:${hashIp(clientIp)}`, 60_000)) > 30) {
+    wsAuthLogger.warn("ws.auth_device.ip_rate_limited", { ip: hashIp(clientIp) });
     return null;
   }
 

@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { Balance } from '@/models/balance';
+import { computeSimplifiedDebts } from '@/services/ledger/settlements';
 import { Group } from '@/models/group';
 import { Nudge } from '@/models/nudge';
 import { Person } from '@/models/user';
@@ -11,7 +11,7 @@ import {
   TooManyRequestsError,
 } from '@/utils/errors';
 import { logger, serializeError } from '@/utils/logger';
-import { fromPaise, readPaise } from '@/utils/money';
+import { fromPaise } from '@/utils/money';
 import { buildNudgePushPayload, sendPushToPerson } from '@/utils/webPush';
 import {
   notifyTrustedQueryInvalidation,
@@ -32,66 +32,14 @@ export const NUDGE_PAIR_LIMIT_MESSAGE =
 export const NUDGE_RECIPIENT_LIMIT_MESSAGE =
   'This person has already received several reminders today. Try again tomorrow.';
 
-export interface SimplifiedDebtPaise {
-  fromPersonId: string;
-  toPersonId: string;
-  amountPaise: number;
-}
+export type { SimplifiedDebtPaise } from '@/services/ledger/kitty';
 
-/**
- * Computes simplified net debts in integer paise for a group using the same greedy matching
- * algorithm as `getSettlements`.
- */
+/** Simplified net debts in integer paise: the same computation as `getSettlements`. */
 export async function computeGroupSimplifiedDebts(
   groupId: string,
   session?: mongoose.ClientSession
-): Promise<SimplifiedDebtPaise[]> {
-  const query = Balance.find({ group: groupId }).select('person amount amountPaise');
-  if (session) query.session(session);
-  const rawBalances = await query.lean();
-
-  const debtors: { personId: string; paise: number }[] = [];
-  const creditors: { personId: string; paise: number }[] = [];
-
-  for (const b of rawBalances) {
-    const paise = readPaise(b);
-    if (paise < 0) {
-      debtors.push({ personId: b.person.toString(), paise: -paise });
-    } else if (paise > 0) {
-      creditors.push({ personId: b.person.toString(), paise });
-    }
-  }
-
-  const edges: SimplifiedDebtPaise[] = [];
-  while (debtors.length > 0 && creditors.length > 0) {
-    let maxDebtorIdx = 0;
-    for (let i = 1; i < debtors.length; i++) {
-      if (debtors[i].paise > debtors[maxDebtorIdx].paise) maxDebtorIdx = i;
-    }
-    let maxCreditorIdx = 0;
-    for (let i = 1; i < creditors.length; i++) {
-      if (creditors[i].paise > creditors[maxCreditorIdx].paise) maxCreditorIdx = i;
-    }
-
-    const debtor = debtors[maxDebtorIdx];
-    const creditor = creditors[maxCreditorIdx];
-    const transferPaise = Math.min(debtor.paise, creditor.paise);
-
-    if (transferPaise > 0) {
-      edges.push({
-        fromPersonId: debtor.personId,
-        toPersonId: creditor.personId,
-        amountPaise: transferPaise,
-      });
-    }
-
-    debtor.paise -= transferPaise;
-    creditor.paise -= transferPaise;
-    if (debtor.paise === 0) debtors.splice(maxDebtorIdx, 1);
-    if (creditor.paise === 0) creditors.splice(maxCreditorIdx, 1);
-  }
-
-  return edges;
+) {
+  return (await computeSimplifiedDebts(groupId, session)).edges;
 }
 
 export async function createNudge(
