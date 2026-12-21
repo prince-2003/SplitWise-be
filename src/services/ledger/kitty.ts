@@ -72,9 +72,7 @@ export const assertKittyRules = async (args: {
     if (payerId !== requesterId) {
       throw new BadRequestError("You can only top up the kitty with your own money — you must be the payer.");
     }
-    if (payerId === holderId) {
-      throw new BadRequestError("The kitty holder can't top up the kitty to themselves.");
-    }
+    // The holder may top up too: no balance change, but it grows the pool and their stake.
     if (
       splits.length !== 1 ||
       idOf(splits[0].id) !== holderId ||
@@ -138,7 +136,7 @@ export const applyKittySetAside = (
   const contribution = new Map<string, number>();
   for (const m of group.members ?? []) {
     const id = idOf(m);
-    if (id && id !== holderId) contribution.set(id, 0);
+    if (id) contribution.set(id, 0); // holder included: their own top-ups are their stake
   }
   for (const e of expenses) {
     if (!e || e.deletedAt || readExpenseStatus(e) !== "active") continue;

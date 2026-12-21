@@ -76,7 +76,7 @@ describe('server-enforced trip kitty rules', () => {
     await assert.rejects(() => noHolder.topup(noHolder.bob, 100), /choose a holder/);
   });
 
-  it('rule 2: top-ups are self-paid, 100% to the holder, and never by the holder', async (t) => {
+  it('rule 2: top-ups are self-paid and 100% to the holder (holder may top up)', async (t) => {
     const k = setup(t);
     const ok = await k.topup(k.bob, 500);
     assert.equal(ok.status, 'active');
@@ -94,7 +94,10 @@ describe('server-enforced trip kitty rules', () => {
         }),
       /your own money/
     );
-    await assert.rejects(() => k.topup(k.alice, 100), /holder can't top up/);
+    // The holder topping up moves no balance but grows the pool.
+    const own = await k.topup(k.alice, 100);
+    assert.equal(own.status, 'active');
+    assert.equal(k.balanceOf(k.alice), -50000);
     await assert.rejects(
       () =>
         k.add(k.carol, {
@@ -118,7 +121,7 @@ describe('server-enforced trip kitty rules', () => {
         }),
       /100% to the kitty holder/
     );
-    assert.equal(k.db.collections.expenses.length, 1);
+    assert.equal(k.db.collections.expenses.length, 2); // bob's + the holder's own top-up
   });
 
   it('rule 3: only the holder spends from or refunds the kitty, paying as themselves; overspend allowed', async (t) => {

@@ -42,6 +42,13 @@ describe('applyKittySetAside', () => {
     });
   });
 
+  it('holder top-ups are their own stake: equal contributors end even', () => {
+    const e = [topup('A', 'A', 300000), topup('B', 'A', 300000), topup('C', 'A', 300000), spend('A', 450000, ['A', 'B', 'C'])];
+    const r = applyKittySetAside(bal({ A: -300000, B: 150000, C: 150000 }), grp(['A', 'B', 'C']), e);
+    assert.deepEqual(obj(r.balances), { A: 0, B: 0, C: 0 });
+    assert.equal(r.kitty?.stakes.find((s) => s.personId === 'A')?.paise, 150000);
+  });
+
   it('no change when disabled, no holder or negative pool', () => {
     assert.equal(applyKittySetAside(raw, grp(['A', 'B', 'C'], 'A', false), exps).kitty, null);
     assert.equal(applyKittySetAside(raw, grp(['A', 'B', 'C'], null), exps).kitty, null);
