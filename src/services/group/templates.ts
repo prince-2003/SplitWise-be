@@ -215,10 +215,9 @@ export async function updateGroupTemplate(
   actor?: QueryInvalidationActor
 ): Promise<IRecurringTemplate> {
   const { updated, memberIds } = await runInTransaction(async (session) => {
-    const [group, template] = await Promise.all([
-      Group.findById(groupId).session(session).lean(),
-      RecurringTemplate.findOne({ _id: templateId, group: groupId }).session(session),
-    ]);
+    // Sequential: parallel ops on one transaction session fail on Atlas.
+    const group = await Group.findById(groupId).session(session).lean();
+    const template = await RecurringTemplate.findOne({ _id: templateId, group: groupId }).session(session);
     if (!group) {
       throw new NotFoundError('Group not found.');
     }
@@ -278,12 +277,11 @@ export async function deleteGroupTemplate(
   actor?: QueryInvalidationActor
 ): Promise<void> {
   const memberIds = await runInTransaction(async (session) => {
-    const [group, template] = await Promise.all([
-      Group.findById(groupId).session(session).lean(),
-      RecurringTemplate.findOne({ _id: templateId, group: groupId })
-        .session(session)
-        .lean(),
-    ]);
+    // Sequential: parallel ops on one transaction session fail on Atlas.
+    const group = await Group.findById(groupId).session(session).lean();
+    const template = await RecurringTemplate.findOne({ _id: templateId, group: groupId })
+      .session(session)
+      .lean();
     if (!group) {
       throw new NotFoundError('Group not found.');
     }

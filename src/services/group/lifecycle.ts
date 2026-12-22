@@ -326,13 +326,12 @@ export const transferOwnership = async (
       throw new NotFoundError("Selected member is not in this group.");
     }
 
-    const [bal, targetPerson] = await Promise.all([
-      Balance.findOne({ group: groupId, person: newOwnerId })
-        .select("publicKeys")
-        .session(session)
-        .lean(),
-      Person.findById(newOwnerId).select("publicKeys").session(session).lean(),
-    ]);
+    // Sequential: parallel ops on one transaction session fail on Atlas.
+    const bal = await Balance.findOne({ group: groupId, person: newOwnerId })
+      .select("publicKeys")
+      .session(session)
+      .lean();
+    const targetPerson = await Person.findById(newOwnerId).select("publicKeys").session(session).lean();
     const hasDevice =
       (Array.isArray(bal?.publicKeys) && bal.publicKeys.length > 0) ||
       (Array.isArray(targetPerson?.publicKeys) && targetPerson.publicKeys.length > 0);

@@ -557,10 +557,9 @@ const mutateExpenseDisputes = async (
   actor?: QueryInvalidationActor
 ) => {
   const { updatedExpense, memberIds } = await runInTransaction(async (session) => {
-    const [expense, group] = await Promise.all([
-      Expense.findOne({ _id: expenseId, group: groupId }).session(session),
-      Group.findById(groupId).select("members archivedAt").session(session).lean(),
-    ]);
+    // Sequential: parallel ops on one transaction session fail on Atlas.
+    const expense = await Expense.findOne({ _id: expenseId, group: groupId }).session(session);
+    const group = await Group.findById(groupId).select("members archivedAt").session(session).lean();
     if (!group) throw new NotFoundError("Group not found.");
     if (group.archivedAt) throw new BadRequestError("This group is archived.");
 

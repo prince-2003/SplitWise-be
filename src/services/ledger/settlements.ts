@@ -24,7 +24,9 @@ export const computeSimplifiedDebts = async (groupId: string, session?: mongoose
     balanceQuery.session(session);
     groupQuery.session(session);
   }
-  const [rawBalances, group] = await Promise.all([balanceQuery.lean(), groupQuery.lean()]);
+  // Sequential: nudges call this inside a transaction, where parallel ops on one session fail.
+  const rawBalances = await balanceQuery.lean();
+  const group = await groupQuery.lean();
 
   const people = new Map<string, any>();
   const raw = new Map<string, number>();
@@ -265,10 +267,9 @@ const loadSettlementForUpdate = async (
   settlementId: string,
   session: mongoose.ClientSession
 ) => {
-  const [settlement, group] = await Promise.all([
-    Settlement.findOne({ _id: settlementId, group: groupId }).session(session),
-    Group.findById(groupId).session(session),
-  ]);
+  // Sequential: parallel ops on one transaction session fail on Atlas.
+  const settlement = await Settlement.findOne({ _id: settlementId, group: groupId }).session(session);
+  const group = await Group.findById(groupId).session(session);
   if (!settlement) throw new NotFoundError("Settlement not found.");
   if (!group) throw new NotFoundError("Group not found.");
   if (group.archivedAt) throw new BadRequestError("This group is archived.");
