@@ -39,6 +39,15 @@ export const findDeletedPersonIds = async (
   );
 };
 
+/** Tells an expense's creator someone flagged it (fixed privacy-safe template, best effort). */
+export const notifyDisputedCreator = (groupId: string, expense: any, flaggerId: string) => {
+  const creatorId = idOf(expense?.created_by) ?? idOf(expense?.paid_by);
+  if (!creatorId || creatorId === flaggerId) return;
+  void sendPushToPerson(creatorId, { groupId, kind: "expense_disputed" }).catch((err) => {
+    expensesLogger.warn("expense.disputed_push_failed", { groupId, error: serializeError(err) });
+  });
+};
+
 export const notifyPendingPayers = (groupId: string, pendingPayerIds: string[]) => {
   for (const payerId of pendingPayerIds) {
     void sendPushToPerson(payerId, { groupId, kind: "expense_confirm" }).catch((err) => {

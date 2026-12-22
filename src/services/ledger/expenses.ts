@@ -6,7 +6,7 @@ import { runInTransaction } from "@/utils/db";
 import { fromPaise, readPaise, toPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus, PersistInTx, findDeletedPersonIds } from "./shared";
+import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus, PersistInTx, findDeletedPersonIds, notifyDisputedCreator } from "./shared";
 import { addExpenseEffect, applyBalanceDeltas } from "./balances";
 import { assertKittyRules } from "./kitty";
 
@@ -603,8 +603,8 @@ export const disputeExpense = async (
   verifiedPersonId: string,
   reason?: string,
   actor?: QueryInvalidationActor
-) =>
-  mutateExpenseDisputes(
+) => {
+  const updated = await mutateExpenseDisputes(
     groupId,
     expenseId,
     verifiedPersonId,
@@ -640,6 +640,9 @@ export const disputeExpense = async (
     "expense.disputed",
     actor
   );
+  notifyDisputedCreator(groupId, updated, verifiedPersonId);
+  return updated;
+};
 
 export const clearExpenseDispute = async (
   groupId: string,

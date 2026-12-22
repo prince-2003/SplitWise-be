@@ -328,6 +328,28 @@ export function buildNudgePushPayload(groupId: string): NudgePushPayload {
   };
 }
 
+export interface ExpenseDisputedPushPayload {
+  kind: 'expense_disputed';
+  groupId: string;
+  title: 'Splitr';
+  body: 'Someone flagged an expense you added — review it in Splitr';
+  tag: string;
+  url: string;
+}
+
+/** Privacy-safe push telling an expense's creator it was flagged (no amounts, names or reasons). */
+export function buildExpenseDisputedPushPayload(groupId: string): ExpenseDisputedPushPayload {
+  const cleanGroupId = String(groupId);
+  return {
+    kind: 'expense_disputed',
+    groupId: cleanGroupId,
+    title: 'Splitr',
+    body: 'Someone flagged an expense you added — review it in Splitr',
+    tag: `splitr-flag-${cleanGroupId}`,
+    url: `/?group=${cleanGroupId}`,
+  };
+}
+
 export interface SettlementPendingPushPayload {
   kind: 'settlement_pending';
   groupId: string;
@@ -467,6 +489,7 @@ export type PushKind =
   | 'nudge'
   | 'settlement_pending'
   | 'expense_confirm'
+  | 'expense_disputed'
   | 'member_recovery_issued'
   | 'device_approval_request';
 
@@ -514,7 +537,7 @@ export function buildWebPushRequest(
 export async function sendPushToPerson(
   personId: string,
   payload: Pick<NudgePushPayload, 'groupId'> & {
-    kind?: 'nudge' | 'settlement_pending' | 'expense_confirm' | 'member_recovery_issued';
+    kind?: 'nudge' | 'settlement_pending' | 'expense_confirm' | 'expense_disputed' | 'member_recovery_issued';
   }
 ): Promise<{ enabled: boolean; sent: number; pruned: number }> {
   // Always rebuild from a fixed template so callers can never leak amounts/PII into a push.
@@ -523,6 +546,8 @@ export async function sendPushToPerson(
       ? buildSettlementPendingPushPayload(payload.groupId)
       : payload.kind === 'expense_confirm'
         ? buildExpenseConfirmPushPayload(payload.groupId)
+        : payload.kind === 'expense_disputed'
+          ? buildExpenseDisputedPushPayload(payload.groupId)
         : payload.kind === 'member_recovery_issued'
           ? buildMemberRecoveryIssuedPushPayload(payload.groupId)
           : buildNudgePushPayload(payload.groupId);
