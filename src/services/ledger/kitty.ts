@@ -70,7 +70,7 @@ export const assertKittyRules = async (args: {
       throw new BadRequestError("A kitty top-up can't be paid from the kitty itself.");
     }
     if (payerId !== requesterId) {
-      throw new BadRequestError("You can only top up the kitty with your own money — you must be the payer.");
+      throw new BadRequestError("You can only top up the kitty with your own money. You must be the payer.");
     }
     // The holder may top up too: no balance change, but it grows the pool and their stake.
     if (

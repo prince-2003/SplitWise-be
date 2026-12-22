@@ -58,7 +58,7 @@ const COPY: Record<CodeEmailPurpose, { heading: string; intro: string }> = {
 export const CODE_TTL_MINUTES = 10;
 
 const IGNORE_LINE =
-  "If you didn't request this, you can ignore this email — someone may have typed your address by mistake.";
+  "If you didn't request this, you can ignore this email. Someone may have typed your address by mistake.";
 
 export function renderCodeEmail(code: string, purpose: CodeEmailPurpose = 'sign_in'): RenderedEmail {
   if (!/^\d{6}$/.test(code)) {

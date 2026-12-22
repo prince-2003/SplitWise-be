@@ -296,7 +296,7 @@ export interface ExpenseConfirmPushPayload {
   kind: 'expense_confirm';
   groupId: string;
   title: 'Splitr';
-  body: 'Someone added an expense listing you as payer — confirm it in Splitr';
+  body: 'Someone added an expense listing you as payer. Confirm it in Splitr';
   url: string;
 }
 
@@ -309,7 +309,7 @@ export function buildExpenseConfirmPushPayload(groupId: string): ExpenseConfirmP
     kind: 'expense_confirm',
     groupId: cleanGroupId,
     title: 'Splitr',
-    body: 'Someone added an expense listing you as payer — confirm it in Splitr',
+    body: 'Someone added an expense listing you as payer. Confirm it in Splitr',
     url: `/?group=${cleanGroupId}`,
   };
 }
@@ -332,7 +332,7 @@ export interface ExpenseDisputedPushPayload {
   kind: 'expense_disputed';
   groupId: string;
   title: 'Splitr';
-  body: 'Someone flagged an expense you added — review it in Splitr';
+  body: 'Someone flagged an expense you added. Review it in Splitr';
   tag: string;
   url: string;
 }
@@ -344,7 +344,7 @@ export function buildExpenseDisputedPushPayload(groupId: string): ExpenseDispute
     kind: 'expense_disputed',
     groupId: cleanGroupId,
     title: 'Splitr',
-    body: 'Someone flagged an expense you added — review it in Splitr',
+    body: 'Someone flagged an expense you added. Review it in Splitr',
     tag: `splitr-flag-${cleanGroupId}`,
     url: `/?group=${cleanGroupId}`,
   };
