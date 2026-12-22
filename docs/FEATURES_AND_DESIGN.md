@@ -47,7 +47,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
     where `apiPath` is the path with trailing slashes stripped **plus the raw query string** (`normalizeSignedPath`). The signature is ECDSA P-256 / SHA-256 (IEEE P-1363 encoding); `contract/vectors.json` pins test vectors for both repos.
   - Required headers: `x-person-id`, `x-nonce`, `x-timestamp`, `x-signature`.
   - **Timestamp window:** Requests outside `±5 minutes` (`TIMESTAMP_WINDOW_MS = 5 * 60 * 1000`) are rejected (`401`).
-  - **Read replay guard (`consumeReadNonceIfNeeded`):** `GET` and `HEAD` requests consume `http-read:${personId}:${nonce}` for `TIMESTAMP_WINDOW_MS` via `CoordinationAdapter.consumeNonce` strictly *after* signature verification succeeds, blocking replay of captured read requests inside the clock-skew window. Writes are protected by idempotency records (section 7).
+  - **Read replay guard (`consumeReadNonceIfNeeded`):** `GET` and `HEAD` requests consume `http-read:${personId}:${nonce}` for `TIMESTAMP_WINDOW_MS` via `CoordinationAdapter.consumeNonce` strictly *after* signature verification succeeds, blocking replay of captured read requests inside the clock-skew window. Writes are protected by idempotency records (section 7). Each nonce is recorded in process memory and, when configured, in Redis; if Redis errors the in-memory result is used (replays against this instance are still rejected). Single-instance trade-off: scale out only after making this fail closed.
   - **Group-scoped vs. Account-scoped keys:**
     - `authenticateGroupDevice` verifies against `Balance.publicKeys[]` for `(groupId, personId)`.
     - `authenticateAccountDevice` verifies against `Person.publicKeys[]` and falls back to `Balance.publicKeys[]` entries where `trustedForAccount !== false`.
@@ -214,7 +214,8 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 ### Feature: Zero-Dependency Multi-Instance Coordination (`CoordinationAdapter`)
 - **Why it was created:** In-memory `Map` stores for nonces, rate limits, and WS sockets break once the backend scales across multiple instances (one instance misses WS invalidations or accepts a nonce already used on another instance).
 - **What it does (`src/utils/coordination.ts`, `src/utils/rateLimitStore.ts`):**
-  - `InMemoryCoordinationAdapter` is the only adapter (single instance); a `REDIS_URL` is ignored with a warning. Expired-only pruning above `10,000` entries.
+  - When `REDIS_URL` is unset, `InMemoryCoordinationAdapter` handles single-node operation with expired-only pruning above `10,000` entries.
+  - When `REDIS_URL` is set, `RedisCoordinationAdapter` connects over native Node `net`/`tls` RESP2 sockets (zero npm runtime dependencies) to share `SET ... NX PX` nonces, sliding window counters (used by OTP limits, recovery limits, and Express `createCoordinationRateLimitStore`), and `PUBLISH`/`SUBSCRIBE` WS broadcasts across instances — degrading to local behavior with throttled warning logs for rate limits/fan-out if Redis transiently fails (nonces fall back to the per-instance memory record).
 
 ---
 
@@ -237,8 +238,8 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 
 ### Validated Environment Configuration
 - `src/utils/config.ts` (zod) validates the environment at startup and exits with code 1 listing offending variable **names** (never values). `.env.example` documents every variable; blank values count as unset.
-- Always required: `MONGODB_URI`. With `NODE_ENV=production` also: `CORS_ORIGINS` (explicit, no `*`), `WEBAUTHN_RP_ID` + `WEBAUTHN_ORIGINS`, `RECOVERY_CODE_PEPPER`, `REDIS_URL` (accepted but ignored) or deliberate `ALLOW_SINGLE_INSTANCE=true`, and VAPID keys both-or-neither.
-- Optional: `PORT`, `PUBLIC_URL`, `TRUST_PROXY_HOPS`, `LOG_LEVEL`, `WEBAUTHN_RP_NAME`, `VAPID_SUBJECT`, `WS_AUTH_TIMEOUT_MS`, `WS_MAX_CONNS_PER_IP`, `CLAIM_TOKEN_TTL_DAYS`, `GROUP_INVITE_TTL_DAYS`.
+- Always required: `MONGODB_URI`. With `NODE_ENV=production` also: `CORS_ORIGINS` (explicit, no `*`), `WEBAUTHN_RP_ID` + `WEBAUTHN_ORIGINS`, `RECOVERY_CODE_PEPPER`, `REDIS_URL` (or deliberate `ALLOW_SINGLE_INSTANCE=true`), and VAPID keys both-or-neither.
+- Optional: `PORT`, `PUBLIC_URL`, `TRUST_PROXY_HOPS`, `LOG_LEVEL`, `WEBAUTHN_RP_NAME`, `REDIS_COMMAND_TIMEOUT_MS`, `VAPID_SUBJECT`, `WS_AUTH_TIMEOUT_MS`, `WS_MAX_CONNS_PER_IP`, `CLAIM_TOKEN_TTL_DAYS`, `GROUP_INVITE_TTL_DAYS`.
 - `CORS_ORIGINS` is read per HTTP request and WS upgrade (`isOriginAllowed`, `src/utils/env.ts`). Frontend env: `VITE_API_URL` (full origin or same-origin prefix like `/api`), optional `VITE_WS_URL`, `VITE_LOG_LEVEL`.
 - Probes: `GET /livez` (process up, no DB), `GET /readyz` (Mongo ping), legacy `GET /health`.
 

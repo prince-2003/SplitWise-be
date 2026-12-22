@@ -54,6 +54,26 @@ services:
       retries: 10
       start_period: 15s
 
+  redis:
+    image: redis:7-alpine
+    container_name: splitr-redis
+    restart: unless-stopped
+    init: true
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+    # Password comes from the environment (not argv-visible in compose files); AOF persistence on.
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - splitr_redis_data:/data
+    networks:
+      - splitr-internal
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   backend:
     build:
       context: .
@@ -64,12 +84,13 @@ services:
     depends_on:
       mongo:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       NODE_ENV: production
       PORT: 3000
       MONGODB_URI: mongodb://${MONGO_APP_USER:-splitr_app}:${MONGO_APP_PASSWORD:?Set MONGO_APP_PASSWORD}@mongo:27017/${MONGO_DB:-splitwise}?replicaSet=rs0&authSource=${MONGO_DB:-splitwise}
-      # Coordination (rate limits, nonces, WS fan-out) is in-memory: run exactly one backend instance.
-      ALLOW_SINGLE_INSTANCE: "true"
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379
       # nginx in the frontend container is exactly one proxy hop in front of the API.
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,http://localhost:80,http://localhost:8080}
@@ -114,6 +135,8 @@ services:
 volumes:
   splitr_mongo_data:
     name: splitr_mongo_data
+  splitr_redis_data:
+    name: splitr_redis_data
 
 networks:
   splitr-internal:

@@ -4,7 +4,7 @@ import mongoose from "mongoose";
 import dns from "dns";
 import { createApp } from "@/app";
 import { closeDeviceAuthWs, initDeviceAuthWs } from "@/ws/deviceAuthWs";
-import { closeCoordinationAdapter } from "@/utils/coordination";
+import { closeCoordinationAdapter, logCoordinationStatus } from "@/utils/coordination";
 import { logger, serializeError } from "@/utils/logger";
 import { formatConfigErrors, validateConfig } from "@/utils/config";
 import { flushErrorReporting } from "./instrument";
@@ -87,6 +87,7 @@ mongoose
   .connect(MONGODB_URI)
   .then(() => {
     logger.info("db.mongodb.connected");
+    void logCoordinationStatus();
     server.listen(PORT, () => {
       const publicUrl = process.env.PUBLIC_URL?.trim();
       logger.info("server.listening", {
