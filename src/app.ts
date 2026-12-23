@@ -80,6 +80,8 @@ export function createApp(): Express {
         "x-trace-id",
       ],
       exposedHeaders: ["x-request-id", "x-trace-id"],
+      // Let browsers reuse the preflight answer (Chrome caps this at 2h).
+      maxAge: 7200,
     })
   );
 
