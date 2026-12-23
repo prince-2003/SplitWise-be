@@ -12,6 +12,7 @@ import { getTrustProxyHops, isOriginAllowed } from "@/utils/env";
 import { logger, serializeError } from "@/utils/logger";
 import { createCoordinationRateLimitStore } from "@/utils/rateLimitStore";
 import { errorHandlerMiddleware, requestContextMiddleware } from "@/middleware/requestContext";
+import type { IncomingMessage } from "http";
 
 const HEALTH_PING_TIMEOUT_MS = 2000;
 
@@ -126,7 +127,7 @@ export function createApp(): Express {
   app.use(
     express.json({
       limit: "100kb",
-      verify: (req: any, _res, buf) => {
+      verify: (req: IncomingMessage & { rawBody?: Buffer }, _res, buf) => {
         req.rawBody = buf;
       },
     })

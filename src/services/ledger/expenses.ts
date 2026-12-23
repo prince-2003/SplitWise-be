@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import { EXPENSE_CATEGORIES, EXPENSE_KINDS, EXPENSE_SOURCES, Expense, ExpenseStatus, IExpense, IExpenseDispute, ISplitDetail } from "@/models/expenses";
+import { EXPENSE_CATEGORIES, EXPENSE_KINDS, EXPENSE_SOURCES, Expense, ExpenseStatus, IExpense, IExpenseDispute } from "@/models/expenses";
 import { Group } from "@/models/group";
 import { parseExpenseDate } from "@/utils/dates";
 import { runInTransaction } from "@/utils/db";
@@ -90,7 +90,7 @@ export const addExpenseToGroup = async (
 
   const { newExpense, memberIds, pendingPayerIds } = await runInTransaction(async (session) => {
     const amountPaise = toPaise(amount!);
-    const normalizedSplits = split_details!.map((split: ISplitDetail) => {
+    const normalizedSplits = split_details!.map((split) => {
       const sharePaise = toPaise(split.share);
       return {
         id: split.id,

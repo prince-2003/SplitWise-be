@@ -95,15 +95,26 @@ export function containsSensitiveResponseData(body: unknown): boolean {
 }
 
 /** A completed record whose body must not be replayed (redacted, or a pre-fix record holding secrets). */
-function isUnreplayableRecord(rec: any): boolean {
+/** The stored fields these checks read. */
+type StoredRecord = {
+  statusCode: number;
+  responseRedacted?: boolean;
+  responseBody?: unknown;
+  createdAt?: Date | string;
+  method?: string;
+  path?: string;
+  bodyHash?: string;
+};
+
+function isUnreplayableRecord(rec: StoredRecord | null | undefined): boolean {
   if (!rec) return false;
   if (rec.responseRedacted === true) return true;
   const body = rec.responseBody;
-  if (body && typeof body === 'object' && (body as any).__idempotencyRedacted === true) return true;
+  if (body && typeof body === 'object' && (body as { __idempotencyRedacted?: unknown }).__idempotencyRedacted === true) return true;
   return containsSensitiveResponseData(body);
 }
 
-function isStalePendingLock(rec: any): boolean {
+function isStalePendingLock(rec: StoredRecord | null | undefined): boolean {
   if (!rec || rec.statusCode !== 0 || !rec.createdAt) return false;
   const createdMs = new Date(rec.createdAt).getTime();
   return Number.isFinite(createdMs) && Date.now() - createdMs > STALE_IDEMPOTENCY_LOCK_MS;
@@ -147,9 +158,9 @@ export const enforceIdempotency = async (
     const bodyHash: string =
       meta?.bodyHash ??
       res.locals.idempotencyMeta?.bodyHash ??
-      sha256Hex((req as any).rawBody ?? Buffer.from(''));
+      sha256Hex((req as Request & { rawBody?: Buffer }).rawBody ?? Buffer.from(''));
 
-    const handleExistingIdempotency = (existing: any): boolean => {
+    const handleExistingIdempotency = (existing: StoredRecord): boolean => {
       if (existing.statusCode === 0) {
         authLogger.warn('auth.idempotency.lock_contention', {
           groupId,
@@ -250,8 +261,8 @@ export const enforceIdempotency = async (
 
     try {
       await IdempotencyRecord.create(lockDoc);
-    } catch (err: any) {
-      if (err?.code === 11000) {
+    } catch (err) {
+      if ((err as { code?: number } | null)?.code === 11000) {
         const concurrent = await IdempotencyRecord.findOne({
           key: nonce,
           group: groupId,
@@ -267,8 +278,8 @@ export const enforceIdempotency = async (
         }
         try {
           await IdempotencyRecord.create(lockDoc);
-        } catch (retryErr: any) {
-          if (retryErr?.code === 11000) {
+        } catch (retryErr) {
+          if ((retryErr as { code?: number } | null)?.code === 11000) {
             const retriedConcurrent = await IdempotencyRecord.findOne({
               key: nonce,
               group: groupId,
@@ -322,7 +333,7 @@ export const enforceIdempotency = async (
       }
     };
 
-    const enqueueSave = (statusCode: number, responseBody: any): void => {
+    const enqueueSave = (statusCode: number, responseBody: unknown): void => {
       const run = async (): Promise<boolean> => {
         const ok = await saveIdempotencyResult(
           groupId,
@@ -351,7 +362,7 @@ export const enforceIdempotency = async (
     const originalJson = res.json.bind(res);
     const originalSend = res.send.bind(res);
 
-    res.json = ((body?: any) => {
+    res.json = ((body?: unknown) => {
       if (!responseIntercepted) {
         responseIntercepted = true;
         if (!res.locals.idempotencyPersisted && res.statusCode < 400) {
@@ -361,7 +372,7 @@ export const enforceIdempotency = async (
       return originalJson(body);
     }) as typeof res.json;
 
-    res.send = ((body?: any) => {
+    res.send = ((body?: unknown) => {
       if (!responseIntercepted) {
         responseIntercepted = true;
         if (!res.locals.idempotencyPersisted && res.statusCode < 400) {
@@ -411,7 +422,7 @@ export const saveIdempotencyResult = async (
   personId: string,
   nonce: string | undefined,
   statusCode: number,
-  responseBody: any,
+  responseBody: unknown,
   meta?: { method?: string; path?: string; bodyHash?: string },
   session?: ClientSession
 ): Promise<boolean> => {

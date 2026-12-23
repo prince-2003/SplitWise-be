@@ -8,7 +8,7 @@ export interface CoordinationAdapter {
   consumeNonce(key: string, ttlMs: number): Promise<boolean>;
   incrementWindow(key: string, windowMs: number): Promise<number>;
   publish(channel: string, payload: unknown): Promise<void>;
-  subscribe(channel: string, handler: (payload: any) => void): () => void;
+  subscribe(channel: string, handler: (payload: unknown) => void): () => void;
   close(): Promise<void>;
 }
 
@@ -37,7 +37,7 @@ function evictMapEntries<V>(
 export class InMemoryCoordinationAdapter implements CoordinationAdapter {
   private nonces = new Map<string, number>();
   private counters = new Map<string, { count: number; expiresAt: number }>();
-  private subs = new Map<string, Set<(payload: any) => void>>();
+  private subs = new Map<string, Set<(payload: unknown) => void>>();
 
   constructor(private readonly maxEntries = MAX_MEM_ENTRIES) {}
 
@@ -83,7 +83,7 @@ export class InMemoryCoordinationAdapter implements CoordinationAdapter {
     }
   }
 
-  subscribe(channel: string, handler: (payload: any) => void): () => void {
+  subscribe(channel: string, handler: (payload: unknown) => void): () => void {
     let set = this.subs.get(channel);
     if (!set) {
       set = new Set();
@@ -113,8 +113,11 @@ function encodeRespCommand(args: (string | number)[]): Buffer {
   return Buffer.from(parts.join(''), 'utf8');
 }
 
+/** A decoded RESP reply. */
+export type RespValue = string | number | null | Error | RespValue[];
+
 interface RespParseResult {
-  value: any;
+  value: RespValue;
   nextOffset: number;
 }
 
@@ -140,7 +143,7 @@ function tryParseResp(buf: Buffer, offset = 0): RespParseResult | null {
   if (prefix === '*') {
     const count = Number(header);
     if (count === -1) return { value: null, nextOffset: lineEnd + 2 };
-    const items: any[] = [];
+    const items: RespValue[] = [];
     let cur = lineEnd + 2;
     for (let i = 0; i < count; i++) {
       const child = tryParseResp(buf, cur);
@@ -163,7 +166,7 @@ export function getRedisCommandTimeoutMs(): number {
 }
 
 interface PendingReply {
-  resolve: (v: any) => void;
+  resolve: (v: RespValue) => void;
   reject: (e: Error) => void;
   timer: NodeJS.Timeout | null;
 }
@@ -174,14 +177,14 @@ export class MinimalRedisConnection {
   private pending: PendingReply[] = [];
   private connectPromise: Promise<void> | null = null;
   private closed = false;
-  private onPush?: (msg: any[]) => void;
+  private onPush?: (msg: RespValue[]) => void;
   private onConnect?: () => Promise<void> | void;
   private onClose?: () => void;
   private readonly commandTimeoutMs: number;
 
   constructor(
     private readonly urlStr: string,
-    onPush?: (msg: any[]) => void,
+    onPush?: (msg: RespValue[]) => void,
     onConnect?: () => Promise<void> | void,
     onClose?: () => void,
     options: { commandTimeoutMs?: number } = {}
@@ -298,7 +301,7 @@ export class MinimalRedisConnection {
           this.connectPromise = null;
           settled = true;
           resolve();
-        } catch (err: any) {
+        } catch (err) {
           coordLogger.error('coordination.redis.connect_failed', {
             error: serializeError(err),
           });
@@ -311,7 +314,7 @@ export class MinimalRedisConnection {
     return this.connectPromise;
   }
 
-  rawSend(args: (string | number)[]): Promise<any> {
+  rawSend(args: (string | number)[]): Promise<RespValue> {
     return this.rawSendMany([args])[0];
   }
 
@@ -320,14 +323,14 @@ export class MinimalRedisConnection {
    * interleaved, e.g. inside MULTI/EXEC) and returns one promise per reply. Each reply is
    * bounded by the command timeout; on timeout the whole connection is torn down.
    */
-  rawSendMany(commands: (string | number)[][]): Promise<any>[] {
+  rawSendMany(commands: (string | number)[][]): Promise<RespValue>[] {
     const sock = this.socket;
     if (!sock || sock.destroyed) {
       return commands.map(() => Promise.reject(new Error('Redis socket not connected')));
     }
     const promises = commands.map(
       () =>
-        new Promise<any>((resolve, reject) => {
+        new Promise<RespValue>((resolve, reject) => {
           const waiter: PendingReply = { resolve, reject, timer: null };
           waiter.timer = setTimeout(() => {
             waiter.timer = null;
@@ -344,7 +347,7 @@ export class MinimalRedisConnection {
     return promises;
   }
 
-  async command(args: (string | number)[]): Promise<any> {
+  async command(args: (string | number)[]): Promise<RespValue> {
     await this.ensureConnected();
     return this.rawSend(args);
   }
@@ -389,7 +392,7 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
   private fallback = new InMemoryCoordinationAdapter();
   private cmdClient: MinimalRedisConnection;
   private subClient: MinimalRedisConnection;
-  private subs = new Map<string, Set<(payload: any) => void>>();
+  private subs = new Map<string, Set<(payload: unknown) => void>>();
   private activeSocketSubs = new Set<string>();
   private reconnectTimer: NodeJS.Timeout | null = null;
   private closed = false;
@@ -399,8 +402,9 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
     this.subClient = new MinimalRedisConnection(
       redisUrl,
       (msg) => {
-        const channel = msg[1];
-        const raw = msg[2];
+        // A pub/sub push is [kind, channel, payload], all bulk strings.
+        const channel = msg[1] as string;
+        const raw = msg[2] as string;
         const listeners = this.subs.get(channel);
         if (!listeners) return;
         let parsed: unknown = raw;
@@ -524,7 +528,7 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
     }
   }
 
-  subscribe(channel: string, handler: (payload: any) => void): () => void {
+  subscribe(channel: string, handler: (payload: unknown) => void): () => void {
     let set = this.subs.get(channel);
     const isNewChannel = !set;
     if (!set) {

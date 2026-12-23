@@ -8,7 +8,7 @@ export interface IIdempotencyRecord extends Document {
   path?: string;
   bodyHash?: string;
   statusCode: number;
-  responseBody: any;
+  responseBody: unknown;
   /** True when the response carried secrets and only a redacted marker was stored. */
   responseRedacted?: boolean;
   createdAt: Date;

@@ -11,8 +11,12 @@ export type PersistInTx = (session: ClientSession, body: unknown) => Promise<voi
 
 export const expensesLogger = logger.child({ component: "expenses" });
 
-export type ExpenseMutationInput = Partial<Omit<IExpense, "expenseDate">> & {
+/** Ids may arrive as validated hex strings; mongoose casts them on write. */
+export type ExpenseMutationInput = Partial<Omit<IExpense, "expenseDate" | "paid_by" | "created_by" | "split_details">> & {
   expenseDate?: Date | string | null;
+  paid_by?: Types.ObjectId | string;
+  created_by?: Types.ObjectId | string | null;
+  split_details?: Array<{ id: Types.ObjectId | string; share: number; sharePaise?: number }>;
 };
 
 /** Legacy documents (written before payer confirmation existed) have no status: they are active. */

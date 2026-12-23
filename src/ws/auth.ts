@@ -14,6 +14,7 @@ import { logger } from "@/utils/logger";
 import { recordSignatureFailure, signatureBlockRemainingMs } from "@/utils/signatureFailureLimiter";
 import { AuthedSocket, sendJson } from "./rooms";
 import { TIMESTAMP_WINDOW_MS, WS_SERVER_EVENTS } from "@contract/index";
+import type { KeyEntry } from "@/utils/deviceKeys";
 
 const WS_NONCE_TTL_MS = 10 * 60 * 1000;
 const WS_TIMESTAMP_WINDOW_MS = TIMESTAMP_WINDOW_MS;
@@ -86,10 +87,10 @@ export async function verifyWsDeviceAuth(msg: {
   const hasGroupScope = groupId !== undefined;
   const canonical = `WS:/ws:${tsStr}:${nonce}:${sha256Hex(Buffer.from(""))}`;
   const verifier = new DeviceKeyVerifier(canonical, signature, kid);
-  let groupBalanceEntries: any[] = [];
+  let groupBalanceEntries: KeyEntry[] = [];
   let nonceKey: string;
-  let matchedPersonKeyEntry: any = undefined;
-  let matchedBalanceEntry: any = undefined;
+  let matchedPersonKeyEntry: KeyEntry | undefined = undefined;
+  let matchedBalanceEntry: KeyEntry | undefined = undefined;
 
   if (hasGroupScope) {
     if (!isHexObjectId(groupId)) {
@@ -100,7 +101,7 @@ export async function verifyWsDeviceAuth(msg: {
     if (
       !group ||
       !Array.isArray(group.members) ||
-      !group.members.some((m: any) => m.toString() === personId)
+      !group.members.some((m) => m.toString() === personId)
     ) {
       return null;
     }
@@ -119,7 +120,7 @@ export async function verifyWsDeviceAuth(msg: {
     }
   }
 
-  let matchedEntry: any = matchedPersonKeyEntry ?? matchedBalanceEntry;
+  let matchedEntry = matchedPersonKeyEntry ?? matchedBalanceEntry;
   if (!matchedEntry && hasGroupScope) {
     matchedEntry = verifier.find(groupBalanceEntries);
   }
@@ -157,7 +158,7 @@ export async function verifyWsDeviceAuth(msg: {
       ...(hasGroupScope ? { groupId: String(groupId) } : {}),
       kid: matchedRev.kid || "",
       trustedForAccount: false,
-      revokedRequestId: (matchedRev._id as any).toString(),
+      revokedRequestId: matchedRev._id.toString(),
     };
   }
 

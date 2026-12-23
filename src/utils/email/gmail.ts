@@ -180,9 +180,12 @@ function safeReason(raw: unknown): string {
   return cleaned || 'unknown';
 }
 
-async function readJson(res: Response): Promise<any> {
+/** The fields used from Google's replies. */
+type GoogleReply = { access_token?: string; expires_in?: number; id?: string; error?: string | { status?: string; message?: string } } | null;
+
+async function readJson(res: Response): Promise<GoogleReply> {
   try {
-    return await res.json();
+    return (await res.json()) as GoogleReply;
   } catch {
     return null;
   }
@@ -258,7 +261,7 @@ export async function sendGmailMessage(
     }
     const body = await readJson(res);
     if (!res.ok) {
-      throw new EmailSendError('send', res.status, safeReason(body?.error?.status ?? body?.error));
+      throw new EmailSendError('send', res.status, safeReason((body?.error as { status?: string } | undefined)?.status ?? body?.error));
     }
     return { id: typeof body?.id === 'string' ? body.id : null };
   }

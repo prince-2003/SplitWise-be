@@ -6,15 +6,18 @@ const dbLogger = logger.child({ component: "db" });
 const MAX_TRANSACTION_ATTEMPTS = 4;
 const MAX_COMMIT_ATTEMPTS = 4;
 
-const hasLabel = (error: any, label: string): boolean =>
-  Boolean(error?.hasErrorLabel?.(label) || error?.errorLabels?.includes?.(label));
+/** The parts of a MongoDB error these checks read. */
+type TxError = { hasErrorLabel?: (label: string) => boolean; errorLabels?: string[]; message?: string } | null | undefined;
+
+const hasLabel = (error: unknown, label: string): boolean =>
+  Boolean((error as TxError)?.hasErrorLabel?.(label) || (error as TxError)?.errorLabels?.includes?.(label));
 
 /** Whole-transaction retry is safe: the transaction is known NOT to have committed. */
-const isTransientTransactionError = (error: any): boolean =>
-  hasLabel(error, "TransientTransactionError") || /Write conflict/i.test(error?.message || "");
+const isTransientTransactionError = (error: unknown): boolean =>
+  hasLabel(error, "TransientTransactionError") || /Write conflict/i.test((error as TxError)?.message || "");
 
 /** The commit outcome is unknown (it may have succeeded): only the commit may be retried. */
-const isUnknownCommitResult = (error: any): boolean =>
+const isUnknownCommitResult = (error: unknown): boolean =>
   hasLabel(error, "UnknownTransactionCommitResult");
 
 const backoff = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -32,7 +35,7 @@ const commitWithRetry = async (session: mongoose.ClientSession): Promise<void> =
         dbLogger.info("db.transaction.commit_succeeded_after_retry", { commitAttempt });
       }
       return;
-    } catch (error: any) {
+    } catch (error) {
       if (isUnknownCommitResult(error) && commitAttempt < MAX_COMMIT_ATTEMPTS) {
         dbLogger.warn("db.transaction.commit_retry", {
           commitAttempt,
@@ -68,7 +71,7 @@ export const runInTransaction = async <T>(
         dbLogger.info("db.transaction.committed_after_retry", { attempt });
       }
       return result;
-    } catch (error: any) {
+    } catch (error) {
       const unknownCommit = commitStarted && isUnknownCommitResult(error);
       // Never abort after an unknown commit outcome: the transaction may already be durable.
       if (!unknownCommit && session.inTransaction()) {

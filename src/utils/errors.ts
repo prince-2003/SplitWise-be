@@ -3,9 +3,9 @@ import { logger, redactLogText, serializeError } from '@/utils/logger';
 
 export class AppError extends Error {
   statusCode: number;
-  details?: Record<string, any>;
+  details?: Record<string, unknown>;
 
-  constructor(message: string, statusCode: number, details?: Record<string, any>) {
+  constructor(message: string, statusCode: number, details?: Record<string, unknown>) {
     super(message);
     this.name = new.target.name;
     this.statusCode = statusCode;
@@ -15,37 +15,37 @@ export class AppError extends Error {
 }
 
 export class BadRequestError extends AppError {
-  constructor(message: string, details?: Record<string, any>) {
+  constructor(message: string, details?: Record<string, unknown>) {
     super(message, 400, details);
   }
 }
 
 export class UnauthorizedError extends AppError {
-  constructor(message: string, details?: Record<string, any>) {
+  constructor(message: string, details?: Record<string, unknown>) {
     super(message, 401, details);
   }
 }
 
 export class ForbiddenError extends AppError {
-  constructor(message: string, details?: Record<string, any>) {
+  constructor(message: string, details?: Record<string, unknown>) {
     super(message, 403, details);
   }
 }
 
 export class NotFoundError extends AppError {
-  constructor(message: string, details?: Record<string, any>) {
+  constructor(message: string, details?: Record<string, unknown>) {
     super(message, 404, details);
   }
 }
 
 export class ConflictError extends AppError {
-  constructor(message: string, details?: Record<string, any>) {
+  constructor(message: string, details?: Record<string, unknown>) {
     super(message, 409, details);
   }
 }
 
 export class TooManyRequestsError extends AppError {
-  constructor(message: string, details?: Record<string, any>) {
+  constructor(message: string, details?: Record<string, unknown>) {
     super(message, 429, details);
   }
 }
@@ -66,7 +66,7 @@ export const sendErrorResponse = (res: Response, error: unknown): Response => {
       ...(error.details || {}),
     });
   }
-  const anyErr = error as any;
+  const anyErr = error as { name?: string; type?: string; status?: number; statusCode?: number; message?: string };
   if (
     anyErr &&
     (anyErr.name === 'PayloadTooLargeError' ||

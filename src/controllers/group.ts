@@ -276,9 +276,10 @@ export const inviteMemberHandler = async (req: Request, res: Response) => {
     const body = await inviteMember(groupId, personId, verifiedPersonId);
     await persistIdempotency(groupId, verifiedPersonId, res, 200, body);
     return res.status(200).json(body);
-  } catch (error: any) {
-    if (error?.details?.retryAfterSeconds) {
-      res.setHeader('Retry-After', String(error.details.retryAfterSeconds));
+  } catch (error) {
+    const retry = (error as { details?: { retryAfterSeconds?: unknown } } | null)?.details?.retryAfterSeconds;
+    if (retry) {
+      res.setHeader('Retry-After', String(retry));
     }
     return sendErrorResponse(res, error);
   }

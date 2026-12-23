@@ -17,9 +17,10 @@ export const requestEmailCodeHandler = async (req: Request, res: Response) => {
       ip: req.ip,
     });
     return res.status(202).json(result);
-  } catch (error: any) {
-    if (error?.details?.retryAfterSeconds) {
-      res.setHeader('Retry-After', String(error.details.retryAfterSeconds));
+  } catch (error) {
+    const retry = (error as { details?: { retryAfterSeconds?: unknown } } | null)?.details?.retryAfterSeconds;
+    if (retry) {
+      res.setHeader('Retry-After', String(retry));
     }
     return sendErrorResponse(res, error);
   }
@@ -35,9 +36,10 @@ export const verifyEmailCodeHandler = async (req: Request, res: Response) => {
       ip: req.ip,
     });
     return res.status(200).json(result);
-  } catch (error: any) {
-    if (error?.details?.retryAfterSeconds) {
-      res.setHeader('Retry-After', String(error.details.retryAfterSeconds));
+  } catch (error) {
+    const retry = (error as { details?: { retryAfterSeconds?: unknown } } | null)?.details?.retryAfterSeconds;
+    if (retry) {
+      res.setHeader('Retry-After', String(retry));
     }
     return sendErrorResponse(res, error);
   }

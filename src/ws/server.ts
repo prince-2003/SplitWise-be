@@ -84,7 +84,8 @@ export function initDeviceAuthWs(
 
   const unsubscribeBroadcast = getCoordinationAdapter().subscribe(
     WS_BROADCAST_CHANNEL,
-    dispatchBroadcastEvent
+    // Only our own instances publish on this channel.
+    dispatchBroadcastEvent as (payload: unknown) => void
   );
 
   const wss = new WebSocketServer({
@@ -204,7 +205,8 @@ export function initDeviceAuthWs(
           );
           bucketLastRefill = now;
 
-          let msg: any;
+          // Client-supplied JSON: every field is still checked before use.
+          let msg: { type?: string; personId?: string; groupId?: string; requestId?: string; pollToken?: unknown } | null;
           try {
             msg = JSON.parse(raw.toString());
           } catch (err) {

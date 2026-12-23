@@ -54,7 +54,7 @@ export const createPersonHandler = async (req: Request, res: Response) => {
     const keyRegistered = Boolean(
       reqKid &&
         Array.isArray(newPerson.publicKeys) &&
-        newPerson.publicKeys.some((k: any) => k?.kid === reqKid)
+        newPerson.publicKeys.some((k) => k?.kid === reqKid)
     );
     if (!keyRegistered) {
       // New email, existing account, or keyless request: one identical answer, never the stored
@@ -80,8 +80,8 @@ export const createPersonHandler = async (req: Request, res: Response) => {
       keyRegistered,
       emailVerified: Boolean(newPerson.emailVerifiedAt),
     });
-  } catch (error: any) {
-    if (error?.name === 'ValidationError') {
+  } catch (error) {
+    if ((error as { name?: string } | null)?.name === 'ValidationError') {
       return res.status(400).json({ message: 'Invalid input.' });
     }
     return sendErrorResponse(res, error);
@@ -103,8 +103,8 @@ export const resolveContactHandler = async (req: Request, res: Response) => {
     const body = { _id: person._id, name, email };
     await persistIdempotency(null, verifiedPersonId, res, 200, body);
     return res.status(200).json(body);
-  } catch (error: any) {
-    if (error?.name === 'ValidationError') {
+  } catch (error) {
+    if ((error as { name?: string } | null)?.name === 'ValidationError') {
       return res.status(400).json({ message: 'Invalid input.' });
     }
     return sendErrorResponse(res, error);

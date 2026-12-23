@@ -31,9 +31,9 @@ export async function backfillPaise(options?: {
   let settlementsUpdated = 0;
 
   // 1. Expenses
-  let lastExpenseId: any = null;
+  let lastExpenseId: mongoose.Types.ObjectId | null = null;
   while (true) {
-    const filter: Record<string, any> = { amountPaise: { $exists: false } };
+    const filter: Record<string, unknown> = { amountPaise: { $exists: false } };
     if (lastExpenseId) {
       filter._id = { $gt: lastExpenseId };
     }
@@ -44,10 +44,10 @@ export async function backfillPaise(options?: {
     if (!docs || docs.length === 0) break;
     lastExpenseId = docs[docs.length - 1]._id;
 
-    const ops = docs.map((doc: any) => {
+    const ops = docs.map((doc) => {
       const amountPaise = toPaise(doc.amount ?? 0);
       const splitDetails = Array.isArray(doc.split_details)
-        ? doc.split_details.map((s: any) => ({
+        ? doc.split_details.map((s) => ({
             ...s,
             sharePaise:
               typeof s.sharePaise === 'number' && Number.isInteger(s.sharePaise)
@@ -76,9 +76,9 @@ export async function backfillPaise(options?: {
   }
 
   // 2. Balances
-  let lastBalanceId: any = null;
+  let lastBalanceId: mongoose.Types.ObjectId | null = null;
   while (true) {
-    const filter: Record<string, any> = { amountPaise: { $exists: false } };
+    const filter: Record<string, unknown> = { amountPaise: { $exists: false } };
     if (lastBalanceId) {
       filter._id = { $gt: lastBalanceId };
     }
@@ -89,7 +89,7 @@ export async function backfillPaise(options?: {
     if (!docs || docs.length === 0) break;
     lastBalanceId = docs[docs.length - 1]._id;
 
-    const ops = docs.map((doc: any) => ({
+    const ops = docs.map((doc) => ({
       updateOne: {
         filter: { _id: doc._id, amountPaise: { $exists: false } },
         update: { $set: { amountPaise: toPaise(doc.amount ?? 0) } },
@@ -104,9 +104,9 @@ export async function backfillPaise(options?: {
   }
 
   // 3. Settlements
-  let lastSettlementId: any = null;
+  let lastSettlementId: mongoose.Types.ObjectId | null = null;
   while (true) {
-    const filter: Record<string, any> = { amountPaise: { $exists: false } };
+    const filter: Record<string, unknown> = { amountPaise: { $exists: false } };
     if (lastSettlementId) {
       filter._id = { $gt: lastSettlementId };
     }
@@ -117,7 +117,7 @@ export async function backfillPaise(options?: {
     if (!docs || docs.length === 0) break;
     lastSettlementId = docs[docs.length - 1]._id;
 
-    const ops = docs.map((doc: any) => ({
+    const ops = docs.map((doc) => ({
       updateOne: {
         filter: { _id: doc._id, amountPaise: { $exists: false } },
         update: { $set: { amountPaise: toPaise(doc.amount ?? 0) } },

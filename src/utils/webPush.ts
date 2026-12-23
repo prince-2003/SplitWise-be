@@ -7,6 +7,10 @@ import webpush, { type Urgency } from 'web-push';
 import { Person } from '@/models/user';
 import { getCoordinationAdapter } from '@/utils/coordination';
 import { logger, serializeError } from '@/utils/logger';
+import type { LookupFunction } from 'net';
+
+/** `dns.lookup` callback; Node calls it in either shape. */
+type LookupDone = (err: null, address: unknown, family?: number) => void;
 
 const pushLogger = logger.child({ component: 'webPush' });
 
@@ -232,14 +236,14 @@ export const webPushTransport = {
           headers: { ...requestInit.headers, 'Content-Length': String(body.length) },
           agent: false,
           signal,
-          lookup: ((_host: string, opts: any, cb: any) => {
+          lookup: ((_host: string, opts: { all?: boolean } | LookupDone, cb: LookupDone) => {
             const done = typeof opts === 'function' ? opts : cb;
             if (opts && typeof opts === 'object' && opts.all) {
               done(null, [{ address, family }]);
             } else {
               done(null, address, family);
             }
-          }) as any,
+          }) as unknown as LookupFunction,
         },
         (res) => {
           const status = res.statusCode ?? 0;
@@ -605,9 +609,9 @@ async function deliverPush(
   let subs = Array.isArray(person?.pushSubscriptions) ? person.pushSubscriptions : [];
   if (opts.onlyTrustedDevices) {
     const trustedKids = new Set(
-      (Array.isArray(person?.publicKeys) ? person.publicKeys : []).map((k: any) => k?.kid)
+      (Array.isArray(person?.publicKeys) ? person.publicKeys : []).map((k) => k?.kid)
     );
-    subs = subs.filter((s: any) => !s?.kid || trustedKids.has(s.kid));
+    subs = subs.filter((s) => !s?.kid || trustedKids.has(s.kid));
   }
   if (subs.length === 0) {
     return { enabled: true, sent: 0, pruned: 0 };

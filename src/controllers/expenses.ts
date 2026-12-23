@@ -35,7 +35,7 @@ export const addExpenseHandler = async (req: Request, res: Response) => {
     const { description, amount, paid_by, split_details, category, kind, source, expenseDate, notes } = req.body;
     const verifiedPersonId: string = res.locals.verifiedPersonId;
 
-    const transformedSplitDetails = split_details.map((split: any) => ({
+    const transformedSplitDetails = split_details.map((split: { id: string; share: number }) => ({
       id: split.id,
       share: split.share,
     }));
@@ -43,8 +43,8 @@ export const addExpenseHandler = async (req: Request, res: Response) => {
     const expenseData = {
       description,
       amount,
-      paid_by: (paid_by ?? verifiedPersonId) as any,
-      created_by: verifiedPersonId as any,
+      paid_by: (paid_by ?? verifiedPersonId) as string,
+      created_by: verifiedPersonId,
       split_details: transformedSplitDetails,
       category,
       kind,

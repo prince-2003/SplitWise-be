@@ -64,7 +64,7 @@ export const verifyInviteSecret = async (
       return;
     }
 
-    const { groupSecret: _stripped, ...sanitizedGroup } = group as Record<string, any>;
+    const { groupSecret: _stripped, ...sanitizedGroup } = group as typeof group & { groupSecret?: string };
     res.locals.group = sanitizedGroup;
     res.locals.inviteSecretVerified = true;
     next();
@@ -113,7 +113,7 @@ export const requireGroupMember = async (
 
     const isMember =
       Array.isArray(group.members) &&
-      group.members.some((m: any) => m.toString() === personId);
+      group.members.some((m: { toString(): string }) => m.toString() === personId);
     if (!isMember) {
       authLogger.warn('auth.group_member.forbidden', {
         groupId: String(group._id ?? req.params.groupId ?? ''),

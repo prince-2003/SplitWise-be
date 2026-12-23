@@ -25,6 +25,7 @@ import {
   buildCanonicalRequest,
   normalizeSignedPath,
 } from '@contract/index';
+import type { KeyEntry } from '@/utils/deviceKeys';
 
 export const TIMESTAMP_WINDOW_MS = CONTRACT_TIMESTAMP_WINDOW_MS;
 
@@ -122,7 +123,7 @@ export function parseDeviceHeaders(req: Request, res: Response): ParsedDeviceHea
 
   const method = req.method.toUpperCase();
   const apiPath = buildSignedApiPath(req);
-  const rawBody: Buffer = (req as any).rawBody ?? Buffer.from('');
+  const rawBody: Buffer = (req as Request & { rawBody?: Buffer }).rawBody ?? Buffer.from('');
   const bodyHash = sha256Hex(rawBody);
   const canonical = buildCanonicalRequest({ method, apiPath, timestamp, nonce, bodyHash });
 
@@ -156,7 +157,7 @@ export async function consumeReadNonceIfNeeded(
 export function applyVerifiedDeviceLocals(
   res: Response,
   parsed: ParsedDeviceHeaders,
-  matchedEntry: any,
+  matchedEntry: KeyEntry,
   scope: 'group' | 'account',
   trustedForAccount: boolean,
   groupId?: string
@@ -222,7 +223,7 @@ const groupDeviceAuth = (preloadGroup: boolean) => async (
         ? Group.findById(groupId).lean().then((g) => g, () => undefined)
         : undefined,
     ]);
-    const rawEntries: any[] = Array.isArray(balance?.publicKeys) ? balance.publicKeys : [];
+    const rawEntries: KeyEntry[] = Array.isArray(balance?.publicKeys) ? balance.publicKeys : [];
 
     if (!balance || rawEntries.length === 0) {
       authLogger.warn('auth.group_device.no_keys_registered', {
@@ -286,7 +287,7 @@ export const authenticateAccountDevice = async (
     if (!parsed) return;
 
     const person = await Person.findById(parsed.personId).select('publicKeys').lean();
-    const personEntries: any[] = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
+    const personEntries: KeyEntry[] = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
 
     const verifier = new DeviceKeyVerifier(parsed.canonical, parsed.signature, parsed.keyId);
     // Person keys first (they are always account-trusted), then Balance keys.

@@ -243,7 +243,23 @@ export function deliverQueryInvalidationLocal(
   return sent;
 }
 
-export function dispatchBroadcastEvent(event: any): void {
+/** What instances publish to each other; each payload matches its local delivery function. */
+export type BroadcastEvent =
+  | { kind: "approval_pending"; personId: string; reqItem: Parameters<typeof deliverNewApprovalRequestLocal>[1] }
+  | { kind: "approval_resolved"; requestId: string; payload: Parameters<typeof deliverApprovalResolvedLocal>[1] }
+  | { kind: "device_revoked"; personId: string; kid: string; requestId?: string }
+  | { kind: "group_kicked"; personId: string; groupId: string }
+  | { kind: "account_deleted"; personId: string }
+  | { kind: "member_recovery_issued"; personId: string; event: Parameters<typeof deliverMemberRecoveryIssuedLocal>[1] }
+  | {
+      kind: "query_invalidate";
+      personIds: string[];
+      keys: Parameters<typeof deliverQueryInvalidationLocal>[1];
+      actor?: Parameters<typeof deliverQueryInvalidationLocal>[2];
+      trustedOnly?: boolean;
+    };
+
+export function dispatchBroadcastEvent(event: BroadcastEvent): void {
   if (!event || typeof event !== "object") return;
   if (event.kind === "approval_pending") {
     deliverNewApprovalRequestLocal(event.personId, event.reqItem);
