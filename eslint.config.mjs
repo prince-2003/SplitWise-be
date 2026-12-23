@@ -9,7 +9,7 @@ export default tseslint.config(
   {
     languageOptions: { globals: { ...globals.node } },
     rules: {
-      // Ratchet: existing anys are warned about, not fixed. See `npm run lint:anys`.
+      // Ratchet: remaining anys warn, and `npm run lint` caps the warning count so it only goes down.
       '@typescript-eslint/no-explicit-any': 'warn',
       '@typescript-eslint/no-unused-vars': [
         'error',
@@ -23,9 +23,16 @@ export default tseslint.config(
     files: ['scripts/**', 'tests/**'],
     rules: {
       'no-console': 'off',
+      // Tests stand in for database objects; typing those fakes costs more than it catches.
+      '@typescript-eslint/no-explicit-any': 'off',
       // Tests re-require modules after mocking and alias `this` inside in-memory model stubs.
       '@typescript-eslint/no-require-imports': 'off',
       '@typescript-eslint/no-this-alias': 'off',
     },
+  },
+  {
+    // Folders already cleaned of `any` stay clean.
+    files: ['src/services/ledger/**'],
+    rules: { '@typescript-eslint/no-explicit-any': 'error' },
   }
 );
