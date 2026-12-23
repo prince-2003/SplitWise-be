@@ -42,6 +42,8 @@ import {
   personHasAccountCredentials,
 } from "./shared";
 import { signInWithEmailProof } from "@/services/user";
+import type { Jwk } from "@/utils/crypto";
+import type { MemberDoc } from "./shared";
 
 const DELETED_EMAIL_REJECTION = "This email cannot be used.";
 
@@ -51,7 +53,7 @@ const DELETED_EMAIL_REJECTION = "This email cannot be used.";
  * membership and no device-auth request, i.e. nobody is using this email yet.
  */
 const isPristinePerson = async (
-  person: Pick<IPerson, "publicKeys" | "passkeys" | "recoveryCodes"> & { _id?: any },
+  person: Pick<IPerson, "publicKeys" | "passkeys" | "recoveryCodes"> & { _id?: mongoose.Types.ObjectId },
   session?: mongoose.ClientSession
 ): Promise<boolean> => {
   const hasAny = (v: unknown) => Array.isArray(v) && v.length > 0;
@@ -86,14 +88,14 @@ export const JOIN_ACCOUNT_MISMATCH_CODE = "JOIN_ACCOUNT_MISMATCH";
  *                  caller has not proven to be them; letting them in would impersonate that person.
  */
 const classifyJoiner = async (
-  person: Pick<IPerson, "publicKeys" | "passkeys" | "recoveryCodes"> & { _id?: any },
+  person: Pick<IPerson, "publicKeys" | "passkeys" | "recoveryCodes"> & { _id?: mongoose.Types.ObjectId },
   kid: string,
   signedByOwner: boolean,
   session?: mongoose.ClientSession
 ): Promise<"trusted" | "group_only" | "refused"> => {
   if (signedByOwner) return "trusted";
   const personKeys = Array.isArray(person.publicKeys) ? person.publicKeys : [];
-  if (personKeys.some((k: any) => k?.kid === kid)) return "trusted";
+  if (personKeys.some((k) => k?.kid === kid)) return "trusted";
   return (await isPristinePerson(person, session)) ? "group_only" : "refused";
 };
 
@@ -107,7 +109,7 @@ export const addMember = async (
   }
 
   const preGroup = await Group.findById(groupId)
-    .populate("members", "name email")
+    .populate<{ members: MemberDoc[] }>("members", "name email")
     .lean();
   if (!preGroup) {
     throw new NotFoundError("Group not found.");
@@ -120,7 +122,7 @@ export const addMember = async (
   if (
     inputEmail &&
     preGroup.members.some(
-      (m: any) => m.email?.trim().toLowerCase() === inputEmail
+      (m) => m.email?.trim().toLowerCase() === inputEmail
     )
   ) {
     throw new ConflictError("Person is already a member of this group.");
@@ -130,7 +132,7 @@ export const addMember = async (
   if (
     inputName &&
     preGroup.members.some(
-      (m: any) => m.name?.trim().toLowerCase() === inputName
+      (m) => m.name?.trim().toLowerCase() === inputName
     )
   ) {
     throw new ConflictError(
@@ -145,7 +147,7 @@ export const addMember = async (
   const { updatedGroup, claimToken, claimTokenExpiresAt, memberIds, convertedFromDirect } = await runInTransaction(
     async (session) => {
       const existingGroup = await Group.findById(groupId)
-        .populate("members", "name email")
+        .populate<{ members: MemberDoc[] }>("members", "name email")
         .session(session)
         .lean();
       if (!existingGroup) {
@@ -156,7 +158,7 @@ export const addMember = async (
       }
 
       const alreadyMember = existingGroup.members.some(
-        (m: any) => m._id.toString() === personIdStr
+        (m) => m._id.toString() === personIdStr
       );
       if (alreadyMember) {
         throw new ConflictError("Person is already a member of this group.");
@@ -167,7 +169,7 @@ export const addMember = async (
 
       const targetName = (person.name || memberDetails.name).trim().toLowerCase();
       const duplicateName = existingGroup.members.some(
-        (m: any) => m.name?.trim().toLowerCase() === targetName
+        (m) => m.name?.trim().toLowerCase() === targetName
       );
       if (duplicateName) {
         throw new ConflictError(
@@ -178,7 +180,7 @@ export const addMember = async (
       // Adding anyone to a 1:1 ledger converts it into a normal group (history is kept).
       const conversion = existingGroup.directPairKey
         ? buildDirectConversionUpdate(
-            existingGroup as any,
+            existingGroup,
             person.name || memberDetails.name,
             actor?.personId
           )
@@ -188,7 +190,7 @@ export const addMember = async (
         groupId,
         { $addToSet: { members: person._id }, ...(conversion ?? {}) },
         { returnDocument: 'after', session }
-      ).populate("members", "name upiId email");
+      ).populate<{ members: MemberDoc[] }>("members", "name upiId email");
 
       const issued = await issueOneTimeClaimTokenWithExpiry(
         personIdStr,
@@ -198,7 +200,7 @@ export const addMember = async (
       );
 
       const ids = [
-        ...(nextGroup?.members || []).map((m: any) => (m?._id ?? m).toString()),
+        ...(nextGroup?.members || []).map((m) => (m?._id ?? m).toString()),
         personIdStr,
       ];
 
@@ -238,7 +240,7 @@ export const joinGroup = async (
   input: {
     name: string;
     email: string;
-    publicKeyJwk: Record<string, any>;
+    publicKeyJwk: Jwk;
     deviceLabel?: string;
   },
   /** Set when the request was signed by a trusted account device (optionalTrustedAccountDevice). */
@@ -266,7 +268,7 @@ export const joinGroup = async (
   }
 
   const preGroup = await Group.findById(groupId)
-    .populate("members", "name email")
+    .populate<{ members: MemberDoc[] }>("members", "name email")
     .lean();
   if (!preGroup) {
     throw new NotFoundError("Group not found.");
@@ -278,7 +280,7 @@ export const joinGroup = async (
   const normalizedEmail = input.email.trim().toLowerCase();
   if (
     preGroup.members.some(
-      (m: any) => m.email?.trim().toLowerCase() === normalizedEmail
+      (m) => m.email?.trim().toLowerCase() === normalizedEmail
     )
   ) {
     throw new ConflictError("Person is already a member of this group.");
@@ -287,7 +289,7 @@ export const joinGroup = async (
   const inputNameLower = input.name.trim().toLowerCase();
   if (
     preGroup.members.some(
-      (m: any) => m.name?.trim().toLowerCase() === inputNameLower
+      (m) => m.name?.trim().toLowerCase() === inputNameLower
     )
   ) {
     throw new ConflictError(
@@ -314,7 +316,7 @@ export const joinGroup = async (
     await runInTransaction(
     async (session) => {
       const existingGroup = await Group.findById(groupId)
-        .populate("members", "name email")
+        .populate<{ members: MemberDoc[] }>("members", "name email")
         .session(session)
         .lean();
       if (!existingGroup) {
@@ -324,7 +326,7 @@ export const joinGroup = async (
         throw new BadRequestError("This group is archived.");
       }
 
-      if (existingGroup.members.some((m: any) => m._id.toString() === personIdStr)) {
+      if (existingGroup.members.some((m) => m._id.toString() === personIdStr)) {
         throw new ConflictError("Person is already a member of this group.");
       }
       if (existingGroup.members.length >= MAX_GROUP_MEMBERS) {
@@ -334,7 +336,7 @@ export const joinGroup = async (
       const resolvedNameLower = (person.name || input.name).trim().toLowerCase();
       if (
         existingGroup.members.some(
-          (m: any) => m.name?.trim().toLowerCase() === resolvedNameLower
+          (m) => m.name?.trim().toLowerCase() === resolvedNameLower
         )
       ) {
         throw new ConflictError(
@@ -362,7 +364,7 @@ export const joinGroup = async (
       });
 
       const conversion = existingGroup.directPairKey
-        ? buildDirectConversionUpdate(existingGroup as any, person.name || input.name, null)
+        ? buildDirectConversionUpdate(existingGroup, person.name || input.name, null)
         : null;
 
       const nextGroup = await Group.findByIdAndUpdate(
@@ -371,7 +373,7 @@ export const joinGroup = async (
         { returnDocument: 'after', session }
       )
         .select("-groupSecret")
-        .populate("members", "name upiId email")
+        .populate<{ members: MemberDoc[] }>("members", "name upiId email")
         .lean();
 
       const existingBalance = await Balance.findOne({
@@ -385,7 +387,7 @@ export const joinGroup = async (
         const keys = Array.isArray(existingBalance.publicKeys)
           ? [...existingBalance.publicKeys]
           : [];
-        const idx = keys.findIndex((k: any) => k?.kid === kid);
+        const idx = keys.findIndex((k) => k?.kid === kid);
         if (idx >= 0) {
           keys[idx] = {
             ...keys[idx],
@@ -419,7 +421,7 @@ export const joinGroup = async (
       }
 
       const ids = [
-        ...((nextGroup?.members as any[]) || []).map((m: any) =>
+        ...((nextGroup?.members) || []).map((m) =>
           (m?._id ?? m).toString()
         ),
         personIdStr,
@@ -538,7 +540,7 @@ export type ClaimResult = {
 export const claimMemberToken = async (
   groupId: string,
   claimToken: string,
-  publicKeyJwk: Record<string, any>,
+  publicKeyJwk: Jwk,
   deviceLabel?: string,
   opts: {
     signer?: { personId: string; kid: string };
@@ -575,7 +577,7 @@ export const claimMemberToken = async (
     // (a) The invitee's own signed-in, verified device: bind it to this seat.
     const balance = await Balance.findOne({ _id: seat._id }).select("publicKeys").lean();
     const keys = (Array.isArray(balance?.publicKeys) ? balance!.publicKeys : []).filter(
-      (k: any) => k?.kid !== kid
+      (k) => k?.kid !== kid
     );
     keys.push(buildDeviceEntry(safeJwk, { kid, label, trustedForAccount: true }));
     while (keys.length > MAX_DEVICES) keys.shift();
@@ -587,7 +589,7 @@ export const claimMemberToken = async (
     if (!claimed) throw new ForbiddenError(INVALID_CLAIM_MESSAGE);
     const group = await Group.findById(groupId).select("+groupSecret").lean();
     emitGroupAndMembersInvalidation(
-      ((group?.members as any[]) || []).map((m: any) => String(m)),
+      ((group?.members) || []).map((m) => String(m)),
       groupId,
       [["group", groupId, "devices"]],
       { personId: personIdStr, kid }
@@ -680,14 +682,14 @@ export const closePendingLedgerItemsForDeparture = async (
     .select("_id paid_by created_by pendingPayerIds split_details")
     .session(session)
     .lean();
-  const refersTo = (v: unknown) => v != null && String((v as any)?._id ?? v) === personId;
-  const affectedIds = (pendingExpenses as any[])
+  const refersTo = (v: unknown) => v != null && String((v as { _id?: unknown })?._id ?? v) === personId;
+  const affectedIds = pendingExpenses
     .filter(
       (e) =>
         refersTo(e.paid_by) ||
         refersTo(e.created_by) ||
         (Array.isArray(e.pendingPayerIds) && e.pendingPayerIds.some(refersTo)) ||
-        (Array.isArray(e.split_details) && e.split_details.some((s: any) => refersTo(s?.id)))
+        (Array.isArray(e.split_details) && e.split_details.some((s) => refersTo(s?.id)))
     )
     .map((e) => e._id);
   if (affectedIds.length > 0) {

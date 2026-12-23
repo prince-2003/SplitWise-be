@@ -24,6 +24,9 @@ import {
 } from "@/ws/deviceAuthWs";
 import { groupLogger } from "./shared";
 import { UNTRUSTED_REVOKE_TRUSTED_MESSAGE } from '@contract/index';
+import type { Jwk } from "@/utils/crypto";
+import type { KeyEntry } from "@/utils/deviceKeys";
+import type { MemberDoc } from "./shared";
 
 async function isKidActiveInOtherGroups(
   personId: string,
@@ -38,8 +41,8 @@ async function isKidActiveInOtherGroups(
   if (session) query.session(session);
   const otherBalances = await query.lean();
   return otherBalances.some((b) => {
-    const entries: any[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
-    return entries.some((e: any) => matchesKid(kid, e?.jwk || e, e?.kid));
+    const entries: KeyEntry[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
+    return entries.some((e) => matchesKid(kid, e?.jwk || e, e?.kid));
   });
 }
 
@@ -77,7 +80,7 @@ export const createDeviceLinkToken = async (
 export const completeDeviceLink = async (
   groupId: string,
   linkToken: string,
-  publicKeyJwk: Record<string, any>,
+  publicKeyJwk: Jwk,
   deviceLabel?: string
 ): Promise<{
   personId: string;
@@ -106,7 +109,7 @@ export const completeDeviceLink = async (
           },
         },
         { new: false, session }
-      ).populate("person", "name email");
+      ).populate<{ person: MemberDoc & { name: string; email: string } }>("person", "name email");
 
       if (!balance) {
         throw new ForbiddenError("Invalid or expired device link token.");
@@ -116,8 +119,8 @@ export const completeDeviceLink = async (
       const existingKeys = Array.isArray(balance.publicKeys)
         ? [...balance.publicKeys]
         : [];
-      const existingIdx = existingKeys.findIndex((k: any) => k.kid === kid);
-      const evictedDevices: { kid: string; jwk: Record<string, any> }[] = [];
+      const existingIdx = existingKeys.findIndex((k) => k.kid === kid);
+      const evictedDevices: { kid: string; jwk: Jwk }[] = [];
 
       if (existingIdx >= 0) {
         existingKeys[existingIdx] = {
@@ -154,7 +157,7 @@ export const completeDeviceLink = async (
         { session }
       );
 
-      const pDoc = balance.person as any;
+      const pDoc = balance.person;
       const pIdStr = pDoc._id.toString();
 
       if (trusted) {
@@ -231,7 +234,7 @@ export const listMyDevices = async (groupId: string, personId: string) => {
   const balance = await Balance.findOne({ group: groupId, person: personId }).lean();
   if (!balance) throw new NotFoundError("Member balance record not found.");
 
-  const entries: any[] = Array.isArray(balance.publicKeys)
+  const entries: KeyEntry[] = Array.isArray(balance.publicKeys)
     ? balance.publicKeys
     : [];
 
@@ -254,9 +257,9 @@ async function isKidAccountTrusted(
 ): Promise<boolean> {
   const query = Person.findById(personId).select("publicKeys");
   if (session) query.session(session);
-  const person: any = await query.lean();
-  const keys: any[] = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
-  return keys.some((e: any) => matchesKid(kid, e?.jwk || e, e?.kid));
+  const person = await query.lean();
+  const keys: KeyEntry[] = Array.isArray(person?.publicKeys) ? person.publicKeys : [];
+  return keys.some((e) => matchesKid(kid, e?.jwk || e, e?.kid));
 }
 
 /**
@@ -283,9 +286,9 @@ export const revokeMyDevice = async (
       if (!balance) throw new NotFoundError("Member balance record not found.");
 
       const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
-      let removedBalanceJwk: Record<string, any> | null = null;
+      let removedBalanceJwk: Jwk | null = null;
       let removesTrustedEntry = false;
-      const filtered = existing.filter((e: any) => {
+      const filtered = existing.filter((e) => {
         const jwk = e.jwk || e;
         const match = matchesKid(kid, jwk, e.kid);
         if (match && !removedBalanceJwk && jwk?.x && jwk?.y) {
@@ -423,7 +426,7 @@ export const createMemberRecoveryToken = async (
  * attach a device. Best-effort: notification failures never block issuance.
  */
 async function notifyMemberOfRecoveryLink(
-  group: { _id: any; name?: string | null },
+  group: { _id: mongoose.Types.ObjectId; name?: string | null },
   ownerPersonId: string,
   targetPersonId: string
 ): Promise<void> {

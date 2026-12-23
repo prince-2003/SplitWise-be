@@ -7,20 +7,36 @@ import { parsePublicKeyJwk } from "@/utils/deviceKeys";
 import { logger } from "@/utils/logger";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
+import type { Jwk } from "@/utils/crypto";
+import type { KeyEntry } from "@/utils/deviceKeys";
+import type { IGroup } from "@/models/group";
 
 export const groupLogger = logger.child({ component: "group" });
+
+/** A group member after `.populate()`: only the selected fields are present. */
+export type MemberDoc = { _id: mongoose.Types.ObjectId; name?: string; email?: string; upiId?: string | null };
+/** A member slot: populated, or still a bare id. */
+export type Member = mongoose.Types.ObjectId | MemberDoc;
+/** What `formatSafeGroup` reads from a lean, hydrated or hand-built group. */
+export type GroupView = Pick<IGroup, "name" | "category" | "directPairKey" | "archivedAt" | "kittyEnabled" | "kittyLog"> & {
+  _id: unknown;
+  owner?: unknown;
+  members?: Member[];
+  kittyHolder?: unknown;
+  createdAt?: Date;
+};
 
 /**
  * Public shape of a populated group member. Populate `email` alongside `name` so a deleted
  * (anonymized) account can be flagged; the email itself never leaves this function.
  */
-export const formatSafeMember = (m: any) =>
+export const formatSafeMember = (m: Member) =>
   m && typeof m === "object" && "_id" in m
     ? {
         _id: m._id,
-        name: m.name,
-        ...(m.upiId !== undefined ? { upiId: m.upiId } : {}),
-        ...(m.email !== undefined ? { deleted: isDeletedAccountEmail(m.email) } : {}),
+        name: (m as MemberDoc).name,
+        ...((m as MemberDoc).upiId !== undefined ? { upiId: (m as MemberDoc).upiId } : {}),
+        ...((m as MemberDoc).email !== undefined ? { deleted: isDeletedAccountEmail((m as MemberDoc).email!) } : {}),
       }
     : { _id: m };
 
@@ -38,18 +54,18 @@ export const maskEmail = (email: string): string => {
 };
 
 /** Group view for anonymous invite-link holders: no payment handles (UPI IDs) of members. */
-export const stripMemberUpiIds = <T extends { members?: any[] }>(group: T): T => ({
+export const stripMemberUpiIds = <T extends { members?: unknown[] }>(group: T): T => ({
   ...group,
   members: Array.isArray(group.members)
-    ? group.members.map((m: any) => {
+    ? group.members.map((m) => {
         if (!m || typeof m !== "object") return m;
-        const { upiId: _upi, ...rest } = m;
+        const { upiId: _upi, ...rest } = m as { upiId?: string | null };
         return rest;
       })
     : group.members,
 });
 
-export const formatSafeGroup = (group: any) => ({
+export const formatSafeGroup = (group: GroupView) => ({
   _id: group._id,
   name: group.name,
   category: group.category,
@@ -59,7 +75,7 @@ export const formatSafeGroup = (group: any) => ({
   isDirect: Boolean(group.directPairKey),
   kittyEnabled: Boolean(group.kittyEnabled),
   kittyHolder: group.kittyHolder ?? null,
-  kittyLog: (group.kittyLog ?? []).map((e: any) => ({
+  kittyLog: (group.kittyLog ?? []).map((e) => ({
     type: e.type,
     holderId: e.holderId ? String(e.holderId) : null,
     by: e.by ? String(e.by) : null,
@@ -80,8 +96,8 @@ export const findOrCreatePerson = async (
       { upsert: true, returnDocument: 'after' }
     );
     return person!;
-  } catch (err: any) {
-    if (err?.code === 11000) {
+  } catch (err) {
+    if ((err as { code?: number } | null)?.code === 11000) {
       const existing = await Person.findOne({ email });
       if (existing) {
         groupLogger.debug("group.find_or_create_person_duplicate_resolved", {
@@ -245,13 +261,13 @@ export const joinMemberNames = (names: string[]): string => {
  * History (expenses, settlements, balances) is untouched.
  */
 export const buildDirectConversionUpdate = (
-  group: { name?: string; owner?: any; members: any[] },
+  group: { name?: string; owner?: unknown; members: Member[] },
   newMemberName: string,
   actorPersonId?: string | null
-): { $set: Record<string, any>; $unset: Record<string, 1> } => {
+): { $set: Record<string, unknown>; $unset: Record<string, 1> } => {
   const members = (group.members || []).filter(Boolean);
-  const memberIds = members.map((m: any) => (m?._id ?? m).toString());
-  const memberNames = members.map((m: any) => (typeof m?.name === "string" ? m.name.trim() : ""));
+  const memberIds = members.map((m) => (m?._id ?? m).toString());
+  const memberNames = (members as MemberDoc[]).map((m) => (typeof m?.name === "string" ? m.name.trim() : ""));
 
   const currentName = (group.name || "").trim();
   let name = currentName;
@@ -266,7 +282,7 @@ export const buildDirectConversionUpdate = (
     if (built) name = built.slice(0, MAX_GROUP_NAME_LENGTH);
   }
 
-  const ownerStr = group.owner ? (group.owner?._id ?? group.owner).toString() : null;
+  const ownerStr = group.owner ? ((group.owner as { _id?: unknown }| null | undefined)?._id ?? (group.owner as string)).toString() : null;
   const owner =
     ownerStr && memberIds.includes(ownerStr)
       ? ownerStr
@@ -306,7 +322,7 @@ export const pickClaimedSuccessorOwner = async (
   }).select("person");
   if (session) balQuery.session(session);
   const claimedInGroup = new Set(
-    (await balQuery.lean()).map((b: any) => b.person.toString())
+    (await balQuery.lean()).map((b) => b.person.toString())
   );
   const inGroup = candidateIds.find((id) => claimedInGroup.has(id));
   if (inGroup) return inGroup;
@@ -316,7 +332,7 @@ export const pickClaimedSuccessorOwner = async (
     "publicKeys.0": { $exists: true },
   }).select("_id");
   if (session) personQuery.session(session);
-  const keyed = new Set((await personQuery.lean()).map((p: any) => p._id.toString()));
+  const keyed = new Set((await personQuery.lean()).map((p) => p._id.toString()));
   return candidateIds.find((id) => keyed.has(id)) ?? null;
 };
 
@@ -338,7 +354,7 @@ export const findClaimedMemberIds = async (
   })
     .select("person")
     .lean();
-  for (const b of balances as any[]) claimed.add(b.person.toString());
+  for (const b of balances) claimed.add(b.person.toString());
   const remaining = personIds.filter((id) => !claimed.has(id));
   if (remaining.length > 0) {
     const people = await Person.find({
@@ -351,16 +367,16 @@ export const findClaimedMemberIds = async (
     })
       .select("_id")
       .lean();
-    for (const p of people as any[]) claimed.add(p._id.toString());
+    for (const p of people) claimed.add(p._id.toString());
   }
   return claimed;
 };
 
-export const isDuplicateKeyError = (err: any): boolean =>
-  err?.code === 11000 || err?.cause?.code === 11000;
+export const isDuplicateKeyError = (err: unknown): boolean =>
+  (err as { code?: number } | null)?.code === 11000 || (err as { cause?: { code?: number } } | null)?.cause?.code === 11000;
 
 export const buildDeviceEntry = (
-  jwkInput: Record<string, any>,
+  jwkInput: Jwk,
   opts?: { kid?: string; label?: string; addedAt?: Date | string; trustedForAccount?: boolean }
 ) => {
   const { safeJwk, kid } = parsePublicKeyJwk(jwkInput);
@@ -378,14 +394,14 @@ export const buildDeviceEntry = (
  * or on another group's Balance, and determines whether `kid` should be account-trusted.
  */
 export const hasExistingDeviceKey = async (
-  personKeys: any[],
-  personId: any,
+  personKeys: KeyEntry[],
+  personId: string | mongoose.Types.ObjectId,
   excludeGroupId: string,
   kid: string,
   session?: mongoose.ClientSession
 ): Promise<{ sameKidInPerson: boolean; trustedForAccount: boolean }> => {
-  const sameKidInPerson = personKeys.some((k: any) => k?.kid === kid);
-  const hasDifferentPersonKey = personKeys.some((k: any) => k?.kid !== kid);
+  const sameKidInPerson = personKeys.some((k) => k?.kid === kid);
+  const hasDifferentPersonKey = personKeys.some((k) => k?.kid !== kid);
   let hasOtherBalanceKey = false;
   if (!sameKidInPerson && !hasDifferentPersonKey) {
     const query = Balance.findOne({

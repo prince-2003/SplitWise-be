@@ -211,7 +211,7 @@ describe('group member serialization', () => {
         { _id: 'p1', name: 'Asha', email: 'asha@example.com', upiId: null },
         { _id: 'p2', name: 'Deleted user', email: 'deleted_p2@deleted.splitr.local' },
       ],
-    });
+    } as any);
     assert.deepEqual(safe.members, [
       { _id: 'p1', name: 'Asha', upiId: null, deleted: false },
       { _id: 'p2', name: 'Deleted user', deleted: true },

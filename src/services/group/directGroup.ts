@@ -18,12 +18,15 @@ import {
   isDuplicateKeyError,
   personHasAccountCredentials,
 } from "./shared";
+import type { Jwk } from "@/utils/crypto";
+import type { KeyEntry } from "@/utils/deviceKeys";
+import type { MemberDoc } from "./shared";
 
 export const resolveCallerDirectDeviceEntries = async (
   meId: string,
-  mePublicKeys: any[],
-  callerDevice?: { kid?: string; jwk?: Record<string, any>; label?: string }
-): Promise<any[]> => {
+  mePublicKeys: KeyEntry[],
+  callerDevice?: { kid?: string; jwk?: Jwk; label?: string }
+): Promise<Array<KeyEntry & { kid: string }>> => {
   if (callerDevice?.jwk) {
     return [
       buildDeviceEntry(callerDevice.jwk, {
@@ -35,7 +38,7 @@ export const resolveCallerDirectDeviceEntries = async (
 
   const personEntries = Array.isArray(mePublicKeys) ? mePublicKeys : [];
   if (callerDevice?.kid) {
-    const matched = personEntries.find((e: any) =>
+    const matched = personEntries.find((e) =>
       matchesKid(callerDevice.kid!, e?.jwk || e, e?.kid)
     );
     if (matched) {
@@ -60,9 +63,9 @@ export const resolveCallerDirectDeviceEntries = async (
         .select("publicKeys")
         .lean();
       for (const b of balances || []) {
-        const entries: any[] = Array.isArray(b?.publicKeys) ? b.publicKeys : [];
+        const entries: KeyEntry[] = Array.isArray(b?.publicKeys) ? b.publicKeys : [];
         const found = entries.find(
-          (e: any) =>
+          (e) =>
             e &&
             e.trustedForAccount !== false &&
             matchesKid(callerDevice.kid!, e.jwk || e, e.kid)
@@ -83,7 +86,7 @@ export const resolveCallerDirectDeviceEntries = async (
     return [];
   }
 
-  const entries: any[] = [];
+  const entries: Array<KeyEntry & { kid: string }> = [];
   for (const entry of personEntries) {
     const jwk = entry?.jwk || entry;
     if (!jwk?.x || !jwk?.y) continue;
@@ -102,13 +105,16 @@ export const resolveCallerDirectDeviceEntries = async (
   return entries.slice(-MAX_DEVICES);
 };
 
-export const mergeBalanceDeviceEntries = async (balance: any, entries: any[]) => {
-  const keys: any[] = Array.isArray(balance.publicKeys)
+export const mergeBalanceDeviceEntries = async (
+  balance: { _id: mongoose.Types.ObjectId; publicKeys?: KeyEntry[]; claimToken?: string | null },
+  entries: Array<KeyEntry & { kid: string }>
+) => {
+  const keys: KeyEntry[] = Array.isArray(balance.publicKeys)
     ? [...balance.publicKeys]
     : [];
   let changed = false;
   for (const entry of entries) {
-    const alreadyPresent = keys.some((k: any) =>
+    const alreadyPresent = keys.some((k) =>
       matchesKid(entry.kid, k?.jwk || k, k?.kid)
     );
     if (!alreadyPresent) {
@@ -128,7 +134,7 @@ export const mergeBalanceDeviceEntries = async (balance: any, entries: any[]) =>
 export async function ensureDirectGroup(
   meId: string,
   friendId: string,
-  callerDevice?: { kid?: string; jwk?: Record<string, any>; label?: string },
+  callerDevice?: { kid?: string; jwk?: Jwk; label?: string },
   friendEmail?: string
 ) {
   const meIdStr = meId.toString();
@@ -166,13 +172,13 @@ export async function ensureDirectGroup(
   // A friend who already owns account-level credentials never gets a claimToken handed to the
   // caller (that would let the caller bind their own key to the friend's slot). The friend unlocks
   // the group from their own trusted device via POST /users/device-auth/unlock-invited instead.
-  const friendIsRegistered = personHasAccountCredentials(friend as any);
+  const friendIsRegistered = personHasAccountCredentials(friend);
   const issueFriendToken = () => (friendIsRegistered ? null : generateToken());
 
   const pairKey = [meIdStr, friendIdStr].sort().join(":");
   const meDeviceEntries = await resolveCallerDirectDeviceEntries(
     meIdStr,
-    (me as any).publicKeys || [],
+    me.publicKeys || [],
     callerDevice
   );
 
@@ -190,12 +196,12 @@ export async function ensureDirectGroup(
       ],
     })
       .select("+groupSecret")
-      .populate("members", "name upiId email")
+      .populate<{ members: MemberDoc[] }>("members", "name upiId email")
       .lean();
 
-  const isExactPair = (doc: any): boolean => {
+  const isExactPair = (doc: { members?: Array<mongoose.Types.ObjectId | MemberDoc> } | null): boolean => {
     const ids = (Array.isArray(doc?.members) ? doc.members : [])
-      .map((m: any) => (m?._id ?? m)?.toString())
+      .map((m) => (m?._id ?? m)?.toString())
       .filter(Boolean);
     return (
       ids.length === 2 && ids.includes(meIdStr) && ids.includes(friendIdStr)
@@ -210,7 +216,7 @@ export async function ensureDirectGroup(
    */
   const findExistingDirectGroup = async () => {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const doc: any = await queryExistingDirectGroup();
+      const doc = await queryExistingDirectGroup();
       if (!doc || isExactPair(doc)) return doc;
       await Group.updateOne(
         { _id: doc._id, directPairKey: pairKey },
@@ -226,14 +232,16 @@ export async function ensureDirectGroup(
         memberCount: Array.isArray(doc.members) ? doc.members.length : 0,
       });
       emitGroupAndMembersInvalidation(
-        (doc.members || []).map((m: any) => (m?._id ?? m).toString()),
+        (doc.members || []).map((m) => (m?._id ?? m).toString()),
         doc._id.toString()
       );
     }
     return null;
   };
 
-  const syncExistingDirectGroupState = async (existing: any) => {
+  const syncExistingDirectGroupState = async (
+    existing: NonNullable<Awaited<ReturnType<typeof findExistingDirectGroup>>>
+  ) => {
     const groupId = existing._id.toString();
     if (!existing.directPairKey) {
       try {
@@ -241,7 +249,7 @@ export async function ensureDirectGroup(
           { _id: existing._id },
           { $set: { directPairKey: pairKey } }
         );
-      } catch (err: any) {
+      } catch (err) {
         if (!isDuplicateKeyError(err)) throw err;
       }
     }
@@ -262,7 +270,7 @@ export async function ensureDirectGroup(
           claimToken: meToken,
           claimTokenExpiresAt: meToken ? newClaimTokenExpiry() : null,
         });
-      } catch (err: any) {
+      } catch (err) {
         if (!isDuplicateKeyError(err)) throw err;
         const retryMeBal = await Balance.findOne({
           person: meIdStr,
@@ -295,7 +303,7 @@ export async function ensureDirectGroup(
           claimTokenExpiresAt: friendClaimTokenExpiresAt,
           publicKeys: [],
         });
-      } catch (err: any) {
+      } catch (err) {
         if (!isDuplicateKeyError(err)) throw err;
         const retryFriendBal = await Balance.findOne({
           person: friendIdStr,
@@ -433,7 +441,7 @@ export async function ensureDirectGroup(
             { _id: me._id ?? meIdStr, name: me.name, ...(me.upiId ? { upiId: me.upiId } : {}) },
             { _id: friend._id ?? friendIdStr, name: friend.name, ...(friend.upiId ? { upiId: friend.upiId } : {}) },
           ],
-          createdAt: (newGroup as any).createdAt,
+          createdAt: newGroup.createdAt,
         }),
         groupSecret: newGroup.groupSecret,
         groupSecretExpiresAt: newGroup.groupSecretExpiresAt ?? null,
@@ -458,7 +466,7 @@ export async function ensureDirectGroup(
     });
 
     return createdResult;
-  } catch (err: any) {
+  } catch (err) {
     if (isDuplicateKeyError(err)) {
       const winner = await findExistingDirectGroup();
       if (winner) {

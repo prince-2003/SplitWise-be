@@ -23,6 +23,9 @@ import {
   groupLogger,
   personHasAccountCredentials,
 } from "./shared";
+import type { KeyEntry } from "@/utils/deviceKeys";
+import type { MemberDoc } from "./shared";
+import type { IGroup } from "@/models/group";
 
 export const createGroup = async (
   name: string,
@@ -54,8 +57,8 @@ export const createGroup = async (
     seenInputNames.add(memberName);
   }
 
-  let callerPerson: any = null;
-  let callerDeviceEntries: any[] = [];
+  let callerPerson: (Pick<IPerson, "name" | "email" | "publicKeys"> & { _id: mongoose.Types.ObjectId }) | null = null;
+  let callerDeviceEntries: KeyEntry[] = [];
   if (caller?.personId) {
     callerPerson = await Person.findById(caller.personId)
       .select("name email publicKeys")
@@ -192,7 +195,7 @@ export const createGroup = async (
 export const getGroupById = async (groupId: string) => {
   // Only expose _id, name, category, owner, members: [{ _id, name, upiId? }], archivedAt, createdAt — never expose email or groupSecret
   const group = await Group.findById(groupId)
-    .populate("members", "name upiId email")
+    .populate<{ members: MemberDoc[] }>("members", "name upiId email")
     .lean();
 
   if (!group) return null;
@@ -200,11 +203,11 @@ export const getGroupById = async (groupId: string) => {
   const safe = formatSafeGroup(group);
   const claimed = await findClaimedMemberIds(
     groupId,
-    safe.members.map((m: any) => m._id.toString())
+    safe.members.map((m) => m._id.toString())
   );
   return {
     ...safe,
-    members: safe.members.map((m: any) => ({ ...m, claimed: claimed.has(m._id.toString()) })),
+    members: safe.members.map((m) => ({ ...m, claimed: claimed.has(m._id.toString()) })),
   };
 };
 
@@ -252,7 +255,7 @@ export const getGroupInviteSecret = async (
     };
   }
   notifyQueryInvalidation(
-    (updated.members || group.members || []).map((m: any) => m.toString()),
+    (updated.members || group.members || []).map((m) => m.toString()),
     [["group", groupId, "invite"]],
     actor
   );
@@ -285,7 +288,7 @@ export const rotateGroupInviteSecret = async (
     .lean();
   if (!updated) throw new NotFoundError("Group not found.");
 
-  const memberIds = (updated.members || group.members || []).map((m: any) =>
+  const memberIds = (updated.members || group.members || []).map((m) =>
     m.toString()
   );
   notifyQueryInvalidation(memberIds, [["group", groupId, "invite"]], actor);
@@ -341,18 +344,18 @@ export const transferOwnership = async (
       );
     }
 
-    group.owner = new mongoose.Types.ObjectId(newOwnerId) as any;
+    group.owner = new mongoose.Types.ObjectId(newOwnerId);
     await group.save({ session });
 
     const populated = await Group.findById(groupId)
       .select("-groupSecret")
-      .populate("members", "name _id upiId email")
+      .populate<{ members: MemberDoc[] }>("members", "name _id upiId email")
       .session(session)
       .lean();
     const resolved = populated ?? group;
     return {
       safeGroup: formatSafeGroup(resolved),
-      memberIds: (resolved.members ?? []).map((m: any) => (m._id ?? m).toString()),
+      memberIds: (resolved.members ?? []).map((m) => (m._id ?? m).toString()),
     };
   });
 
@@ -372,7 +375,7 @@ const mutateNonDirectGroupByOwner = async (
   ownerPersonId: string,
   forbiddenMessage: string,
   directMessage: string,
-  applyMutation: (group: any) => void,
+  applyMutation: (group: IGroup) => void,
   actor?: QueryInvalidationActor
 ) => {
   const { safeGroup, memberIds } = await runInTransaction(async (session) => {
@@ -393,13 +396,13 @@ const mutateNonDirectGroupByOwner = async (
 
     const populated = await Group.findById(groupId)
       .select("-groupSecret")
-      .populate("members", "name _id upiId email")
+      .populate<{ members: MemberDoc[] }>("members", "name _id upiId email")
       .session(session)
       .lean();
     const resolved = populated ?? group;
     return {
       safeGroup: formatSafeGroup(resolved),
-      memberIds: (resolved.members ?? []).map((m: any) => (m._id ?? m).toString()),
+      memberIds: (resolved.members ?? []).map((m) => (m._id ?? m).toString()),
     };
   });
 
@@ -455,7 +458,7 @@ export const updateGroup = async (
         if (updates.kittyHolder !== prevHolder) {
           pushKittyLog(group, {
             type: updates.kittyHolder === null ? "holder_cleared" : "holder_changed",
-            holderId: updates.kittyHolder ? (new mongoose.Types.ObjectId(updates.kittyHolder) as any) : null,
+            holderId: updates.kittyHolder ? (new mongoose.Types.ObjectId(updates.kittyHolder)) : null,
             by,
           });
         }
@@ -463,12 +466,12 @@ export const updateGroup = async (
           group.kittyHolder = null;
         } else {
           const isMember = group.members.some(
-            (m: any) => m.toString() === updates.kittyHolder
+            (m) => m.toString() === updates.kittyHolder
           );
           if (!isMember) {
             throw new BadRequestError("Kitty holder must be a member of this group.");
           }
-          group.kittyHolder = new mongoose.Types.ObjectId(updates.kittyHolder) as any;
+          group.kittyHolder = new mongoose.Types.ObjectId(updates.kittyHolder);
         }
       }
     },
@@ -503,7 +506,7 @@ export const archiveGroup = async (
     (group) => {
       if (archived) {
         group.archivedAt = group.archivedAt ?? new Date();
-        group.archivedBy = new mongoose.Types.ObjectId(ownerPersonId) as any;
+        group.archivedBy = new mongoose.Types.ObjectId(ownerPersonId);
       } else {
         group.archivedAt = null;
         group.archivedBy = null;

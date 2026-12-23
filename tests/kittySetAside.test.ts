@@ -130,7 +130,7 @@ describe('settle-up paths and kittyLog', () => {
     await updateGroup(groupId, a, { kittyEnabled: false });
     await updateGroup(groupId, a, { kittyHolder: null });
     const group = await (await import('@/models/group')).Group.findById(groupId).lean();
-    const log = formatSafeGroup(group).kittyLog;
+    const log = formatSafeGroup(group!).kittyLog;
     assert.deepEqual(log.map((e: any) => e.type), ['holder_changed', 'disabled', 'holder_cleared']);
     assert.equal(log[0].holderId, b);
     assert.equal(log[0].by, a);
