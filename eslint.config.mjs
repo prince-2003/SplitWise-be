@@ -32,7 +32,7 @@ export default tseslint.config(
   },
   {
     // Folders already cleaned of `any` stay clean.
-    files: ['src/services/ledger/**'],
+    files: ['src/**'],
     rules: { '@typescript-eslint/no-explicit-any': 'error' },
   }
 );

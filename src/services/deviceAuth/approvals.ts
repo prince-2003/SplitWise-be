@@ -56,7 +56,7 @@ export async function clearPendingApprovalsForPerson(
   actor?: QueryInvalidationActor
 ): Promise<string[]> {
   const isDbConnected = mongoose.connection.readyState === 1;
-  const isFindMocked = Boolean((DeviceAuthRequest.find as any)?.mock);
+  const isFindMocked = Boolean((DeviceAuthRequest.find as { mock?: unknown }).mock);
   if (!isDbConnected && !isFindMocked) {
     return [];
   }

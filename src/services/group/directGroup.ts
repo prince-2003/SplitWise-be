@@ -54,7 +54,7 @@ export const resolveCallerDirectDeviceEntries = async (
     }
 
     const canQueryBalances =
-      mongoose.connection.readyState === 1 || Boolean((Balance.find as any)?.mock);
+      mongoose.connection.readyState === 1 || Boolean((Balance.find as { mock?: unknown }).mock);
     if (canQueryBalances) {
       const balances = await Balance.find({
         person: meId,

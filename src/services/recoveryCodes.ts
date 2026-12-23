@@ -215,7 +215,7 @@ export async function recoverWithCode(input: {
     kid = recovery.kid;
     groups = recovery.secrets;
   } catch (err) {
-    if (mongoose.connection.readyState === 1 || Boolean((Person.updateOne as any)?.mock)) {
+    if (mongoose.connection.readyState === 1 || Boolean((Person.updateOne as { mock?: unknown }).mock)) {
       try {
         await Person.updateOne(
           {

@@ -174,7 +174,7 @@ export async function verifyPasskeyLogin(
       !challengeDoc.expiresAt || new Date(challengeDoc.expiresAt).getTime() > Date.now();
     if (
       notExpired &&
-      (mongoose.connection.readyState === 1 || Boolean((WebAuthnChallenge.create as any)?.mock))
+      (mongoose.connection.readyState === 1 || Boolean((WebAuthnChallenge.create as { mock?: unknown }).mock))
     ) {
       try {
         await WebAuthnChallenge.create({
