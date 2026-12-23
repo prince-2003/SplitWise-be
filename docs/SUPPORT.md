@@ -15,7 +15,7 @@ check that nothing else is blocking it.
 | User says | What to do |
 |---|---|
 | Lost my device, no passkey, recovery code or recovery email | Confirm the request comes from the account's address. Email that address a notice, wait 48 hours, then `unlock-email <email>`. The next email-code sign-in replaces all old devices and clears the UPI ID. |
-| Lost the device and the email | Refuse. Identity cannot be proven. |
+| Lost the device and the email | If they set a recovery email: "I already use Splitr", then "I don't have my devices". It needs only that inbox. Otherwise refuse. Identity cannot be proven. |
 | A wrong expense its creator won't fix | Ask other members to flag it first. Then `delete-expense <groupId> <expenseId>`. |
 | Group owner vanished | `show <member email>` to get ids, then `transfer-owner <groupId> <personId>`. The new owner needs a device. |
 | Delete my account and I can't sign in | Verify the address, then `delete-account <email>` (add `--unsettled` only if they accept it). |

@@ -202,7 +202,7 @@ const CODE_COPY: Record<
   recovery_sign_in: (account) => ({
     heading: 'Your recovery code',
     intro: `Enter this code in Splitr to sign in to ${account} on a new device.`,
-    advice: `If this wasn't you, don't share the code. Someone else can read the inbox of ${account}, so change its password.`,
+    advice: "If this wasn't you, don't share the code. It is all that's needed to sign in to that account.",
   }),
 };
 
@@ -263,7 +263,7 @@ function noticeContent(n: NoticeEmail): EmailContent {
             subject: 'A recovery email was added to your Splitr account',
             preheader: `${n.recovery} can now help you sign in.`,
             heading: 'Recovery email added',
-            intro: 'Your Splitr account has a recovery email. If you lose your devices, a code from this inbox and a code from the recovery email sign you in again.',
+            intro: 'Your Splitr account has a recovery email. If you lose your devices, a code sent to the recovery email signs you in again, without a code from this inbox.',
             details: [['Recovery email', n.recovery]],
             important: CHECK_DEVICES,
             advice: 'Then change the password of this inbox.',
@@ -272,11 +272,11 @@ function noticeContent(n: NoticeEmail): EmailContent {
             subject: 'This address is now a Splitr recovery email',
             preheader: `${n.account} added this address.`,
             heading: "You're a recovery email",
-            intro: `${n.account} set this address as its Splitr recovery email. If its devices are lost, we send a code here to help sign in again.`,
+            intro: `${n.account} set this address as its Splitr recovery email. If its devices are lost, a code we send here signs in to it again.`,
             details: [accountRow],
             important:
               "If you don't know this account, someone who can read this inbox confirmed it. Change the password of this inbox.",
-            advice: "This address can't open the account on its own, and the account can't read your mail.",
+            advice: "Anyone who can read this inbox can sign in to that account. The account can't read your mail.",
           };
     case 'recovery_changed':
       return forMain
@@ -311,7 +311,7 @@ function noticeContent(n: NoticeEmail): EmailContent {
         subject: 'New sign-in with your Splitr recovery email',
         preheader: `A new device signed in to ${n.account}.`,
         heading: 'A new device signed in',
-        intro: `A device signed in to ${n.account} with codes from the main email and the recovery email.`,
+        intro: `A device signed in to ${n.account} with a code sent to the recovery email.`,
         details: [
           ['Device', deviceName(n.deviceLabel)],
           ['Time', formatUtc(n.at)],
@@ -321,9 +321,9 @@ function noticeContent(n: NoticeEmail): EmailContent {
             : []),
         ],
         important: forMain
-          ? "If this wasn't you, open Splitr on a device you trust, go to Devices and sign out this device."
+          ? CHECK_DEVICES
           : "If this wasn't you, tell the owner of the account to open Splitr, go to Devices and sign out this device.",
-        advice: 'Then change the passwords of both inboxes. Someone else can read them.',
+        advice: `Then change the password of ${forMain ? 'the recovery' : 'this'} inbox. Someone else can read it.`,
       };
   }
 }

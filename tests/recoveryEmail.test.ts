@@ -98,10 +98,9 @@ async function boot(t: any, deviceCount = 1) {
     person().recoveryEmailAddedAt = new Date();
   };
   /** Runs request + verify for a correct recovery address; returns everything sign-in needs. */
-  const proveBoth = async (recoveryEmail = RECOVERY) => {
+  const proveRecovery = async (recoveryEmail = RECOVERY) => {
     await resetCoordinationAdapter();
-    const emailProofToken = await seedEmailProof(MAIN);
-    const base = { email: MAIN, emailProofToken, recoveryEmail };
+    const base = { email: MAIN, recoveryEmail };
     const req = await call('POST', '/users/recovery-email/request', base);
     assert.equal(req.status, 202, req.text);
     await waitFor(5);
@@ -110,7 +109,7 @@ async function boot(t: any, deviceCount = 1) {
     const kp = generateTestKeyPair();
     return { kp, body: { ...base, recoveryProofToken: ver.json.recoveryProofToken, publicKeyJwk: kp.publicKeyJwk, deviceLabel: 'New phone' } };
   };
-  return { db, personId, devices, person, call, codes, notices, pushes, alerts, withRecovery, proveBoth };
+  return { db, personId, devices, person, call, codes, notices, pushes, alerts, withRecovery, proveRecovery };
 }
 
 type Ctx = Awaited<ReturnType<typeof boot>>;
@@ -253,14 +252,15 @@ describe('managing the recovery email', () => {
 });
 
 describe('signing in with the recovery email', () => {
-  it('both codes sign the device in at once, once, and everyone is told', async (t) => {
+  it('the code sent to the recovery email is enough, works once, and everyone is told', async (t) => {
     const ctx = await boot(t);
     ctx.withRecovery();
     // Any spelling of the mailbox works; the mail always goes to the stored address.
-    const { kp, body } = await ctx.proveBoth('Rohit.Backup+x@outlook.com');
-    assert.deepEqual([ctx.codes[0].to, ctx.codes[0].purpose], [RECOVERY, 'recovery_sign_in']);
+    const { kp, body } = await ctx.proveRecovery('Rohit.Backup+x@outlook.com');
+    assert.deepEqual(ctx.codes.map((c) => [c.to, c.purpose]), [[RECOVERY, 'recovery_sign_in']]);
 
-    const res = await ctx.call('POST', '/users/recovery-email/sign-in', body);
+    // Clients from before this needed only one code still send a proof of the main inbox: ignored.
+    const res = await ctx.call('POST', '/users/recovery-email/sign-in', { ...body, emailProofToken: 'x'.repeat(43) });
     assert.equal(res.status, 200, res.text);
     assert.deepEqual([res.json.personId, res.json.name, res.json.email], [ctx.personId, 'Priya', MAIN]);
     assert.equal(res.text.toLowerCase().includes('rohit'), false);
@@ -274,7 +274,7 @@ describe('signing in with the recovery email', () => {
     assert.deepEqual(ctx.pushes, [{ personId: ctx.personId, label: 'New phone' }]);
     assert.deepEqual(ctx.alerts, [{ personId: ctx.personId, kid: kp.kid, deviceLabel: 'New phone' }]);
 
-    // Neither proof works twice, for this or another device.
+    // The proof does not work twice, for this or another device.
     const replay = await ctx.call('POST', '/users/recovery-email/sign-in', { ...body, publicKeyJwk: generateTestKeyPair().publicKeyJwk });
     assert.equal(replay.status, 400);
     assert.equal(replay.json.code, EMAIL_CODE_ERRORS.PROOF_INVALID);
@@ -302,12 +302,11 @@ describe('signing in with the recovery email', () => {
     const seen: unknown[] = [];
     for (const c of cases) {
       await resetCoordinationAdapter();
-      const body = { ...c, emailProofToken: await seedEmailProof(c.email) };
-      const req = await ctx.call('POST', '/users/recovery-email/request', body);
+      const req = await ctx.call('POST', '/users/recovery-email/request', c);
       const tries: unknown[] = [];
       // 000000 could be the real code once in a million runs.
       for (let i = 0; i < 6; i++) {
-        const r = await ctx.call('POST', '/users/recovery-email/verify', { ...body, code: '000000' });
+        const r = await ctx.call('POST', '/users/recovery-email/verify', { ...c, code: '000000' });
         tries.push([r.status, r.json]);
       }
       seen.push([req.status, req.json, tries]);
@@ -318,28 +317,10 @@ describe('signing in with the recovery email', () => {
     assert.deepEqual(sentTo, [RECOVERY]);
   });
 
-  it('refuses every step without a live proof of the main inbox', async (t) => {
-    const ctx = await boot(t);
-    ctx.withRecovery();
-    const { body } = await ctx.proveBoth();
-    const forged = { ...body, emailProofToken: 'x'.repeat(43) };
-    const otherInbox = { ...body, emailProofToken: await seedEmailProof('attacker@example.com') };
-    const { emailProofToken: _gone, ...missing } = body;
-    for (const b of [forged, otherInbox]) {
-      for (const [path, extra] of [['request', {}], ['verify', { code: '123456' }], ['sign-in', {}]] as const) {
-        const res = await ctx.call('POST', `/users/recovery-email/${path}`, { ...b, ...extra });
-        assert.equal(res.status, 400, path);
-        assert.equal(res.json.code, EMAIL_CODE_ERRORS.PROOF_INVALID, path);
-      }
-    }
-    assert.equal((await ctx.call('POST', '/users/recovery-email/sign-in', missing)).status, 400);
-    assert.equal(ctx.person().publicKeys.length, 1);
-  });
-
   it('refuses a missing, expired or foreign recovery proof, and an address that was changed meanwhile', async (t) => {
     const ctx = await boot(t);
     ctx.withRecovery();
-    const { body } = await ctx.proveBoth();
+    const { body } = await ctx.proveRecovery();
     const signIn = (b: object) => ctx.call('POST', '/users/recovery-email/sign-in', b);
     const invalid = async (b: object) => {
       const res = await signIn(b);
@@ -349,8 +330,13 @@ describe('signing in with the recovery email', () => {
     };
     const expected = await invalid({ ...body, recoveryProofToken: 'y'.repeat(43) });
     assert.equal(expected.code, EMAIL_CODE_ERRORS.PROOF_INVALID);
-    // The main proof cannot stand in for the recovery one.
-    assert.deepEqual(await invalid({ ...body, recoveryProofToken: body.emailProofToken }), expected);
+    // An ordinary code to either inbox (public endpoint) cannot stand in for the recovery one.
+    for (const inbox of [MAIN, RECOVERY]) {
+      assert.deepEqual(await invalid({ ...body, recoveryProofToken: await seedEmailProof(inbox) }), expected);
+    }
+    // Nor can a proof for another account that has the same recovery email.
+    ctx.db.collections.persons.push({ _id: newObjectId(), name: 'Other', email: 'other@example.com', publicKeys: [], recoveryEmail: RECOVERY });
+    assert.deepEqual(await invalid({ ...body, email: 'other@example.com' }), expected);
     assert.deepEqual(await invalid({ ...body, recoveryEmail: 'elsewhere@example.com' }), expected);
     ctx.person().recoveryEmail = 'changed@example.com';
     assert.deepEqual(await invalid(body), expected);
@@ -362,17 +348,21 @@ describe('signing in with the recovery email', () => {
     assert.deepEqual(await invalid(body), expected);
   });
 
-  it('caps requests per account per day whatever addresses are tried', async (t) => {
+  it('caps requests per account and recovery inbox per day, so a stranger who knows only the main email cannot lock its owner out', async (t) => {
     const ctx = await boot(t);
     ctx.withRecovery();
-    const emailProofToken = await seedEmailProof(MAIN);
-    let status = 0;
-    let i = 0;
-    while (status !== 429 && i < 20) {
-      status = (await ctx.call('POST', '/users/recovery-email/request', { email: MAIN, emailProofToken, recoveryEmail: `guess${i++}@example.com` })).status;
-    }
-    assert.equal(status, 429);
-    assert.ok(i <= 11);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const request = async (recoveryEmail: string) => {
+      const res = await ctx.call('POST', '/users/recovery-email/request', { email: MAIN, recoveryEmail });
+      // Past the cooldown and the hourly limits, so only the daily one is left.
+      t.mock.timers.tick(61 * 60 * 1000);
+      return res;
+    };
+    for (let i = 0; i < 10; i++) assert.equal((await request('stranger@example.com')).status, 202);
+    const capped = await request('Stranger+again@example.com');
+    assert.equal(capped.status, 429);
+    assert.equal(capped.json.code, EMAIL_CODE_ERRORS.RATE_LIMITED);
+    assert.equal((await request(RECOVERY)).status, 202);
   });
 
   it('the public code endpoints cannot issue or check recovery codes', async (t) => {
@@ -392,10 +382,10 @@ describe('signing in with the recovery email', () => {
     assert.equal(res.text.includes('recovery'), false);
   });
 
-  it('at 5 devices asks which one goes, keeps both proofs until then, and removes only that one', async (t) => {
+  it('at 5 devices asks which one goes, keeps the proof until then, and removes only that one', async (t) => {
     const ctx = await boot(t, 5);
     ctx.withRecovery();
-    const { kp, body } = await ctx.proveBoth();
+    const { kp, body } = await ctx.proveRecovery();
     const before = ctx.person().publicKeys.map((k: any) => k.kid);
     const full = await ctx.call('POST', '/users/recovery-email/sign-in', { ...body, canChooseDevice: true });
     assert.equal(full.status, 409);
@@ -404,7 +394,7 @@ describe('signing in with the recovery email', () => {
     assert.deepEqual(ctx.person().publicKeys.map((k: any) => k.kid), before);
     assert.equal(ctx.notices.length, 0);
 
-    // The list is not shown without both proofs.
+    // The list is not shown without the proof.
     const nosy = await ctx.call('POST', '/users/recovery-email/sign-in', { ...body, recoveryProofToken: 'z'.repeat(43), canChooseDevice: true });
     assert.equal(nosy.status, 400);
     assert.equal(nosy.json.devices, undefined);
@@ -472,6 +462,17 @@ describe('emails share one safe layout', () => {
     const signIn = renderNoticeEmail({ kind: 'recovery_sign_in', to: 'main', account, recovery, deviceLabel: 'Pixel 9', at: new Date('2026-12-23T08:30:00Z') });
     assert.ok(signIn.text.includes('Pixel 9'));
     assert.ok(signIn.text.includes('23 December 2026, 08:30 UTC'));
+  });
+
+  it('never claims that the main inbox is needed as well', () => {
+    for (const mail of all) {
+      assert.doesNotMatch(mail.text, /both inboxes|codes from|code from this inbox and|can't open the account on its own|read the inbox of/);
+    }
+    const signIn = { kind: 'recovery_sign_in', account, recovery, at: new Date() } as const;
+    for (const to of ['main', 'recovery'] as const) {
+      assert.ok(renderNoticeEmail({ ...signIn, to }).text.includes('with a code sent to the recovery email'));
+    }
+    assert.match(renderNoticeEmail({ kind: 'recovery_added', to: 'recovery', account, recovery }).text, /Anyone who can read this inbox can sign in to that account/);
   });
 
   it('keeps the new fields out of logs', () => {

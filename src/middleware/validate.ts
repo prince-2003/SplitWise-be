@@ -116,10 +116,9 @@ const emailCodeSchema = z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit co
 export const recoveryEmailSchema = z.object({ email: emailSchema });
 export const confirmRecoveryEmailSchema = recoveryEmailSchema.extend({ code: emailCodeSchema });
 
-/** Signing in with the recovery email: every step carries the proof of the main inbox. */
+/** Signing in with the recovery email; `email` is the main one and only names the account. */
 export const recoverySignInRequestSchema = z.object({
   email: emailSchema,
-  emailProofToken: emailProofTokenSchema,
   recoveryEmail: emailSchema,
 });
 export const recoverySignInVerifySchema = recoverySignInRequestSchema.extend({ code: emailCodeSchema });

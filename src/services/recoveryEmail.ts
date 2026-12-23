@@ -33,7 +33,7 @@ const recoveryLogger = logger.child({ component: 'recoveryEmail' });
 
 export const RECOVERY_EMAIL_SAME = 'RECOVERY_EMAIL_SAME';
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** Recovery codes one account can ask for per day, over all addresses typed. */
+/** Recovery codes per day for one account and typed inbox. With 5 tries per code it also caps guessing at 50 a day, from any number of IPs. */
 export const MAX_RECOVERY_REQUESTS_PER_DAY = 10;
 /** Confirmation codes one address can be sent per hour, over all accounts. */
 const MAX_ADD_CODES_PER_ADDRESS = 5;
@@ -198,15 +198,13 @@ export const removeRecoveryEmail = async (personId: string, actor?: QueryInvalid
 };
 
 interface RecoveryAttempt {
+  /** Main email: only names the account. Nothing is sent to it and nothing proves it. */
   email: string;
-  /** Proof of the main inbox (purpose sign_in). Checked at every step, used up only by the sign-in. */
-  emailProofToken: string;
   recoveryEmail: string;
 }
 
-const assertMainProof = async ({ email, emailProofToken }: RecoveryAttempt): Promise<void> => {
-  if (!(await isEmailProofValid(emailProofToken, email, 'sign_in'))) throw invalidProofError();
-};
+const signInSubject = ({ email, recoveryEmail }: RecoveryAttempt) =>
+  recoverySubject(email, mailboxOf(recoveryEmail));
 
 /** The account for `email` when `typed` is the inbox of its recovery email. */
 const findByRecoveryEmail = async (email: string, typed: string) => {
@@ -224,20 +222,21 @@ const findByRecoveryEmail = async (email: string, typed: string) => {
  * timing nor the later "wrong code" answers tell whether it matched or whether there is one at all.
  */
 export const requestRecoverySignIn = async (attempt: RecoveryAttempt, ip?: string) => {
-  await assertMainProof(attempt);
+  const subject = signInSubject(attempt);
+  // Not per account alone: anyone who knows the main email could then lock its owner out.
   const count = await getCoordinationAdapter().incrementWindow(
-    `recovery-sign-in:${hashEmailForVerification(attempt.email)}`,
+    `recovery-sign-in:${hashEmailForVerification(subject)}`,
     DAY_MS
   );
   if (count > MAX_RECOVERY_REQUESTS_PER_DAY) {
     throw rateLimited(
       EMAIL_CODE_ERRORS.RATE_LIMITED,
-      'Too many recovery attempts for this account today. Please try again tomorrow.',
+      'Too many recovery attempts today. Please try again tomorrow.',
       DAY_MS
     );
   }
   const { code, emailHashPrefix } = await issueEmailCode({
-    email: recoverySubject(attempt.email, mailboxOf(attempt.recoveryEmail)),
+    email: subject,
     purpose: 'recovery_sign_in',
     ip,
   });
@@ -263,9 +262,8 @@ export const verifyRecoverySignIn = async (
   attempt: RecoveryAttempt & { code: string },
   ip?: string
 ) => {
-  await assertMainProof(attempt);
   const { emailProofToken, expiresInSeconds } = await verifyEmailCode({
-    email: recoverySubject(attempt.email, mailboxOf(attempt.recoveryEmail)),
+    email: signInSubject(attempt),
     purpose: 'recovery_sign_in',
     code: attempt.code,
     ip,
@@ -274,7 +272,7 @@ export const verifyRecoverySignIn = async (
 };
 
 /**
- * Adds a device with proof of BOTH inboxes. The proofs are used up in the transaction that adds the
+ * Adds a device with proof of the recovery inbox alone. The proof is used up in the transaction that adds the
  * device, so being asked which device to remove (409) costs nothing and success works only once.
  */
 export const signInWithRecoveryEmail = async (
@@ -282,8 +280,7 @@ export const signInWithRecoveryEmail = async (
   limit: DeviceLimitOptions = {}
 ) => {
   const { safeJwk, kid } = parsePublicKeyJwk(input.publicKeyJwk);
-  await assertMainProof(input);
-  const subject = recoverySubject(input.email, mailboxOf(input.recoveryEmail));
+  const subject = signInSubject(input);
   const person =
     (await isEmailProofValid(input.recoveryProofToken, subject, 'recovery_sign_in')) &&
     (await findByRecoveryEmail(input.email, input.recoveryEmail));
@@ -304,7 +301,6 @@ export const signInWithRecoveryEmail = async (
         .session(session)
         .lean();
       if (!current) throw invalidProofError();
-      await consumeEmailProof(input.emailProofToken, input.email, 'sign_in', session);
       await consumeEmailProof(input.recoveryProofToken, subject, 'recovery_sign_in', session);
     }
   );

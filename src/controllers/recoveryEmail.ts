@@ -77,7 +77,7 @@ export const verifyRecoverySignInHandler = async (req: Request, res: Response) =
   }
 };
 
-/** POST /users/recovery-email/sign-in: both proofs -> this device is signed in. */
+/** POST /users/recovery-email/sign-in: recovery proof -> this device is signed in. */
 export const signInWithRecoveryEmailHandler = async (req: Request, res: Response) => {
   try {
     return res.status(200).json(await signInWithRecoveryEmail(req.body, deviceChoiceOf(req.body)));

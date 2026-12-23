@@ -121,7 +121,8 @@ userRouter.delete(
   enforceIdempotency,
   removeRecoveryEmailHandler
 );
-// ...and used, with proof of the main inbox, by a device that is not signed in.
+// ...and used, with a code sent to it, by a device that is not signed in.
+// No proof of the main inbox: limits are in app.ts (per IP) and services/recoveryEmail.ts.
 userRouter.post(
   '/recovery-email/request',
   validateBody(recoverySignInRequestSchema),
