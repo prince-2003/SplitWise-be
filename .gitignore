@@ -94,3 +94,5 @@ jspm_packages/
 ehthumbs.db
 Thumbs.db
 graphify-out/
+.env.*
+!.env.example
