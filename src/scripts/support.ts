@@ -32,13 +32,13 @@ export const USAGE = `Usage: npm run support -- <command> [--apply]
   unsuspend <email>                     give a suspended address back`;
 
 const findPerson = async (email: string) => {
-  const person: any = await Person.findOne({ email: email.trim().toLowerCase() }).lean();
+  const person = await Person.findOne({ email: email.trim().toLowerCase() }).lean();
   if (!person) throw new Error(`No account for ${email}.`);
   return person;
 };
 
 const findGroup = async (groupId: string) => {
-  const group: any = await Group.findById(groupId).lean();
+  const group = await Group.findById(groupId).lean();
   if (!group) throw new Error(`No group ${groupId}.`);
   return group;
 };
@@ -46,21 +46,21 @@ const findGroup = async (groupId: string) => {
 /** Every (group, person) whose stored balance differs from what the ledger rows add up to. */
 export const checkLedger = async (): Promise<string[]> => {
   const problems: string[] = [];
-  for (const group of (await Group.find({}).select('name').lean()) as any[]) {
+  for (const group of await Group.find({}).select('name').lean()) {
     const groupId = String(group._id);
     const expected = new Map<string, number>();
-    for (const e of (await Expense.find({ group: groupId, deletedAt: null }).lean()) as any[]) {
+    for (const e of await Expense.find({ group: groupId, deletedAt: null }).lean()) {
       if (readExpenseStatus(e) === 'active') {
         addExpenseEffect(expected, e.paid_by, readPaise(e), e.split_details, 1);
       }
     }
-    for (const s of (await Settlement.find({ group: groupId }).lean()) as any[]) {
+    for (const s of await Settlement.find({ group: groupId }).lean()) {
       if (readSettlementStatus(s) !== 'confirmed') continue;
       addDeltaPaise(expected, s.from, readPaise(s));
       addDeltaPaise(expected, s.to, -readPaise(s));
     }
     const stored = new Map<string, number>();
-    for (const b of (await Balance.find({ group: groupId }).lean()) as any[]) {
+    for (const b of await Balance.find({ group: groupId }).lean()) {
       stored.set(String(b.person), readPaise(b));
     }
     for (const personId of new Set([...expected.keys(), ...stored.keys()])) {
@@ -95,8 +95,8 @@ export const runSupport = async (argv: string[]): Promise<string[]> => {
     out.push(
       `devices ${p.publicKeys?.length ?? 0}, passkeys ${p.passkeys?.length ?? 0}, recovery codes ${p.recoveryCodes?.length ?? 0}, email verified ${p.emailVerifiedAt ? 'yes' : 'no'}`
     );
-    for (const g of (await Group.find({ members: String(p._id) }).lean()) as any[]) {
-      const bal: any = await Balance.findOne({ group: g._id, person: p._id }).lean();
+    for (const g of await Group.find({ members: String(p._id) }).lean()) {
+      const bal = await Balance.findOne({ group: g._id, person: p._id }).lean();
       const owner = String(g.owner) === String(p._id) ? ' (owner)' : '';
       out.push(`group ${g._id}  ${g.name}${owner}  balance ${fromPaise(bal ? readPaise(bal) : 0)}`);
     }
@@ -114,7 +114,7 @@ export const runSupport = async (argv: string[]): Promise<string[]> => {
   }
 
   if (command === 'delete-expense') {
-    const expense: any = b && (await Expense.findOne({ _id: b, group: a }).lean());
+    const expense = b ? await Expense.findOne({ _id: b, group: a }).lean() : null;
     if (!expense || expense.deletedAt) throw new Error(`No live expense ${b} in group ${a}.`);
     out.push(`"${expense.description}" for ${fromPaise(readPaise(expense))}`);
     if (apply) {
@@ -126,7 +126,7 @@ export const runSupport = async (argv: string[]): Promise<string[]> => {
 
   if (command === 'transfer-owner') {
     const group = await findGroup(a);
-    const next: any = b && (await Person.findById(b).select('name').lean());
+    const next = b ? await Person.findById(b).select('name').lean() : null;
     if (!next) throw new Error(`No person ${b}.`);
     out.push(`"${group.name}": owner ${group.owner} -> ${b} (${next.name})`);
     if (apply) await transferOwnership(a, String(group.owner ?? group.members[0]), b);
@@ -194,7 +194,7 @@ export const runSupport = async (argv: string[]): Promise<string[]> => {
 
   if (command === 'unsuspend') {
     const email = a.trim().toLowerCase();
-    const p: any = await Person.findOne({ suspendedEmail: email }).lean();
+    const p = await Person.findOne({ suspendedEmail: email }).lean();
     if (!p) throw new Error(`No suspended account for ${email}.`);
     if (await Person.exists({ email })) {
       throw new Error(`Another account has used ${email} since the suspension; resolve that first.`);

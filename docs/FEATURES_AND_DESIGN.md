@@ -156,7 +156,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **What it does:**
   - **Debt Simplification (`GET /groups/:groupId/settlements`):** Greedy creditor/debtor matching minimizes the number of transfers to clear all balances.
   - **Creditor-confirmed settlements:** `POST /groups/:groupId/settlements` validates against net group balances (`from` owes > 0, `to` is owed > 0, `amount <= min(|fromNet|, toNet)`). A settlement recorded by the debtor is `pending` and leaves balances untouched until the creditor confirms (`POST .../settlements/:settlementId/confirm`); one recorded by the creditor is `confirmed` immediately. Statuses: `pending | confirmed | rejected | cancelled | voided`.
-  - **`DELETE /groups/:groupId/settlements/:settlementId`:** on a pending settlement the debtor/owner cancels it (`cancelled`) or the creditor rejects it (`rejected`); on a confirmed one `from`, `to` or the owner voids it inside a transaction, reversing both balances and keeping a `voided` tombstone. `.../reject` is also available explicitly.
+  - **`DELETE /groups/:groupId/settlements/:settlementId`:** on a pending settlement the debtor/owner cancels it (`cancelled`) or the creditor rejects it (`rejected`); on a confirmed one `from`, `to` or the owner voids it inside a transaction, reversing both balances and keeping a `voided` tombstone. Voiding is refused (`409`) once either side has left the group or deleted their account, because the debt it restores could never be cleared (expenses follow the same rule). `.../reject` is also available explicitly.
 
 ### Feature: Cursor Pagination
 - **Why it was created:** Fetching unbounded histories on active groups bloats response payloads and hits browser `localStorage` limits.
@@ -179,7 +179,8 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **What it does (`src/routers/user.ts`):**
   - Unauthenticated user enumeration endpoints (`GET /users`, `GET /users/:id`) are intentionally absent (`404`).
   - `GET /users/me/export` returns the signed-in user's exportable data bundle (trusted device).
-  - `DELETE /users/me` (`deleteAccountSchema`) performs account anonymization/erasure with confirmation checks and idempotency protection; owned groups transfer to the longest-standing remaining member (section 4), and the pending ledger items of the departing member are closed.
+  - `DELETE /users/me` (`deleteAccountSchema`) performs account anonymization/erasure with confirmation checks and idempotency protection; owned groups transfer to the longest-standing remaining member (section 4), and the pending ledger items of the departing member are closed. The deleted name is also removed from generated 1:1 titles, including groups converted from 1:1.
+  - **Operator support (`src/scripts/support.ts`, `npm run support`):** there is no admin panel or admin endpoint. Unlocking an account, suspending it, deleting an expense, transferring a group and checking the ledger run locally and preview unless `--apply` is given; see [SUPPORT.md](SUPPORT.md). `Person.suspendedEmail` holds a suspended account's real address.
 
 ---
 

@@ -35,7 +35,7 @@ src/
 ├── models/            # Mongoose schemas
 ├── ws/                # WebSocket server, auth, fan-out
 ├── utils/             # config (zod env), coordination (Redis/memory), webPush, money, logger, ...
-└── scripts/backfillPaise.ts
+└── scripts/            # backfillPaise.ts, emailPreview.ts, support.ts (operator tool)
 tests/                 # node:test suites (see docs/HOLISTIC_TEST_SCENARIOS.md)
 ```
 
@@ -62,7 +62,7 @@ cp .env.example .env     # set MONGODB_URI, CORS_ORIGINS (see below)
 npm run dev              # ts-node + nodemon
 ```
 
-Other scripts: `npm test`, `npm run lint`, `npm run build` (output in `dist/`), `npm start` (runs `dist/src/index.js`).
+Other scripts: `npm test`, `npm run lint`, `npm run build` (output in `dist/`), `npm start` (runs `dist/src/index.js`), `npm run support -- <command>` (operator tool, see [`docs/SUPPORT.md`](docs/SUPPORT.md)).
 
 ---
 

@@ -41,11 +41,11 @@ export const findDeletedPersonIds = async (
 
 /** True when anyone here has left the group or deleted their account, so nothing can be settled with them. */
 export const hasDepartedParty = async (
-  ids: any[],
-  members: any[],
+  ids: unknown[],
+  members: unknown[],
   session: ClientSession
 ): Promise<boolean> => {
-  const current = new Set(members.map((m) => m.toString()));
+  const current = new Set(members.map((m) => String(m)));
   return ids.some((id) => !current.has(idOf(id)!)) || (await findDeletedPersonIds(ids, session)).size > 0;
 };
 

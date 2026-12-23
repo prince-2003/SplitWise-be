@@ -9,7 +9,7 @@ When in doubt, treat it as a breach and start the clock (note the time you becam
 
 ## 1. Detect
 Sources, in rough order of usefulness:
-- **Sentry** (org `prince-ef`, project `splitr-web`) alerts: spikes in 5xx or auth errors.
+- **Sentry** (org `prince-ef`, projects `splitr-web` and `splitr-api`) alerts: spikes in 5xx or auth errors.
 - **Render logs** for the API service: repeated 401/403, unusual 2xx volume, unknown paths.
   Request logs carry a request id and a hashed IP (`ip` is a SHA-256, not the raw address).
 - **User reports** (email, app feedback) of access they did not make or data they did not expect.
@@ -28,6 +28,7 @@ Write down: when it was noticed, by whom, and what was seen. Open an entry in th
    - `REDIS_URL` / `REDIS_PASSWORD` if Redis is used.
    - `SENTRY_DSN` (create a new key in Sentry, disable the old one).
    - `MONGO_ROOT_PASSWORD`, `MONGO_APP_PASSWORD` if the docker-compose setup was ever exposed.
+   - `GMAIL_CLIENT_SECRET` and `GMAIL_REFRESH_TOKEN` (reset in Google Cloud Console, then issue a new token).
    - `BACKUP_PASSPHRASE` (GitHub Actions secret); delete older backup artifacts if it leaked.
 3. **Revoke tokens** if they may be exposed: Sentry auth tokens (Settings > Auth Tokens), GitHub
    personal access tokens and deploy keys, Render API keys, Vercel tokens.
