@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import { persistIdempotency } from "@/controllers/helpers";
+import { deviceChoiceOf } from "@/middleware/validate";
 import { BadRequestError, sendErrorResponse } from "@/utils/errors";
 import {
   cancelAccountLinks,
@@ -114,7 +115,8 @@ export const completeAccountLinkHandler = async (req: Request, res: Response) =>
     const result = await completeAccountLink(
       accountLinkToken,
       publicKeyJwk,
-      deviceLabel
+      deviceLabel,
+      deviceChoiceOf(req.body)
     );
     return res.status(200).json(result);
   } catch (error) {

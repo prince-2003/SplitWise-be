@@ -20,7 +20,8 @@ verified email unlocks groups that invited it.**
 
 Email codes are needed in exactly three cases: creating a new account, reclaiming an unverified
 account (with explicit consent to sign out its other devices), or as a fallback the user picks. A
-verified account with credentials is never taken over by an inbox alone.
+verified account with credentials is never taken over by an inbox alone. With a recovery email set up,
+codes from BOTH inboxes add a device (3.8).
 
 ## 2. Building blocks
 
@@ -37,7 +38,7 @@ verified account with credentials is never taken over by an inbox alone.
 | Lifetime | 10 min (`codeExpiresAt`), TTL index on `expiresAt` purges docs | |
 | Attempts | Max 5 per code. The attempt is reserved atomically (`$inc` with `attempts < 5` in the filter) **before** comparing, so parallel guesses can't exceed 5. The 5th wrong guess kills the code. | |
 | Daily guess cap | 30 guesses per address per 24 h, counted only for guesses against a **live** code | Bounds online guessing across many codes (<= 30 / 10^6 per day per address). Calls for an address with no live code are not counted, so anyone can't burn the owner's budget for free. |
-| Purposes | `sign_in` (create account / bind a device) and `verify_email` (existing signed-in account) | A proof is only accepted for the purpose it was issued for. |
+| Purposes | `sign_in` (create account / bind a device), `verify_email` (existing signed-in account), `recovery_add` and `recovery_sign_in` (3.8, own endpoints) | A proof is only accepted for the purpose it was issued for. The two recovery purposes are also bound to one account and one address. |
 
 ### 2.2 Send rate limits (coordination adapter = Redis in prod, in-memory otherwise)
 
@@ -75,18 +76,18 @@ atomically inside the transaction that uses it). Requesting a new code voids an 
 * Env: `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`, `GMAIL_SENDER` (optional in
   config validation; startup warning in production if missing or partial).
   * production + missing creds: `POST /users/email-code/request` -> **503 `EMAIL_UNAVAILABLE`** (server keeps running).
-  * dev/test without creds: nothing is sent; logs `email.code_would_be_sent` with the hashed address; the
+  * dev/test without creds: nothing is sent; logs `email.would_be_sent` with the hashed address; the
     code itself is included **only** when `NODE_ENV=development`.
   * Under the test runner (`NODE_ENV=test` or `node --test`) the env sender is force-disabled even if `.env`
     has real credentials, so tests can never send mail.
 * Failures are logged at error level (`email.send_failed`, reaches Sentry) with stage / HTTP status /
   Google's short error identifier only. Never the address, code, token or credentials. If sending fails the
   stored code is discarded and the client gets **503 `EMAIL_SEND_FAILED`**.
-* Template (`template.ts`): table layout, inline styles, logo
-  `https://splitr-gray.vercel.app/pwa-192x192.png` (48 px, alt "Splitr") + wordmark, brand colours
-  `#09090B` / white / `#10B981`, Plus Jakarta Sans stack, code in a JetBrains Mono box, hidden preheader,
-  dark-mode media query, no tracking pixels, everything interpolated is HTML-escaped. Subject
-  `Your Splitr code: 123456`. Preview without sending: `npm run email:preview -- out.html [sign_in|verify_email]`.
+* Templates (`template.ts`): every email (codes and notices) is plain data passed to one `renderEmail`
+  layout, which writes the HTML and the plain text from the same content and escapes every value. Table
+  layout, inline styles, the design system's light and dark tokens, logo attached inside the message
+  (CID), no links, no remote images, no tracking. Codes keep the subject `Your Splitr code: 123456`.
+  Preview all of them without sending: `npm run email:preview -- out.html`.
 
 ### 2.6 Logging / Sentry
 
@@ -222,6 +223,29 @@ recovery to passkeys / recovery codes / email (unverified accounts) as usual.
 reject deleted-account placeholder emails, so a deleted account's seat cannot be revived by re-invite +
 claim. `deleteMyAccount` also clears `emailVerifiedAt`.
 
+### 3.8 Recovery email (`src/services/recoveryEmail.ts`)
+
+An optional second address on `Person.recoveryEmail` (`select: false`). It is not unique: one inbox may
+back up several accounts.
+
+* **Set, change, remove**: only a signed, trusted account device. A `recovery_add` code sent to the new
+  address confirms it. It must be a different inbox from the main email: case, `+suffix` and, for Gmail,
+  dots and `googlemail.com` are ignored when comparing (`mailboxOf`).
+* **Never returned in full.** The API and the data export give `r•••i@gmail.com` and the date it was added.
+* **Emails**: added -> both addresses. Changed or removed -> the old recovery address and the main one
+  (the new one gets "added"). Sign-in with it -> both, plus a push and a WS event
+  (`account:recovery_sign_in`) to the other trusted devices. They are sent after the response and a failed
+  one is logged (`recovery_email.notice_failed`), never retried.
+* **Sign-in** needs a `sign_in` proof of the main inbox AND a `recovery_sign_in` proof of the recovery
+  inbox. Both are checked again and used up inside the transaction that adds the device, together with the
+  stored address, so removing the recovery email stops a sign-in that is under way.
+* **No oracle.** `/request` issues a code for any typed address and answers before it looks at the
+  account. The email goes out only on a match, always to the stored spelling. A wrong address, no recovery
+  email and a wrong code all look the same.
+* **Limits**: 5 tries per code, 3 codes per hour per account and address, 60 s cooldown, 10 requests per
+  account per day, 5 confirmation codes per address per hour, and the per-IP limits of 2.2.
+* Cleared by account deletion, by `suspend`, and when the inbox owner reclaims an unverified account.
+
 ## 4. Threat cases
 
 | Case | Outcome |
@@ -233,6 +257,8 @@ claim. `deleteMyAccount` also clears `emailVerifiedAt`.
 | **Genuine user, new device** | Approval first (push + WS to trusted devices); passkey / recovery code as before. Email code as fallback: verified account -> still `requiresDeviceApproval`; unverified legacy account -> 409 warns that other devices exist; they can approve from an old device instead, or consent to replace them. |
 | **Genuine user without the inbox** (lost access to email) | Keeps everything; can still add devices via approval / passkey / recovery codes; can't verify, so email invites (claim links and `unlock-invited`) stay locked. They can still join via an invite **link** signed from their device. |
 | **Attacker controls the inbox** (compromised / recycled address) | Unverified account: attacker wins (same as any email-based recovery). Verified account with credentials: inbox alone gets nothing. Hence existing users should be prompted to verify. |
+| **Attacker controls the main inbox, account has a recovery email** | Still gets nothing: the second code goes to the other inbox. They can use up the account's 10 recovery requests of the day. |
+| **Attacker controls both inboxes** | Gets a device on the account. Both inboxes and the other devices are told, and any trusted device can sign it out. |
 | **Code guessing** | 5 tries per code, 3 codes/hour, 30 counted guesses/day per address -> <= 3e-5 success per day per address. |
 | **DoS** | An attacker can spend an address's 3 sends/hour or (with live codes, which mail the victim) its 30 guesses/day. Accepted: standard OTP trade-off, time-bounded. |
 
@@ -270,6 +296,28 @@ Request `{ name, email, publicKeyJwk, deviceLabel?, acceptedTermsVersion?, email
 Request `{ emailProofToken }` from a `verify_email` code for the account's own email.
 * `200 { emailVerified: true, emailVerifiedAt }` (also when already verified). Then call `unlock-invited` again.
 * `400 { code: "EMAIL_PROOF_INVALID" }`, `403` (group-only / untrusted key), `404` (deleted account).
+
+### `/users/me/recovery-email` (signed, **trusted** account device)
+* `GET` -> `200 { maskedEmail: string | null, addedAt: string | null }`.
+* `POST /code { email }` -> `202 { sent, expiresInSeconds, resendAfterSeconds }`. `400 { code: "RECOVERY_EMAIL_SAME" }`
+  for the main inbox or the current recovery email; `429` / `503` as in `/users/email-code/request`.
+* `PUT { email, code }` -> `200 { maskedEmail, addedAt }`; code errors as in `/users/email-code/verify`.
+* `DELETE` -> `200 { maskedEmail: null, addedAt: null }`.
+
+### `/users/recovery-email/*` (unsigned)
+Every body has `email`, `emailProofToken` (purpose `sign_in`) and `recoveryEmail`. Any problem with a proof is
+`400 { code: "EMAIL_PROOF_INVALID" }`: start again with a code to the main inbox.
+* `POST /request` -> `202 { sent, expiresInSeconds, resendAfterSeconds }`, whether or not the address matches.
+* `POST /verify { ..., code }` -> `200 { recoveryProofToken, expiresInSeconds }`; code errors as in `/users/email-code/verify`.
+* `POST /sign-in { ..., recoveryProofToken, publicKeyJwk, deviceLabel?, canChooseDevice?, removeKid? }`
+  -> `200 { personId, name, email, groups, removedDevice }`, or the 409 below.
+
+### Choosing a device on a full account
+Passkey, backup code, account link, device link and recovery email accept `canChooseDevice: true` and
+`removeKid`. On a full account the first call answers, only after the proof is accepted,
+`409 { code: "DEVICE_LIMIT_REACHED", devices: [{ kid, label, lastUsedAt }] }`, least recently used first.
+Send the same request again with `removeKid`. The backup code, link or proof is not used up by the 409.
+Without `canChooseDevice` (older clients) the least recently used device is removed automatically.
 
 ### `POST /users/device-auth/request` (unsigned, unchanged contract)
 Request `{ email, publicKeyJwk, deviceLabel? }` -> `200 { requiresApproval, hasRegisteredDevices, requestId, code, pollToken }`
@@ -372,5 +420,9 @@ supports it.** Recommended: ship a frontend that feature-detects (`POST /users/e
   unsigned (`EMAIL_IN_USE`).
 * Verifying via `POST /users/me/email-verification` does not review other keys already on the account;
   the device list (`GET /users/device-auth/devices`) is the place to review them.
-* Lost-inbox + lost-all-devices on a verified account remains unrecoverable without a passkey or
-  recovery codes (deliberate: the inbox alone must not take over a verified account).
+* Losing all devices on a verified account remains unrecoverable without a passkey, a recovery code or a
+  recovery email (deliberate: the main inbox alone must not take over a verified account). The recovery
+  email does not help someone who lost the main inbox: both are needed.
+* Whoever holds the main inbox can use up the account's recovery requests for the day. Passkeys, backup
+  codes and approval still work.
+* `unlock-invited` and group-only device links never ask which device to remove.

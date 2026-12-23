@@ -489,13 +489,42 @@ export function buildDeviceApprovalPushPayload(deviceLabel?: string | null): Dev
   };
 }
 
+export interface RecoverySignInPushPayload {
+  kind: 'recovery_sign_in';
+  title: 'New device signed in';
+  body: string;
+  tag: 'splitr-recovery-sign-in';
+  url: '/';
+}
+
+/** Security push after a sign-in with the recovery email. Carries no address, only the device name. */
+export function buildRecoverySignInPushPayload(deviceLabel?: string | null): RecoverySignInPushPayload {
+  return {
+    kind: 'recovery_sign_in',
+    title: 'New device signed in',
+    body: `Your recovery email was used to sign in on ${sanitizePushDeviceLabel(deviceLabel)}. If this wasn't you, open Splitr and check your devices.`,
+    tag: 'splitr-recovery-sign-in',
+    url: '/',
+  };
+}
+
+/** The new device has no push subscription yet, so this reaches the other devices only. */
+export function sendRecoverySignInPush(personId: string, deviceLabel?: string | null) {
+  return deliverPush(personId, buildRecoverySignInPushPayload(deviceLabel), {
+    urgency: 'high',
+    topic: pushTopicFor('recovery_sign_in', personId),
+    onlyTrustedDevices: true,
+  });
+}
+
 export type PushKind =
   | 'nudge'
   | 'settlement_pending'
   | 'expense_confirm'
   | 'expense_disputed'
   | 'member_recovery_issued'
-  | 'device_approval_request';
+  | 'device_approval_request'
+  | 'recovery_sign_in';
 
 /**
  * Push-service collapse key: an undelivered message for the same kind+group is

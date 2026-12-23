@@ -30,6 +30,15 @@ import {
   verifyMyEmailHandler,
 } from '@/controllers/emailVerification';
 import {
+  confirmRecoveryEmailHandler,
+  getRecoveryEmailHandler,
+  removeRecoveryEmailHandler,
+  requestRecoveryEmailHandler,
+  requestRecoverySignInHandler,
+  signInWithRecoveryEmailHandler,
+  verifyRecoverySignInHandler,
+} from '@/controllers/recoveryEmail';
+import {
   authenticateAccountDevice,
   enforceIdempotency,
   requireTrustedDevice,
@@ -37,6 +46,7 @@ import {
 } from '@/middleware/auth';
 import {
   accountLinkCompleteSchema,
+  confirmRecoveryEmailSchema,
   createUserSchema,
   deleteAccountSchema,
   deviceAuthRequestSchema,
@@ -44,6 +54,10 @@ import {
   emailCodeVerifySchema,
   pushSubscribeSchema,
   pushUnsubscribeSchema,
+  recoveryEmailSchema,
+  recoverySignInRequestSchema,
+  recoverySignInSchema,
+  recoverySignInVerifySchema,
   respondDeviceApprovalSchema,
   unlockInvitedSchema,
   updateUpiSchema,
@@ -75,6 +89,53 @@ userRouter.post(
   validateBody(verifyMyEmailSchema),
   enforceIdempotency,
   verifyMyEmailHandler
+);
+
+// Recovery email: managed from a trusted device...
+userRouter.get(
+  '/me/recovery-email',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  getRecoveryEmailHandler
+);
+userRouter.post(
+  '/me/recovery-email/code',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(recoveryEmailSchema),
+  enforceIdempotency,
+  requestRecoveryEmailHandler
+);
+userRouter.put(
+  '/me/recovery-email',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(confirmRecoveryEmailSchema),
+  enforceIdempotency,
+  confirmRecoveryEmailHandler
+);
+userRouter.delete(
+  '/me/recovery-email',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  enforceIdempotency,
+  removeRecoveryEmailHandler
+);
+// ...and used, with proof of the main inbox, by a device that is not signed in.
+userRouter.post(
+  '/recovery-email/request',
+  validateBody(recoverySignInRequestSchema),
+  requestRecoverySignInHandler
+);
+userRouter.post(
+  '/recovery-email/verify',
+  validateBody(recoverySignInVerifySchema),
+  verifyRecoverySignInHandler
+);
+userRouter.post(
+  '/recovery-email/sign-in',
+  validateBody(recoverySignInSchema),
+  signInWithRecoveryEmailHandler
 );
 
 // Authenticated email -> personId resolution for "Add friend" (POST /users no longer returns ids

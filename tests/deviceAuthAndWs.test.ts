@@ -427,6 +427,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       const session = createMockSession();
       t.mock.method(mongoose, 'startSession', async () => session as any);
       const token = 'acc-link-token-123456';
+      t.mock.method(DeviceAuthRequest, 'findOne', () => createQueryMock({ _id: newObjectId(), person: personId }));
       t.mock.method(DeviceAuthRequest, 'findOneAndUpdate', async () => ({
         _id: newObjectId(),
         person: personId,

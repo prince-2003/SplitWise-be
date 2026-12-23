@@ -4,8 +4,10 @@ import { Group } from "@/models/group";
 import { Person } from "@/models/user";
 import { computeKid, generateToken } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
+import { assertDeviceChoice } from "@/services/deviceAuth/shared";
 import {
   capGroupKeys,
+  DeviceLimitOptions,
   DeviceRevocationNotification,
   emitDeviceRevocationNotifications,
   matchesKid,
@@ -83,7 +85,8 @@ export const completeDeviceLink = async (
   groupId: string,
   linkToken: string,
   publicKeyJwk: Jwk,
-  deviceLabel?: string
+  deviceLabel?: string,
+  choice: DeviceLimitOptions = {}
 ): Promise<{
   personId: string;
   person: { _id: string; name: string; email: string };
@@ -93,15 +96,29 @@ export const completeDeviceLink = async (
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
   const label = (deviceLabel || "Linked device").slice(0, 60);
   const addedAt = new Date().toISOString();
+  const usableLink = () => ({
+    group: groupId,
+    deviceLinkToken: linkToken,
+    deviceLinkExpiresAt: { $gt: new Date() },
+  });
+
+  if (choice.mustChoose) {
+    const link = await Balance.findOne(usableLink())
+      .select("person deviceLinkTrusted deviceLinkKid")
+      .lean();
+    // Other links only reach this group and never push out an account device.
+    if (link?.deviceLinkTrusted) {
+      await assertDeviceChoice(String(link.person), kid, {
+        ...choice,
+        keepKid: link.deviceLinkKid ?? undefined,
+      });
+    }
+  }
 
   const { personIdStr, personDoc, trustedForAccount, notifications, removedDevice } =
     await runInTransaction(async (session) => {
       const balance = await Balance.findOneAndUpdate(
-        {
-          group: groupId,
-          deviceLinkToken: linkToken,
-          deviceLinkExpiresAt: { $gt: new Date() },
-        },
+        usableLink(),
         {
           $set: {
             deviceLinkToken: null,
@@ -128,7 +145,7 @@ export const completeDeviceLink = async (
             pIdStr,
             { kid, jwk: safeJwk, label, addedAt },
             session,
-            { keepKid: balance.deviceLinkKid ?? undefined }
+            { ...choice, keepKid: balance.deviceLinkKid ?? undefined }
           )
         : {
             accountKeys: ((await Person.findById(pIdStr).select("publicKeys").session(session).lean())

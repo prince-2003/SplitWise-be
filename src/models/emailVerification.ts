@@ -1,10 +1,10 @@
 import { Schema, model, Document } from 'mongoose';
 
-export const EMAIL_VERIFICATION_PURPOSES = ['sign_in', 'verify_email'] as const;
+export const EMAIL_VERIFICATION_PURPOSES = ['sign_in', 'verify_email', 'recovery_add', 'recovery_sign_in'] as const;
 export type EmailVerificationPurpose = (typeof EMAIL_VERIFICATION_PURPOSES)[number];
 
 /**
- * One document per (email, purpose): requesting a code while one is still valid re-sends it, so at most
+ * One document per (email, purpose), or per (account + recovery address, purpose): requesting a code while one is still valid re-sends it, so at most
  * one code (and at most one unexpired proof token) is ever live for an address and purpose.
  * Nothing here is reversible to the address or the code: `emailHash` and `codeHash` are peppered
  * HMACs and `proofTokenHash` is a SHA-256 of a 256-bit random token.

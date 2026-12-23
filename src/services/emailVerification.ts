@@ -76,26 +76,33 @@ function deriveCode(emailHash: string, purpose: EmailVerificationPurpose, salt: 
   return String(n % 1_000_000).padStart(6, '0');
 }
 
-const logHash = (emailHash: string) => emailHash.slice(0, 12);
+export const logHash = (emailHash: string) => emailHash.slice(0, 12);
 
-function rateLimited(code: string, message: string, retryAfterMs: number): TooManyRequestsError {
+export function rateLimited(code: string, message: string, retryAfterMs: number): TooManyRequestsError {
   return new TooManyRequestsError(message, {
     code,
     retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)),
   });
 }
 
+/** The answer to every accepted code request, whoever asked and whether or not anything was sent. */
+export const EMAIL_CODE_SENT = {
+  sent: true as const,
+  expiresInSeconds: Math.round(EMAIL_CODE_TTL_MS / 1000),
+  resendAfterSeconds: Math.round(EMAIL_CODE_RESEND_COOLDOWN_MS / 1000),
+};
+
 /**
- * Emails a 6-digit code for `email` + `purpose`: a fresh one, or the still-valid earlier one again
- * (a new request never replaces a live code, so it cannot be used to reset its attempt budget).
- * Never looks the address up: known, unknown and deleted addresses get the identical response,
- * so this endpoint is not an account-existence oracle.
+ * Applies the send limits and makes sure there is a live code for `email` + `purpose`: a fresh one,
+ * or the still-valid earlier one again (a new request never replaces a live code, so it cannot be
+ * used to reset its attempt budget). Sends nothing and looks nothing up. `email` may be any key that
+ * ties the code to what it proves (see `recoverySubject`).
  */
-export async function requestEmailCode(input: {
+export async function issueEmailCode(input: {
   email: string;
   purpose: EmailVerificationPurpose;
   ip?: string;
-}): Promise<{ sent: true; expiresInSeconds: number; resendAfterSeconds: number }> {
+}): Promise<{ code: string; emailHashPrefix: string; discard: () => Promise<void> }> {
   if (!isEmailDeliveryAvailable()) {
     verificationLogger.error('email_code.delivery_unconfigured');
     throw new ServiceUnavailableError(
@@ -206,25 +213,50 @@ export async function requestEmailCode(input: {
       code: EMAIL_CODE_ERRORS.SEND_FAILED,
     });
   }
-  const code = deriveCode(emailHash, purpose, state!.codeSalt!);
+  const codeHash = state!.codeHash;
+  verificationLogger.info('email_code.issued', { purpose, emailHash: logHash(emailHash) });
+  return {
+    code: deriveCode(emailHash, purpose, state!.codeSalt!),
+    emailHashPrefix: logHash(emailHash),
+    // For a code that never reached the user, so it cannot be guessed while unseen.
+    discard: async () => {
+      if (!issued) return;
+      await EmailVerification.updateOne(
+        { emailHash, purpose, codeHash },
+        { $set: { codeHash: null, codeExpiresAt: null } }
+      ).catch(() => undefined);
+    },
+  };
+}
+
+/**
+ * Emails a 6-digit code for `email` + `purpose`. Never looks the address up: known, unknown and
+ * deleted addresses get the identical response, so this endpoint is not an account-existence oracle.
+ * `subject` binds the code to more than the address; `account` (masked) is shown in the email.
+ */
+export async function requestEmailCode(input: {
+  email: string;
+  purpose: EmailVerificationPurpose;
+  ip?: string;
+  subject?: string;
+  account?: string;
+}): Promise<typeof EMAIL_CODE_SENT> {
+  const email = normalizeEmail(input.email);
+  const { purpose } = input;
+  const issued = await issueEmailCode({ email: input.subject ?? email, purpose, ip: input.ip });
 
   // Deleted-account placeholders are not real mailboxes: respond identically but never send.
   if (!isDeletedAccountEmail(email)) {
     try {
       await emailDelivery.sendCodeEmail({
         to: email,
-        code,
+        code: issued.code,
         purpose,
-        emailHashPrefix: logHash(emailHash),
+        account: input.account,
+        emailHashPrefix: issued.emailHashPrefix,
       });
     } catch (err) {
-      // The code never reached the user: drop it so it cannot be guessed while unseen.
-      if (issued) {
-        await EmailVerification.updateOne(
-          { emailHash, purpose, codeHash: state!.codeHash },
-          { $set: { codeHash: null, codeExpiresAt: null } }
-        ).catch(() => undefined);
-      }
+      await issued.discard();
       if (err instanceof EmailUnavailableError) {
         throw new ServiceUnavailableError(
           'Email codes are temporarily unavailable. Please try again later.',
@@ -238,12 +270,7 @@ export async function requestEmailCode(input: {
     }
   }
 
-  verificationLogger.info('email_code.issued', { purpose, emailHash: logHash(emailHash) });
-  return {
-    sent: true,
-    expiresInSeconds: Math.round(EMAIL_CODE_TTL_MS / 1000),
-    resendAfterSeconds: Math.round(EMAIL_CODE_RESEND_COOLDOWN_MS / 1000),
-  };
+  return EMAIL_CODE_SENT;
 }
 
 const expiredCodeError = () =>

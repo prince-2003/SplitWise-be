@@ -12,6 +12,7 @@ export const WS_SERVER_EVENTS = {
   ACCOUNT_DELETED: 'account:deleted',
   GROUP_KICKED: 'group:kicked',
   GROUP_MEMBER_RECOVERY_ISSUED: 'group:member_recovery_issued',
+  ACCOUNT_RECOVERY_SIGN_IN: 'account:recovery_sign_in',
 } as const;
 
 export const WS_CLIENT_EVENTS = {

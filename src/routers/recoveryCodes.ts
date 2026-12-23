@@ -6,7 +6,7 @@ import {
   enforceIdempotency,
   requireTrustedDevice,
 } from '@/middleware/auth';
-import { validateBody } from '@/middleware/validate';
+import { deviceChoiceOf, deviceChoiceShape, validateBody } from '@/middleware/validate';
 import {
   generateRecoveryCodesForPerson,
   getRecoveryCodesStatus,
@@ -27,7 +27,8 @@ const recoveryAttemptLimiter = rateLimit({
   message: { message: 'Too many recovery attempts, please try again later.' },
 });
 
-const recoverWithCodeSchema = z.object({
+export const recoverWithCodeSchema = z.object({
+  ...deviceChoiceShape,
   email: z.string().trim().toLowerCase().email('Valid email is required.'),
   code: z.string().trim().min(1, 'Recovery code is required.').max(64),
   publicKeyJwk: z
@@ -89,7 +90,7 @@ recoveryCodesRouter.post(
           'Too many recovery attempts for this account, please try again later.'
         );
       }
-      const result = await recoverWithCode(req.body);
+      const result = await recoverWithCode(req.body, deviceChoiceOf(req.body));
       return res.status(200).json(result);
     } catch (error) {
       return sendErrorResponse(res, error);

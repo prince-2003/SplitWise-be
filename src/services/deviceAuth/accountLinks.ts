@@ -1,11 +1,12 @@
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Person } from "@/models/user";
 import { generateToken, sha256Hex } from "@/utils/crypto";
-import { parsePublicKeyJwk } from "@/utils/deviceKeys";
+import { DeviceLimitOptions, parsePublicKeyJwk } from "@/utils/deviceKeys";
 import { BadRequestError, NotFoundError } from "@/utils/errors";
 import { QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { clearPendingApprovalsForPerson } from "./approvals";
 import {
+  assertDeviceChoice,
   authorizeKeyAcrossAllGroups,
   deviceAuthLogger,
   emitAccountInvalidation,
@@ -57,26 +58,24 @@ export const createAccountLink = async (personId: string, creatorKid?: string) =
 export const completeAccountLink = async (
   accountLinkToken: string,
   publicKeyJwk: Jwk,
-  deviceLabel?: string
+  deviceLabel?: string,
+  choice: DeviceLimitOptions = {}
 ) => {
   // Validate the JWK curve point BEFORE consuming the one-time accountLinkToken
-  parsePublicKeyJwk(publicKeyJwk);
+  const { kid: newKid } = parsePublicKeyJwk(publicKeyJwk);
 
-  const tokenHash = sha256Hex(accountLinkToken.trim());
-  const doc = await DeviceAuthRequest.findOneAndUpdate(
-    {
-      kind: "account_link",
-      tokenHash,
-      status: "pending",
-      expiresAt: { $gt: new Date() },
-    },
-    { $set: { status: "completed" } },
-    { returnDocument: 'after' }
-  );
-  if (!doc) {
+  const usableLink = () => ({
+    kind: "account_link" as const,
+    tokenHash: sha256Hex(accountLinkToken.trim()),
+    status: "pending" as const,
+    expiresAt: { $gt: new Date() },
+  });
+  const invalidLink = () => {
     deviceAuthLogger.warn("device_auth.account_link_invalid_or_expired");
-    throw new BadRequestError("Account link expired or already used.");
-  }
+    return new BadRequestError("Account link expired or already used.");
+  };
+  const doc = await DeviceAuthRequest.findOne(usableLink()).lean();
+  if (!doc) throw invalidLink();
 
   const personId = doc.person.toString();
   const person = await Person.findById(personId).select("name email").lean();
@@ -84,11 +83,21 @@ export const completeAccountLink = async (
     throw new NotFoundError("Account not found.");
   }
 
+  const limit = { ...choice, keepKid: doc.kid };
+  await assertDeviceChoice(personId, newKid, limit);
   const { kid, secrets: groups, removedDevice } = await authorizeKeyAcrossAllGroups(
     personId,
     publicKeyJwk,
     deviceLabel,
-    { keepKid: doc.kid }
+    limit,
+    async (session) => {
+      const used = await DeviceAuthRequest.findOneAndUpdate(
+        usableLink(),
+        { $set: { status: "completed" } },
+        { returnDocument: "after", session }
+      );
+      if (!used) throw invalidLink();
+    }
   );
   await clearPendingApprovalsForPerson(personId, { personId, kid });
   emitAccountInvalidation(personId, { personId, kid });

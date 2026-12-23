@@ -106,7 +106,7 @@ export const runSupport = async (argv: string[]): Promise<string[]> => {
   if (command === 'unlock-email') {
     const p = await findPerson(a);
     out.push(
-      `${p.email}: the next email-code sign-in may replace ALL their devices, passkeys and recovery codes.`
+      `${p.email}: the next email-code sign-in may replace ALL their devices, passkeys, recovery codes and recovery email.`
     );
     if (apply) await Person.updateOne({ _id: p._id }, { $set: { emailVerifiedAt: null } });
     done();
@@ -152,7 +152,7 @@ export const runSupport = async (argv: string[]): Promise<string[]> => {
     if (isDeletedAccountEmail(p.email) || p.suspendedEmail) {
       throw new Error('That account is already deleted or suspended.');
     }
-    out.push(`Suspend ${p.name} <${p.email}>: removes every device, passkey and recovery code.`);
+    out.push(`Suspend ${p.name} <${p.email}>: removes every device, passkey, recovery code and the recovery email.`);
     if (apply) {
       await runInTransaction(async (session) => {
         await Person.updateOne(
@@ -161,6 +161,8 @@ export const runSupport = async (argv: string[]): Promise<string[]> => {
             $set: {
               email: `suspended+${p._id}@suspended.invalid`,
               suspendedEmail: p.email,
+              recoveryEmail: null,
+              recoveryEmailAddedAt: null,
               publicKeys: [],
               passkeys: [],
               recoveryCodes: [],

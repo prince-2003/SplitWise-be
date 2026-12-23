@@ -1,6 +1,6 @@
 import { logger } from '@/utils/logger';
 import { EmailSendError, GmailConfig, isSimpleEmailAddress, sendGmailMessage } from './gmail';
-import { CodeEmailPurpose, renderCodeEmail } from './template';
+import { CodeEmailPurpose, NoticeEmail, renderCodeEmail, renderNoticeEmail, RenderedEmail } from './template';
 
 const emailLogger = logger.child({ component: 'email' });
 
@@ -41,51 +41,73 @@ export function isEmailDeliveryAvailable(env: NodeJS.ProcessEnv = process.env): 
   return env.NODE_ENV !== 'production' || getGmailConfigFromEnv(env) !== null;
 }
 
+/** Sends one rendered email, or only logs that it would have been sent when there are no credentials. */
+async function deliver(
+  to: string,
+  render: () => RenderedEmail,
+  log: { purpose: string; emailHash: string },
+  developmentCode?: string
+): Promise<CodeDeliveryResult> {
+  const config = getGmailConfigFromEnv();
+  if (!config) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new EmailUnavailableError();
+    }
+    // Development without credentials: never send. The code itself is only printed when
+    // NODE_ENV is explicitly "development" (local testing); never in test/staging/production.
+    emailLogger.info('email.would_be_sent', {
+      ...log,
+      ...(process.env.NODE_ENV === 'development' && developmentCode ? { developmentCode } : {}),
+    });
+    return 'logged';
+  }
+  const rendered = render();
+  try {
+    await sendGmailMessage(config, { to, ...rendered });
+  } catch (err) {
+    emailLogger.error('email.send_failed', {
+      ...log,
+      stage: err instanceof EmailSendError ? err.stage : 'build',
+      status: err instanceof EmailSendError ? err.status : null,
+      reason: err instanceof EmailSendError ? err.reason : 'internal',
+    });
+    throw err;
+  }
+  emailLogger.info('email.sent', log);
+  return 'sent';
+}
+
 /**
  * Delivery seam (an object so tests can `t.mock.method(emailDelivery, 'sendCodeEmail', ...)`).
  * `emailHashPrefix` is the only recipient identifier that may appear in logs.
  */
 export const emailDelivery = {
-  async sendCodeEmail(input: {
+  sendCodeEmail(input: {
     to: string;
     code: string;
     purpose: CodeEmailPurpose;
+    /** Masked main address, for recovery codes. */
+    account?: string;
     emailHashPrefix: string;
   }): Promise<CodeDeliveryResult> {
-    const config = getGmailConfigFromEnv();
-    if (!config) {
-      if (process.env.NODE_ENV === 'production') {
-        throw new EmailUnavailableError();
-      }
-      // Development without credentials: never send. The code itself is only printed when
-      // NODE_ENV is explicitly "development" (local testing); never in test/staging/production.
-      emailLogger.info('email.code_would_be_sent', {
-        purpose: input.purpose,
-        emailHash: input.emailHashPrefix,
-        ...(process.env.NODE_ENV === 'development' ? { developmentCode: input.code } : {}),
-      });
-      return 'logged';
-    }
-    const rendered = renderCodeEmail(input.code, input.purpose);
-    try {
-      await sendGmailMessage(config, { to: input.to, ...rendered });
-    } catch (err) {
-      emailLogger.error('email.send_failed', {
-        purpose: input.purpose,
-        emailHash: input.emailHashPrefix,
-        stage: err instanceof EmailSendError ? err.stage : 'build',
-        status: err instanceof EmailSendError ? err.status : null,
-        reason: err instanceof EmailSendError ? err.reason : 'internal',
-      });
-      throw err;
-    }
-    emailLogger.info('email.code_sent', {
-      purpose: input.purpose,
+    return deliver(
+      input.to,
+      () => renderCodeEmail(input.code, input.purpose, input.account),
+      { purpose: input.purpose, emailHash: input.emailHashPrefix },
+      input.code
+    );
+  },
+  sendNoticeEmail(input: {
+    to: string;
+    notice: NoticeEmail;
+    emailHashPrefix: string;
+  }): Promise<CodeDeliveryResult> {
+    return deliver(input.to, () => renderNoticeEmail(input.notice), {
+      purpose: input.notice.kind,
       emailHash: input.emailHashPrefix,
     });
-    return 'sent';
   },
 };
 
 export { renderCodeEmail } from './template';
-export type { CodeEmailPurpose } from './template';
+export type { CodeEmailPurpose, NoticeEmail } from './template';

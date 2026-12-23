@@ -9,6 +9,8 @@ export interface IWebAuthnChallenge extends Document {
   challenge: string;
   purpose: WebAuthnChallengePurpose;
   person: Types.ObjectId | null;
+  /** Set once an assertion was accepted but the sign-in did not finish: only that device may retry it. */
+  kid?: string | null;
   expiresAt: Date;
 }
 
@@ -31,6 +33,10 @@ const webauthnChallengeSchema = new Schema<IWebAuthnChallenge>(
     person: {
       type: Schema.Types.ObjectId,
       ref: 'Person',
+      default: null,
+    },
+    kid: {
+      type: String,
       default: null,
     },
     expiresAt: {

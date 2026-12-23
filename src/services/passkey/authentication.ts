@@ -7,7 +7,8 @@ import {
   WebAuthnChallenge,
 } from '@/models/webauthnChallenge';
 import { completeTrustedDeviceRecovery } from '@/services/deviceAuth';
-import { parsePublicKeyJwk } from '@/utils/deviceKeys';
+import { assertDeviceChoice } from '@/services/deviceAuth/shared';
+import { DeviceLimitOptions, parsePublicKeyJwk } from '@/utils/deviceKeys';
 import {
   BadRequestError,
   UnauthorizedError,
@@ -87,13 +88,15 @@ export async function verifyPasskeyLogin(
     publicKeyJwk: Jwk;
     deviceLabel?: string;
   },
-  originHeader?: string
+  originHeader?: string,
+  limit: DeviceLimitOptions = {}
 ) {
-  const { safeJwk } = parsePublicKeyJwk(input.publicKeyJwk);
+  const { safeJwk, kid: newKid } = parsePublicKeyJwk(input.publicKeyJwk);
 
   const challengeDoc = await WebAuthnChallenge.findOneAndDelete({
     challengeId: input.challengeId,
     purpose: 'login',
+    kid: { $in: [null, newKid] },
     expiresAt: { $gt: new Date() },
   }).lean();
 
@@ -162,11 +165,13 @@ export async function verifyPasskeyLogin(
   let groups: { groupId: string; groupSecret: string }[];
   let removedDevice: string | undefined;
   try {
+    await assertDeviceChoice(personId, newKid, limit);
     const recovery = await completeTrustedDeviceRecovery(
       personId,
       safeJwk,
       input.deviceLabel,
-      [['account', 'passkeys']]
+      [['account', 'passkeys']],
+      limit
     );
     kid = recovery.kid;
     groups = recovery.secrets;
@@ -184,6 +189,8 @@ export async function verifyPasskeyLogin(
           challenge: challengeDoc.challenge,
           purpose: challengeDoc.purpose,
           person: challengeDoc.person ?? null,
+          // The accepted assertion can be presented again, but only to add this same device.
+          kid: newKid,
           expiresAt: challengeDoc.expiresAt,
         });
         passkeyLogger.warn('passkey.login_challenge_refunded_after_error', {

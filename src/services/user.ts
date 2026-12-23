@@ -16,6 +16,7 @@ import {
   invalidProofError,
   isEmailProofValid,
 } from '@/services/emailVerification';
+import { maskRecoveryEmail, sendNotice } from '@/services/recoveryEmail';
 import { sanitizePasskeySummary } from '@/services/passkey/config';
 import { buildDeletedEmail, isDeletedAccountEmail } from '@/utils/accountConstants';
 import { formatSafeMember, isDuplicateKeyError } from '@/services/group/shared';
@@ -211,6 +212,8 @@ type BindingPlan =
       balanceOps: BalanceKeyOp[];
       passkeyCount: number;
       hasRecoveryCodes: boolean;
+      /** Set by whoever held this account while its email was unproven; the inbox owner drops it. */
+      untrustedRecoveryEmail: string | null;
       /** True when binding would revoke anything (other keys, passkeys or recovery codes). */
       replaced: boolean;
     };
@@ -221,7 +224,7 @@ async function loadBindingPlan(
   session?: mongoose.ClientSession
 ): Promise<BindingPlan> {
   const personQuery = Person.findOne({ email }).select(
-    'publicKeys passkeys recoveryCodes emailVerifiedAt'
+    'publicKeys passkeys recoveryCodes emailVerifiedAt recoveryEmail'
   );
   if (session) personQuery.session(session);
   const person = await personQuery.lean();
@@ -269,6 +272,7 @@ async function loadBindingPlan(
     balanceOps,
     passkeyCount,
     hasRecoveryCodes,
+    untrustedRecoveryEmail: person.emailVerifiedAt ? null : (person.recoveryEmail ?? null),
     replaced: others.size > 0 || passkeyCount > 0 || hasRecoveryCodes,
   };
 }
@@ -399,7 +403,13 @@ export const signInWithEmailProof = async (
         { $set: { emailVerifiedAt: new Date() } },
         { session }
       );
-      return { kind: 'bound' as const, personId: plan.personId, revocations: [], replaced: false };
+      return {
+        kind: 'bound' as const,
+        personId: plan.personId,
+        revocations: [],
+        replaced: false,
+        droppedRecoveryEmail: null,
+      };
     }
     if (plan.replaced && !input.replaceExistingDevices) {
       throw otherDevicesConflict(plan);
@@ -416,6 +426,7 @@ export const signInWithEmailProof = async (
           emailVerifiedAt: new Date(),
           // Anything set through the replaced credentials (e.g. a squatter's UPI ID) is not trusted.
           ...(plan.hasAccountCredentials ? { upiId: null } : {}),
+          ...(plan.untrustedRecoveryEmail ? { recoveryEmail: null, recoveryEmailAddedAt: null } : {}),
         },
       },
       { session }
@@ -441,6 +452,7 @@ export const signInWithEmailProof = async (
       personId: plan.personId,
       revocations,
       replaced: plan.replaced,
+      droppedRecoveryEmail: plan.untrustedRecoveryEmail,
     };
   });
 
@@ -451,6 +463,14 @@ export const signInWithEmailProof = async (
     userLogger.warn('user.email_proof_replaced_devices', {
       personId: outcome.personId,
       revokedCount: outcome.revocations.length,
+    });
+  }
+  if (outcome.droppedRecoveryEmail) {
+    sendNotice(outcome.droppedRecoveryEmail, {
+      kind: 'recovery_removed',
+      to: 'recovery',
+      account: maskRecoveryEmail(email),
+      recovery: maskRecoveryEmail(outcome.droppedRecoveryEmail),
     });
   }
   return finish(outcome.personId, outcome.revocations, false, outcome.replaced);
@@ -677,7 +697,7 @@ export const updatePersonUpi = async (
 export const exportMyData = async (personId: string) => {
   const person = await Person.findById(personId)
     .select(
-      'name email upiId termsAcceptedVersion termsAcceptedAt passkeys.credentialId passkeys.label passkeys.backedUp passkeys.deviceType passkeys.createdAt passkeys.lastUsedAt createdAt'
+      'name email upiId termsAcceptedVersion termsAcceptedAt passkeys.credentialId passkeys.label passkeys.backedUp passkeys.deviceType passkeys.createdAt passkeys.lastUsedAt createdAt recoveryEmailAddedAt recoveryEmail'
     )
     .lean();
   if (!person) {
@@ -800,6 +820,9 @@ export const exportMyData = async (personId: string) => {
       id: person._id.toString(),
       name: person.name,
       email: person.email,
+      // Masked here too: the API never returns the full address.
+      recoveryEmail: maskRecoveryEmail(person.recoveryEmail),
+      recoveryEmailAddedAt: person.recoveryEmailAddedAt ?? null,
       upiId: person.upiId ?? null,
       createdAt: person.createdAt ?? null,
       termsAcceptedVersion: person.termsAcceptedVersion ?? null,
@@ -876,6 +899,8 @@ export const deleteMyAccount = async (
         $set: {
           name: 'Deleted user',
           email: buildDeletedEmail(personId),
+          recoveryEmail: null,
+          recoveryEmailAddedAt: null,
           upiId: null,
           publicKeys: [],
           passkeys: [],

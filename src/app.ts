@@ -173,6 +173,9 @@ export function createApp(): Express {
   app.post("/users", strictCreateLimiter);
   app.post("/users/email-code/request", strictCreateLimiter);
   app.post("/users/email-code/verify", strictCreateLimiter);
+  app.post("/users/recovery-email/request", strictCreateLimiter);
+  app.post("/users/recovery-email/verify", strictCreateLimiter);
+  app.post("/users/recovery-email/sign-in", strictCreateLimiter);
   app.post("/users/device-auth/request", strictCreateLimiter);
   app.get("/users/device-auth/:requestId/status", deviceStatusPollLimiter);
   app.post("/users/device-auth/account-link/complete", strictCreateLimiter);

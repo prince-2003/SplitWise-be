@@ -63,6 +63,21 @@ const ecPublicKeyJwkSchema = z.object({
 
 const emailProofTokenSchema = z.string().trim().min(20, 'Invalid emailProofToken.').max(200);
 
+const removeKidSchema = z.string().regex(/^[0-9a-f]{16}$/, 'Choose a device to remove.').optional();
+
+/** For sign-ins that may find the account full. Older clients send neither field. */
+export const deviceChoiceShape = {
+  /** This client can show the list of devices (409) and send `removeKid`. */
+  canChooseDevice: z.boolean().optional(),
+  removeKid: removeKidSchema,
+};
+
+/** Without `canChooseDevice` the least recently used device goes, so older clients still get in. */
+export const deviceChoiceOf = (body: { canChooseDevice?: boolean; removeKid?: string }) => ({
+  mustChoose: body.canChooseDevice === true,
+  removeKid: body.removeKid,
+});
+
 export const createUserSchema = z.object({
   name: z.string().trim().min(1, 'Name is required.').max(80),
   email: z.string().trim().toLowerCase().email('Valid email is required.'),
@@ -93,6 +108,26 @@ export const emailCodeVerifySchema = z.object({
 
 export const verifyMyEmailSchema = z.object({
   emailProofToken: emailProofTokenSchema,
+});
+
+const emailSchema = z.string().trim().toLowerCase().email('Valid email is required.').max(254);
+const emailCodeSchema = z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code from the email.');
+
+export const recoveryEmailSchema = z.object({ email: emailSchema });
+export const confirmRecoveryEmailSchema = recoveryEmailSchema.extend({ code: emailCodeSchema });
+
+/** Signing in with the recovery email: every step carries the proof of the main inbox. */
+export const recoverySignInRequestSchema = z.object({
+  email: emailSchema,
+  emailProofToken: emailProofTokenSchema,
+  recoveryEmail: emailSchema,
+});
+export const recoverySignInVerifySchema = recoverySignInRequestSchema.extend({ code: emailCodeSchema });
+export const recoverySignInSchema = recoverySignInRequestSchema.extend({
+  ...deviceChoiceShape,
+  recoveryProofToken: emailProofTokenSchema,
+  publicKeyJwk: ecPublicKeyJwkSchema,
+  deviceLabel: z.string().trim().max(80).optional(),
 });
 
 export const createGroupSchema = z.object({
@@ -259,6 +294,7 @@ export const renameMeSchema = z.object({
 });
 
 export const completeDeviceLinkSchema = z.object({
+  ...deviceChoiceShape,
   linkToken: z.string().trim().min(16, 'Invalid linkToken.'),
   deviceLabel: z.string().trim().max(80).optional(),
   publicKeyJwk: ecPublicKeyJwkSchema,
@@ -271,6 +307,7 @@ export const deviceAuthRequestSchema = z.object({
 });
 
 export const accountLinkCompleteSchema = z.object({
+  ...deviceChoiceShape,
   accountLinkToken: z.string().trim().min(16, 'Invalid accountLinkToken.'),
   deviceLabel: z.string().trim().max(80).optional(),
   publicKeyJwk: ecPublicKeyJwkSchema,
@@ -285,7 +322,7 @@ export const respondDeviceApprovalSchema = z
       .regex(/^\d{6}$/, 'Enter the 6-digit code shown on the new device.')
       .optional(),
     /** The device to remove when the account is full; removed in the same step as the approval. */
-    removeKid: z.string().regex(/^[0-9a-f]{16}$/, 'Choose a device to remove.').optional(),
+    removeKid: removeKidSchema,
   })
   .superRefine((val, ctx) => {
     if (val.action === 'deny' && val.removeKid) {

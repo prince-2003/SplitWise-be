@@ -5,7 +5,7 @@ import {
   enforceIdempotency,
   requireTrustedDevice,
 } from '@/middleware/auth';
-import { validateBody } from '@/middleware/validate';
+import { deviceChoiceOf, deviceChoiceShape, validateBody } from '@/middleware/validate';
 import {
   createPasskeyLoginOptions,
   createPasskeyRegistrationOptions,
@@ -46,7 +46,8 @@ const passkeyLoginOptionsSchema = z.object({
     .or(z.literal('')),
 });
 
-const passkeyLoginVerifySchema = z.object({
+export const passkeyLoginVerifySchema = z.object({
+  ...deviceChoiceShape,
   challengeId: z.string().trim().min(1, 'challengeId is required.'),
   assertion: z
     .object({
@@ -172,7 +173,7 @@ passkeyRouter.post(
     try {
       const originHeader =
         typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-      const result = await verifyPasskeyLogin(req.body, originHeader);
+      const result = await verifyPasskeyLogin(req.body, originHeader, deviceChoiceOf(req.body));
       return res.status(200).json(result);
     } catch (error) {
       return sendErrorResponse(res, error);

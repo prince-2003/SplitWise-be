@@ -8,6 +8,15 @@ import {
 } from '@/services/emailVerification';
 import { sendErrorResponse } from '@/utils/errors';
 
+/** Error response that also tells rate-limited clients when to retry. */
+export const sendCodeErrorResponse = (res: Response, error: unknown) => {
+  const retry = (error as { details?: { retryAfterSeconds?: unknown } } | null)?.details?.retryAfterSeconds;
+  if (retry) {
+    res.setHeader('Retry-After', String(retry));
+  }
+  return sendErrorResponse(res, error);
+};
+
 /** POST /users/email-code/request (unauthenticated). Same 202 for known, unknown and deleted emails. */
 export const requestEmailCodeHandler = async (req: Request, res: Response) => {
   try {
@@ -18,11 +27,7 @@ export const requestEmailCodeHandler = async (req: Request, res: Response) => {
     });
     return res.status(202).json(result);
   } catch (error) {
-    const retry = (error as { details?: { retryAfterSeconds?: unknown } } | null)?.details?.retryAfterSeconds;
-    if (retry) {
-      res.setHeader('Retry-After', String(retry));
-    }
-    return sendErrorResponse(res, error);
+    return sendCodeErrorResponse(res, error);
   }
 };
 
@@ -37,11 +42,7 @@ export const verifyEmailCodeHandler = async (req: Request, res: Response) => {
     });
     return res.status(200).json(result);
   } catch (error) {
-    const retry = (error as { details?: { retryAfterSeconds?: unknown } } | null)?.details?.retryAfterSeconds;
-    if (retry) {
-      res.setHeader('Retry-After', String(retry));
-    }
-    return sendErrorResponse(res, error);
+    return sendCodeErrorResponse(res, error);
   }
 };
 

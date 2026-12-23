@@ -5,7 +5,7 @@ import { DeviceAuthRequest, IDeviceAuthRequest } from "@/models/deviceAuth";
 import { Person } from "@/models/user";
 import { getCoordinationAdapter } from "@/utils/coordination";
 import { generateToken, safeStringEqual, sha256Hex } from "@/utils/crypto";
-import { DeviceLimitOptions, parsePublicKeyJwk, pickDeviceToRemove } from "@/utils/deviceKeys";
+import { DeviceLimitOptions, parsePublicKeyJwk } from "@/utils/deviceKeys";
 import {
   BadRequestError,
   ForbiddenError,
@@ -21,6 +21,7 @@ import {
   QueryInvalidationActor,
 } from "@/ws/deviceAuthWs";
 import {
+  assertDeviceChoice,
   authorizeKeyAcrossAllGroups,
   deviceAuthLogger,
   emitAccountInvalidation,
@@ -109,7 +110,9 @@ export async function completeTrustedDeviceRecovery(
   personId: string,
   publicKeyJwk: Jwk,
   deviceLabel: string | undefined,
-  extraInvalidationKeys: string[][] = []
+  extraInvalidationKeys: string[][] = [],
+  limit: DeviceLimitOptions = {},
+  useProof?: (session: mongoose.ClientSession) => Promise<void>
 ): Promise<{
   kid: string;
   secrets: { groupId: string; groupSecret: string }[];
@@ -118,7 +121,9 @@ export async function completeTrustedDeviceRecovery(
   const { kid, secrets, removedDevice } = await authorizeKeyAcrossAllGroups(
     personId,
     publicKeyJwk,
-    deviceLabel
+    deviceLabel,
+    limit,
+    useProof
   );
 
   await clearPendingApprovalsForPerson(personId, { personId, kid });
@@ -516,8 +521,7 @@ export const respondToDeviceApproval = async (
     const newKey = await verifyApprovalCode(requestId, verifiedPersonId, code, actor);
     // Only after the code is right: a full account answers 409 with the devices to choose from and
     // the request stays pending. Checked again inside the transaction that adds the key.
-    const account = await Person.findById(verifiedPersonId).select("publicKeys").lean();
-    pickDeviceToRemove(account?.publicKeys ?? [], parsePublicKeyJwk(newKey).kid, limit);
+    await assertDeviceChoice(verifiedPersonId, parsePublicKeyJwk(newKey).kid, limit);
   }
 
   // Atomically claim the pending request to prevent concurrent approve/deny races

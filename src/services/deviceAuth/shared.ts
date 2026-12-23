@@ -1,3 +1,4 @@
+import type mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { Group } from "@/models/group";
 import { Person } from "@/models/user";
@@ -8,6 +9,7 @@ import {
   emitDeviceRevocationNotifications,
   matchesKid,
   parsePublicKeyJwk,
+  pickDeviceToRemove,
   recordDeviceRevocations,
   upsertPersonPublicKey,
 } from "@/utils/deviceKeys";
@@ -45,6 +47,21 @@ export function emitAccountInvalidation(
 }
 
 /**
+ * For a client that can show the list: 409 with the devices when `kid` does not fit and no valid one
+ * was chosen. Call it once the proof is known to be good and before using it up, so that asking
+ * costs nothing. The transaction that adds the key decides again.
+ */
+export async function assertDeviceChoice(
+  personId: string,
+  kid: string,
+  limit: DeviceLimitOptions
+): Promise<void> {
+  if (!limit.mustChoose) return;
+  const account = await Person.findById(personId).select("publicKeys").lean();
+  pickDeviceToRemove(account?.publicKeys ?? [], kid, limit);
+}
+
+/**
  * Registers a device's ECDSA P-256 public key in `Person.publicKeys[]` and across the groups the
  * user belongs to, returning `{ groupId, groupSecret }[]` so the new device unlocks account-wide
  * access.
@@ -55,12 +72,14 @@ export function emitAccountInvalidation(
  * merely invited the email stay locked (`lockedCount`) until the owner verifies the address.
  *
  * On a full account one device is removed (see `pickDeviceToRemove`); `removedDevice` is its label.
+ * `useProof` runs in the same transaction: a one-time proof is used up exactly when the key is added.
  */
 export async function authorizeKeyAcrossAllGroups(
   personId: string,
   publicKeyJwk: Jwk,
   deviceLabel?: string,
-  limit: DeviceLimitOptions = {}
+  limit: DeviceLimitOptions = {},
+  useProof?: (session: mongoose.ClientSession) => Promise<void>
 ): Promise<{
   kid: string;
   secrets: { groupId: string; groupSecret: string }[];
@@ -72,6 +91,7 @@ export async function authorizeKeyAcrossAllGroups(
   const now = new Date();
 
   const { secrets, revocations, lockedCount, removedDevice } = await runInTransaction(async (session) => {
+    await useProof?.(session);
     const account = await upsertPersonPublicKey(
       personId,
       {

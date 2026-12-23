@@ -10,7 +10,7 @@ This document describes the complete v2 API contract, ECDSA P-256 authentication
 - **Algorithm:** WebCrypto ECDSA **P-256** (`namedCurve: 'P-256'`) with **SHA-256** and **IEEE P1363** signature format (WebCrypto's default output for `SubtleCrypto.sign`), base64-encoded.
 - **Public Key JWK:** `{ kty: 'EC', crv: 'P-256', x: string, y: string, ext: true }`.
 - **Canonical `kid`:** `sha256Hex("${jwk.x}:${jwk.y}").slice(0, 16)`.
-- **Key Stores (max 5 account devices; the least recently used gives way):**
+- **Key Stores (max 5 account devices; on a full account the user picks which one gives way):**
   - **Account-level (`Person.publicKeys[]`):** Account-trusted devices registered at sign-up (`POST /users`), first group join/claim, device linking (`trustedForAccount: true`), or account-wide device approval / account-link.
   - **Group-level (`Balance.publicKeys[]`):** Per-group device keys (`{ kid, jwk, label, addedAt, trustedForAccount }`). Group-only or owner-recovered keys have `trustedForAccount: false` and cannot manage account-wide settings until verified from a trusted device.
 

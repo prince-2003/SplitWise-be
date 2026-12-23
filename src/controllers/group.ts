@@ -27,6 +27,7 @@ import {
 } from '@/services/group';
 import { createNudge } from '@/services/nudges';
 import { persistIdempotency } from '@/controllers/helpers';
+import { deviceChoiceOf } from '@/middleware/validate';
 import { NotFoundError, sendErrorResponse } from '@/utils/errors';
 import { stripMemberUpiIds } from '@/services/group/shared';
 
@@ -219,7 +220,13 @@ export const completeDeviceLinkHandler = async (req: Request, res: Response) => 
   try {
     const { groupId } = req.params;
     const { linkToken, publicKeyJwk, deviceLabel } = req.body;
-    const result = await completeDeviceLink(groupId, linkToken, publicKeyJwk, deviceLabel);
+    const result = await completeDeviceLink(
+      groupId,
+      linkToken,
+      publicKeyJwk,
+      deviceLabel,
+      deviceChoiceOf(req.body)
+    );
     return res.status(200).json(result);
   } catch (error) {
     return sendErrorResponse(res, error);

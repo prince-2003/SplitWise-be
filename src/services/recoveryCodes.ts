@@ -2,8 +2,9 @@ import { createHmac, randomBytes } from 'crypto';
 import mongoose from 'mongoose';
 import { Person } from '@/models/user';
 import { completeTrustedDeviceRecovery } from '@/services/deviceAuth';
+import { assertDeviceChoice } from '@/services/deviceAuth/shared';
 import { sha256Hex } from '@/utils/crypto';
-import { parsePublicKeyJwk } from '@/utils/deviceKeys';
+import { DeviceLimitOptions, parsePublicKeyJwk } from '@/utils/deviceKeys';
 import { NotFoundError, UnauthorizedError } from '@/utils/errors';
 import { logger, serializeError } from '@/utils/logger';
 import {
@@ -164,8 +165,8 @@ export async function recoverWithCode(input: {
   code: string;
   publicKeyJwk: Jwk;
   deviceLabel?: string;
-}) {
-  const { safeJwk } = parsePublicKeyJwk(input.publicKeyJwk);
+}, limit: DeviceLimitOptions = {}) {
+  const { safeJwk, kid: newKid } = parsePublicKeyJwk(input.publicKeyJwk);
 
   const normalizedEmail = input.email.trim().toLowerCase();
   const normalizedCode = normalizeRecoveryCode(input.code);
@@ -180,11 +181,16 @@ export async function recoverWithCode(input: {
   // Accept both the peppered (h2:) hash and legacy unsalted SHA-256 hashes so codes issued
   // before the HMAC switch keep working until the user regenerates them. Burn stays atomic.
   const codeHashes = recoveryCodeHashCandidates(normalizedCode);
+  const unusedCode = {
+    email: normalizedEmail,
+    recoveryCodes: { $elemMatch: { codeHash: { $in: codeHashes }, usedAt: null } },
+  };
+  if (limit.mustChoose) {
+    const match = await Person.findOne(unusedCode).select('_id').lean();
+    if (match) await assertDeviceChoice(String(match._id), newKid, limit);
+  }
   const person = await Person.findOneAndUpdate(
-    {
-      email: normalizedEmail,
-      recoveryCodes: { $elemMatch: { codeHash: { $in: codeHashes }, usedAt: null } },
-    },
+    unusedCode,
     { $set: { 'recoveryCodes.$.usedAt': usedAt } },
     { returnDocument: 'after' }
   )
@@ -211,7 +217,8 @@ export async function recoverWithCode(input: {
       personId,
       safeJwk,
       input.deviceLabel,
-      [['account', 'recoveryCodes']]
+      [['account', 'recoveryCodes']],
+      limit
     );
     kid = recovery.kid;
     groups = recovery.secrets;

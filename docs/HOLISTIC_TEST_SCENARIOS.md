@@ -42,7 +42,7 @@ Frontend tests (`../Splitr`): `npm test` (vitest) under `src/core/__tests__`, `s
 
 3. **Scenario 3 — Cross-Device Sign-In Approval, Account Link, 6th-Device Eviction & Offline Revocation Replay**
    - New device requests approval (`POST /users/device-auth/request`) and watches via WS `watch_request`; trusted device receives `device_auth:pending`, approves via `POST /users/device-auth/:id/respond`, and new device receives `device_auth:resolved` + ACKs (`device_auth:resolved_ack`).
-   - Adding a 6th device via `POST /users/device-auth/account-link` + `complete` removes the least recently used device, pushes `device:revoked`, closes its live WS with `4001`, and rejects future HTTP calls (`403`).
+   - Adding a 6th device via `POST /users/device-auth/account-link` + `complete` without `canChooseDevice` removes the least recently used device, pushes `device:revoked`, closes its live WS with `4001`, and rejects future HTTP calls (`403`).
    - Revoking an offline device (`DELETE /users/device-auth/devices/:kid`) delivers `device:revoked` on its next WS `auth_device` reconnect until `device:revoked_ack` completes it.
 
 4. **Scenario 4 — Trust Boundary Isolation (`trustedForAccount: false`) & Upgrade**

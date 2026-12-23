@@ -59,6 +59,12 @@ export interface IPerson extends Document {
    * auto-unlocking of groups that invited this email (see services/deviceAuth/shared.ts).
    */
   emailVerifiedAt?: Date | null;
+  /**
+   * Confirmed second address, used together with `email` to sign in after losing every device
+   * (see services/recoveryEmail.ts). select: false; it leaves the server only masked.
+   */
+  recoveryEmail?: string | null;
+  recoveryEmailAddedAt?: Date | null;
   /** The real address of an account the operator suspended (see src/scripts/support.ts). */
   suspendedEmail?: string | null;
   /** Privacy-safe Web Push subscriptions (max 5, select: false). */
@@ -138,6 +144,15 @@ const personSchema = new Schema<IPerson>({
     default: null
   },
   emailVerifiedAt: {
+    type: Date,
+    default: null
+  },
+  recoveryEmail: {
+    type: String,
+    default: null,
+    select: false
+  },
+  recoveryEmailAddedAt: {
     type: Date,
     default: null
   },

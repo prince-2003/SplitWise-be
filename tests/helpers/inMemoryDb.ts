@@ -468,6 +468,7 @@ export class InMemoryMongoStore {
         delete out.groupSecret;
       } else if (col === 'persons') {
         delete out.pushSubscriptions;
+        delete out.recoveryEmail;
       }
       return out;
     }
@@ -478,7 +479,8 @@ export class InMemoryMongoStore {
 
     if (includes.length > 0) {
       const picked: Record<string, any> = { _id: out._id };
-      for (const f of includes) {
+      // Nested paths return the whole top-level field: close enough for reading it back.
+      for (const f of includes.concat(plusFields).map((path) => path.split('.')[0])) {
         if (f in out) picked[f] = out[f];
       }
       return picked;
@@ -489,6 +491,9 @@ export class InMemoryMongoStore {
     }
     if (col === 'persons' && !plusFields.includes('pushSubscriptions')) {
       delete out.pushSubscriptions;
+    }
+    if (col === 'persons' && !plusFields.includes('recoveryEmail')) {
+      delete out.recoveryEmail;
     }
     for (const f of excludes) {
       delete out[f];
@@ -740,7 +745,7 @@ export class InMemoryMongoStore {
             return [opts?.new === false ? null : inserted].filter(Boolean);
           }
           const before = cloneValue(store.collections[col][idx]);
-          const after = store.applyUpdate(before, update, false);
+          const after = store.applyUpdate(before, resolvePositional(before, filter, update), false);
           store.collections[col][idx] = after;
           try {
             store.assertUniqueConstraints(col);
@@ -750,6 +755,13 @@ export class InMemoryMongoStore {
           }
           return [opts?.new === false ? before : after];
         })
+    );
+
+    t.mock.method(Model, 'findOneAndDelete', (filter: Record<string, any>) =>
+      store.makeQuery(col, true, () => {
+        const idx = store.collections[col].findIndex((d) => matchesFilter(d, filter));
+        return idx < 0 ? [] : store.collections[col].splice(idx, 1);
+      })
     );
 
     t.mock.method(

@@ -1,16 +1,27 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
+import type { z } from 'zod';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { createMockReq, createMockRes, generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
 import { respondToDeviceApprovalHandler } from '@/controllers/deviceAuth';
 import { authenticateAccountDevice, authenticateGroupDevice } from '@/middleware/auth/deviceSignature';
-import { respondDeviceApprovalSchema } from '@/middleware/validate';
+import {
+  accountLinkCompleteSchema,
+  completeDeviceLinkSchema,
+  deviceChoiceOf,
+  respondDeviceApprovalSchema,
+} from '@/middleware/validate';
+import { passkeyLoginVerifySchema } from '@/routers/passkey';
+import { recoverWithCodeSchema } from '@/routers/recoveryCodes';
 import { completeAccountLink, createAccountLink } from '@/services/deviceAuth/accountLinks';
 import { completeTrustedDeviceRecovery } from '@/services/deviceAuth/approvals';
 import { revokeAccountDevice } from '@/services/deviceAuth/devices';
 import { completeDeviceLink, createDeviceLinkToken } from '@/services/group/devices';
 import { mergeBalanceDeviceEntries } from '@/services/group/directGroup';
+import { webauthnAdapter } from '@/services/passkey/config';
+import { verifyPasskeyLogin } from '@/services/passkey';
+import { hashRecoveryCode, recoverWithCode } from '@/services/recoveryCodes';
 
 const DAY = 24 * 60 * 60 * 1000;
 const daysAgo = (n: number) => new Date(Date.now() - n * DAY);
@@ -276,6 +287,166 @@ describe('adding a device with nobody there to choose', () => {
     const expected = [0, 2, 3, 4].map((i) => ctx.devices[i].kid).concat(kp.kid);
     assert.deepEqual(ctx.personKids(), expected);
     assert.deepEqual(ctx.groupKids(), expected);
+  });
+});
+
+describe('signing in on a full account from a client that can show the list', () => {
+  type Choice = { mustChoose?: boolean; removeKid?: string };
+  interface Route {
+    name: string;
+    /** Prepares the one-time proof; the returned function presents it. */
+    start: (ctx: Ctx, t: any) => Promise<(kp: TestKeyPair, choice?: Choice) => Promise<{ removedDevice?: string }>>;
+    /** Presents a wrong proof. */
+    wrong: (ctx: Ctx, kp: TestKeyPair, choice: Choice) => Promise<unknown>;
+    /** The device that made the link is never offered. */
+    creator?: number;
+  }
+
+  const seedPasskey = (ctx: Ctx, t: any) => {
+    ctx.person().passkeys = [{ credentialId: 'cred', publicKey: Buffer.from('pk'), counter: 1, transports: [] }];
+    ctx.db.collections.webauthnChallenges.push({
+      _id: newObjectId(),
+      challengeId: 'chal',
+      challenge: 'c',
+      purpose: 'login',
+      person: null,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    t.mock.method(webauthnAdapter, 'verifyAuthenticationResponse', async () => ({
+      verified: true,
+      authenticationInfo: { newCounter: 2, credentialBackedUp: true },
+    }));
+  };
+  const login = (kp: TestKeyPair, choice: Choice = {}, challengeId = 'chal') =>
+    verifyPasskeyLogin({ challengeId, assertion: { id: 'cred' } as any, publicKeyJwk: kp.publicKeyJwk as any }, undefined, choice);
+
+  const routes: Route[] = [
+    {
+      name: 'passkey',
+      start: async (ctx, t) => {
+        seedPasskey(ctx, t);
+        return login;
+      },
+      wrong: (_ctx, kp, choice) => login(kp, choice, 'other'),
+    },
+    {
+      name: 'backup code',
+      start: async (ctx) => {
+        ctx.person().recoveryCodes = [{ codeHash: hashRecoveryCode('ABCDEFGHJKMN'), usedAt: null }];
+        return (kp, choice) =>
+          recoverWithCode({ email: 'alice@example.com', code: 'ABCD-EFGH-JKMN', publicKeyJwk: kp.publicKeyJwk as any }, choice);
+      },
+      wrong: (_ctx, kp, choice) =>
+        recoverWithCode({ email: 'alice@example.com', code: 'NNNN-NNNN-NNNN', publicKeyJwk: kp.publicKeyJwk as any }, choice),
+    },
+    {
+      name: 'account link',
+      creator: 2,
+      start: async (ctx) => {
+        const { accountLinkToken } = await createAccountLink(ctx.personId, ctx.devices[2].kid);
+        return (kp, choice) => completeAccountLink(accountLinkToken, kp.publicKeyJwk as any, 'Laptop', choice);
+      },
+      wrong: (_ctx, kp, choice) => completeAccountLink('nope-nope-nope-nope', kp.publicKeyJwk as any, 'Laptop', choice),
+    },
+    {
+      name: 'device link',
+      creator: 2,
+      start: async (ctx) => {
+        const { linkToken } = await createDeviceLinkToken(ctx.groupId, ctx.personId, true, ctx.devices[2].kid);
+        return (kp, choice) => completeDeviceLink(ctx.groupId, linkToken, kp.publicKeyJwk as any, 'Laptop', choice);
+      },
+      wrong: (ctx, kp, choice) => completeDeviceLink(ctx.groupId, 'nope-nope-nope-nope', kp.publicKeyJwk as any, 'Laptop', choice),
+    },
+  ];
+
+  for (const route of routes) {
+    it(`${route.name}: nothing goes until a device is chosen, and the proof survives the question`, async (t) => {
+      const ctx = setup(t);
+      const present = await route.start(ctx, t);
+      const kp = generateTestKeyPair();
+      const before = ctx.personKids();
+      const offered = [2, 1, 3, 4, 0].filter((i) => i !== route.creator);
+
+      // A wrong proof never reveals the list.
+      await assert.rejects(route.wrong(ctx, kp, { mustChoose: true }), (err: any) => {
+        assert.notEqual(err.statusCode, 409);
+        assert.equal(err.details?.devices, undefined);
+        return true;
+      });
+
+      const unknown = 'f'.repeat(16);
+      const creatorKid = route.creator === undefined ? unknown : ctx.devices[route.creator].kid;
+      for (const removeKid of [undefined, unknown, creatorKid]) {
+        await assert.rejects(present(kp, { mustChoose: true, removeKid }), (err: any) => {
+          assert.equal(err.statusCode, 409);
+          assert.equal(err.details.code, 'DEVICE_LIMIT_REACHED');
+          assert.deepEqual(err.details.devices.map((d: any) => d.label), offered.map((i) => `Device ${i}`));
+          return true;
+        });
+      }
+      assert.deepEqual(ctx.personKids(), before);
+      assert.deepEqual(ctx.groupKids(), before);
+      assert.equal(ctx.revocations().length, 0);
+
+      const ok = await present(kp, { mustChoose: true, removeKid: ctx.devices[4].kid });
+      assert.equal(ok.removedDevice, 'Device 4');
+      assert.deepEqual(ctx.personKids(), [0, 1, 2, 3].map((i) => ctx.devices[i].kid).concat(kp.kid));
+      assert.equal(ctx.revocations().length, 1);
+
+      // One use: the same proof signs nobody else in.
+      await assert.rejects(present(generateTestKeyPair(), { mustChoose: true, removeKid: ctx.devices[0].kid }));
+      assert.equal(ctx.personKids().length, 5);
+      assert.equal(ctx.revocations().length, 1);
+    });
+
+    it(`${route.name}: a client that cannot show the list still gets in, least recently used out`, async (t) => {
+      const ctx = setup(t);
+      const present = await route.start(ctx, t);
+      const ok = await present(generateTestKeyPair());
+      assert.equal(ok.removedDevice, route.creator === 2 ? 'Device 1' : 'Device 2');
+      assert.equal(ctx.personKids().length, 5);
+    });
+  }
+
+  it('a passkey assertion that is waiting for a choice works only for the device that presented it', async (t) => {
+    const ctx = setup(t);
+    seedPasskey(ctx, t);
+    const kp = generateTestKeyPair();
+    await assert.rejects(login(kp, { mustChoose: true }), { statusCode: 409 });
+    await assert.rejects(login(generateTestKeyPair(), { mustChoose: true, removeKid: ctx.devices[1].kid }), { statusCode: 400 });
+    assert.equal(ctx.personKids().length, 5);
+    assert.equal((await login(kp, { mustChoose: true, removeKid: ctx.devices[1].kid })).removedDevice, 'Device 1');
+  });
+
+  it('a link that expires while choosing removes nothing', async (t) => {
+    const ctx = setup(t);
+    const { accountLinkToken } = await createAccountLink(ctx.personId, ctx.devices[2].kid);
+    const kp = generateTestKeyPair();
+    await assert.rejects(completeAccountLink(accountLinkToken, kp.publicKeyJwk as any, 'Laptop', { mustChoose: true }), { statusCode: 409 });
+    ctx.db.collections.deviceAuthRequests[0].expiresAt = new Date(Date.now() - 1);
+    await assert.rejects(
+      completeAccountLink(accountLinkToken, kp.publicKeyJwk as any, 'Laptop', { mustChoose: true, removeKid: ctx.devices[1].kid }),
+      { statusCode: 400 }
+    );
+    assert.equal(ctx.personKids().length, 5);
+  });
+
+  it('every route accepts the choice, and reads its absence as an older client', () => {
+    const jwk = generateTestKeyPair().publicKeyJwk;
+    const bodies: [z.ZodType, object][] = [
+      [accountLinkCompleteSchema, { accountLinkToken: 'a'.repeat(20) }],
+      [completeDeviceLinkSchema, { linkToken: 'a'.repeat(20) }],
+      [recoverWithCodeSchema, { email: 'a@b.co', code: 'x' }],
+      [passkeyLoginVerifySchema, { challengeId: 'c', assertion: { id: 'a', rawId: 'a', type: 'public-key', response: { clientDataJSON: 'a', authenticatorData: 'a', signature: 'a' } } }],
+    ];
+    for (const [schema, body] of bodies) {
+      const base = { ...body, publicKeyJwk: jwk };
+      const ok = schema.safeParse({ ...base, canChooseDevice: true, removeKid: 'a'.repeat(16) });
+      assert.deepEqual(ok.success && deviceChoiceOf(ok.data as any), { mustChoose: true, removeKid: 'a'.repeat(16) });
+      const old = schema.safeParse(base);
+      assert.deepEqual(old.success && deviceChoiceOf(old.data as any), { mustChoose: false, removeKid: undefined });
+      assert.equal(schema.safeParse({ ...base, removeKid: 'nope' }).success, false);
+    }
   });
 });
 

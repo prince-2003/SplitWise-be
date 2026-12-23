@@ -165,17 +165,43 @@ export function deliverMemberRecoveryIssuedLocal(
   personId: string,
   event: MemberRecoveryIssuedEvent
 ): boolean {
-  const payload = {
+  return sendToTrustedSockets(personId, {
     type: WS_SERVER_EVENTS.GROUP_MEMBER_RECOVERY_ISSUED,
     groupId: event.groupId,
     ...(event.groupName ? { groupName: event.groupName } : {}),
     ...(event.issuedByName ? { issuedByName: event.issuedByName } : {}),
-  };
+  });
+}
+
+export interface RecoverySignInEvent {
+  /** The device that signed in; it is not alerted about itself. */
+  kid: string;
+  deviceLabel?: string;
+}
+
+/** Security alert to the account's other devices when one signed in with the recovery email. */
+export function deliverRecoverySignInLocal(personId: string, event: RecoverySignInEvent): boolean {
+  return sendToTrustedSockets(
+    personId,
+    {
+      type: WS_SERVER_EVENTS.ACCOUNT_RECOVERY_SIGN_IN,
+      ...(event.deviceLabel ? { deviceLabel: event.deviceLabel } : {}),
+    },
+    event.kid
+  );
+}
+
+function sendToTrustedSockets(
+  personId: string,
+  payload: Record<string, unknown>,
+  exceptKid?: string
+): boolean {
   const delivered = new Set<AuthedSocket>();
   const deliverToSet = (sockets: Set<AuthedSocket> | undefined) => {
     if (!sockets) return;
     for (const ws of sockets) {
       if (ws.trustedForAccount === false || delivered.has(ws)) continue;
+      if (exceptKid && ws.kid === exceptKid) continue;
       sendJson(ws, payload);
       delivered.add(ws);
     }
@@ -253,6 +279,7 @@ export type BroadcastEvent =
   | { kind: "group_kicked"; personId: string; groupId: string }
   | { kind: "account_deleted"; personId: string }
   | { kind: "member_recovery_issued"; personId: string; event: Parameters<typeof deliverMemberRecoveryIssuedLocal>[1] }
+  | { kind: "recovery_sign_in"; personId: string; event: RecoverySignInEvent }
   | {
       kind: "query_invalidate";
       personIds: string[];
@@ -275,6 +302,8 @@ export function dispatchBroadcastEvent(event: BroadcastEvent): void {
     deliverAccountDeletedLocal(event.personId);
   } else if (event.kind === "member_recovery_issued") {
     deliverMemberRecoveryIssuedLocal(event.personId, event.event);
+  } else if (event.kind === "recovery_sign_in") {
+    deliverRecoverySignInLocal(event.personId, event.event);
   } else if (event.kind === "query_invalidate") {
     deliverQueryInvalidationLocal(
       event.personIds,
@@ -369,6 +398,15 @@ export function notifyMemberRecoveryIssued(
 ): boolean {
   void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
     kind: "member_recovery_issued",
+    personId,
+    event,
+  });
+  return true;
+}
+
+export function notifyRecoverySignIn(personId: string, event: RecoverySignInEvent): boolean {
+  void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
+    kind: "recovery_sign_in",
     personId,
     event,
   });
