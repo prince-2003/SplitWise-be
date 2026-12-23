@@ -155,7 +155,7 @@ async function main() {
   await mongoose.connect(uri);
   try {
     const result = await backfillPaise({ dryRun });
-    // eslint-disable-next-line no-console
+     
     console.log(JSON.stringify({ dryRun, ...result }));
   } finally {
     await mongoose.disconnect();
@@ -164,7 +164,7 @@ async function main() {
 
 if (require.main === module) {
   main().catch((err) => {
-    // eslint-disable-next-line no-console
+     
     console.error(err);
     process.exit(1);
   });

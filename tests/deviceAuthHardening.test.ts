@@ -75,6 +75,36 @@ describe('device auth hardening', () => {
     resetSignatureFailures();
   });
 
+  it('a key registered nowhere on the account reads as revoked, any other bad signature does not', async (t) => {
+    const db = new InMemoryMongoStore();
+    db.install(t);
+    resetSignatureFailures();
+    const [known, groupOnly, gone] = [generateTestKeyPair(), generateTestKeyPair(), generateTestKeyPair()];
+    const personId = newObjectId();
+    const entry = (kp: typeof known) => ({ kid: kp.kid, jwk: kp.publicKeyJwk, label: 'x', addedAt: new Date() });
+    db.collections.persons.push({ _id: personId, name: 'P', email: 'p@test.dev', publicKeys: [entry(known)] });
+    db.collections.balances.push({
+      _id: newObjectId(),
+      group: newObjectId(),
+      person: personId,
+      publicKeys: [{ ...entry(groupOnly), trustedForAccount: false }],
+    });
+
+    const codeFor = async (kid: string) => {
+      const res = createMockRes();
+      const signature = generateTestKeyPair().signHttp('GET', '/users/me', NONCE, '');
+      const request = req(personId, NONCE, signature);
+      request.headers['x-key-id'] = kid;
+      await authenticateAccountDevice(request, res as any, () => {});
+      return (res.body as any).code;
+    };
+
+    assert.equal(await codeFor(gone.kid), 'DEVICE_REVOKED');
+    assert.equal(await codeFor(known.kid), 'INVALID_SIGNATURE');
+    assert.equal(await codeFor(groupOnly.kid), 'INVALID_SIGNATURE');
+    resetSignatureFailures();
+  });
+
   it('WS auth is capped at 30 attempts per IP per minute before any DB lookup', async (t) => {
     const db = new InMemoryMongoStore();
     db.install(t);

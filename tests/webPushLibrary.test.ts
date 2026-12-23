@@ -2,7 +2,6 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createECDH, createPublicKey, generateKeyPairSync, randomBytes, verify } from 'crypto';
 // http_ece is web-push's own ECE implementation; used here as the "browser" side.
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const ece = require('http_ece');
 import {
   buildWebPushRequest,

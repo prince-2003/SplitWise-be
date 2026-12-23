@@ -8,6 +8,7 @@ import {
   DeviceKeyVerifier,
   extractKidInfo,
   isValidKeyId,
+  isKeyOnAnyBalance,
   loadTrustedBalanceKeyEntries,
 } from '@/utils/deviceKeys';
 import { logger, serializeError, updateTraceContext } from '@/utils/logger';
@@ -315,6 +316,25 @@ export const authenticateAccountDevice = async (
       });
       res.status(403).json({
         message: 'No trusted device public key registered for this account.',
+        code: 'DEVICE_REVOKED',
+      });
+      return;
+    }
+
+    // No key with this kid anywhere on the account: the device was removed and can never succeed,
+    // so tell it to sign out. A wrong signature from a known key stays INVALID_SIGNATURE.
+    if (
+      !matchedEntry &&
+      parsed.keyId &&
+      !verifier.hasTriedKeys &&
+      !(await isKeyOnAnyBalance(parsed.personId, parsed.keyId))
+    ) {
+      recordSignatureFailure(parsed.personId, req.ip);
+      authLogger.warn('auth.account_device.key_not_registered', {
+        personId: parsed.personId,
+      });
+      res.status(403).json({
+        message: 'This device is no longer registered for this account.',
         code: 'DEVICE_REVOKED',
       });
       return;

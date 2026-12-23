@@ -185,4 +185,24 @@ describe('coordination Redis adapter hardening', () => {
       await srv.close();
     }
   });
+
+  it('delivers to local subscribers while the subscriber connection is down', async () => {
+    const srv = await fakeRedis((args, sock) => {
+      if (args[0] !== 'SUBSCRIBE') return ':0\r\n'; // PUBLISH succeeds but reaches nobody
+      sock.destroy();
+      return null;
+    });
+    process.env.REDIS_URL = srv.url;
+    try {
+      const adapter = getCoordinationAdapter();
+      const got: unknown[] = [];
+      adapter.subscribe('ch', (p) => got.push(p));
+      await new Promise((r) => setTimeout(r, 100));
+      await adapter.publish('ch', { n: 1 });
+      assert.deepEqual(got, [{ n: 1 }]);
+    } finally {
+      await resetCoordinationAdapter();
+      await srv.close();
+    }
+  });
 });

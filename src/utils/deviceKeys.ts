@@ -206,6 +206,14 @@ export async function loadTrustedBalanceKeyEntries(
   );
 }
 
+/** True when any membership of this person holds the key, account-trusted or not. */
+export async function isKeyOnAnyBalance(personId: string, kid: string): Promise<boolean> {
+  const balances = await Balance.find({ person: personId }).select('publicKeys').lean();
+  return balances.some((b) =>
+    ((b.publicKeys ?? []) as KeyEntry[]).some((e) => matchesKid(kid, e.jwk ?? e, e.kid))
+  );
+}
+
 export function extractKidInfo(entry: KeyEntry | null | undefined): { canonicalKid?: string; legacyKid?: string } {
   const matchedKey = entry && entry.jwk ? entry.jwk : entry;
   const canonicalKid =

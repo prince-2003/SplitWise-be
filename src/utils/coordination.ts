@@ -525,7 +525,10 @@ class RedisCoordinationAdapter implements CoordinationAdapter {
     } catch (err) {
       warnThrottled('coordination.redis.publish_fallback', err, { channel });
       await this.fallback.publish(channel, payload);
+      return;
     }
+    // Redis cannot echo back while our subscriber is down, so hand it to local sockets directly.
+    if (!this.activeSocketSubs.has(channel)) await this.fallback.publish(channel, payload);
   }
 
   subscribe(channel: string, handler: (payload: unknown) => void): () => void {

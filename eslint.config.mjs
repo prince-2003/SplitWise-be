@@ -3,13 +3,13 @@ import tseslint from 'typescript-eslint';
 import globals from 'globals';
 
 export default tseslint.config(
-  { ignores: ['dist/', 'node_modules/'] },
+  { ignores: ['dist/', 'node_modules/', '.github/modernize/'] },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
     languageOptions: { globals: { ...globals.node } },
     rules: {
-      // Ratchet: remaining anys warn, and `npm run lint` caps the warning count so it only goes down.
+      // `src` errors on `any` (below); elsewhere it warns, and `npm run lint` allows no warnings.
       '@typescript-eslint/no-explicit-any': 'warn',
       '@typescript-eslint/no-unused-vars': [
         'error',
@@ -19,6 +19,8 @@ export default tseslint.config(
       'no-console': 'warn',
     },
   },
+  // Command-line tools: printing is their output.
+  { files: ['src/scripts/**'], rules: { 'no-console': 'off' } },
   {
     files: ['scripts/**', 'tests/**'],
     rules: {
