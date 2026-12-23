@@ -218,7 +218,8 @@ async function main() {
   if (process.platform === 'win32' && uri.startsWith('mongodb+srv://')) {
     dns.setServers(['8.8.8.8', '1.1.1.1']);
   }
-  await mongoose.connect(uri);
+  // A support session must not create collections or indexes just by connecting.
+  await mongoose.connect(uri, { autoIndex: false, autoCreate: false });
   try {
     // Host and database only, never the credentials: check this before adding --apply.
     console.log(`Database: ${mongoose.connection.host}/${mongoose.connection.name}`);
