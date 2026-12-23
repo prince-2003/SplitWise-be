@@ -9,6 +9,7 @@ RUN npm ci --no-audit --no-fund
 COPY tsconfig.json ./
 COPY src ./src
 COPY contract ./contract
+COPY scripts ./scripts
 RUN npm run build
 
 # ── Stage 2: Production runtime ───────────────────────────────────────────────
