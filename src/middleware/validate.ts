@@ -284,8 +284,17 @@ export const respondDeviceApprovalSchema = z
       .trim()
       .regex(/^\d{6}$/, 'Enter the 6-digit code shown on the new device.')
       .optional(),
+    /** The device to remove when the account is full; removed in the same step as the approval. */
+    removeKid: z.string().regex(/^[0-9a-f]{16}$/, 'Choose a device to remove.').optional(),
   })
   .superRefine((val, ctx) => {
+    if (val.action === 'deny' && val.removeKid) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['removeKid'],
+        message: 'A device can only be removed when approving.',
+      });
+    }
     if (val.action === 'approve' && !val.code) {
       ctx.addIssue({
         code: 'custom',

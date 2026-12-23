@@ -205,7 +205,8 @@ export const createDeviceLinkHandler = async (req: Request, res: Response) => {
     const result = await createDeviceLinkToken(
       groupId,
       verifiedPersonId,
-      Boolean(res.locals.verifiedKeyTrusted)
+      Boolean(res.locals.verifiedKeyTrusted),
+      res.locals.verifiedKeyKid
     );
     await persistIdempotency(groupId, verifiedPersonId, res, 200, result);
     return res.status(200).json(result);

@@ -13,7 +13,7 @@ import {
   newClaimTokenExpiry,
   newGroupInviteExpiry,
 } from "@/utils/inviteExpiry";
-import { MAX_DEVICES, parsePublicKeyJwk } from "@/utils/deviceKeys";
+import { capGroupKeys, parsePublicKeyJwk } from "@/utils/deviceKeys";
 import {
   BadRequestError,
   ConflictError,
@@ -396,11 +396,16 @@ export const joinGroup = async (
           };
         } else {
           keys.push(deviceEntry);
-          while (keys.length > MAX_DEVICES) keys.shift();
         }
         await Balance.updateOne(
           { _id: existingBalance._id },
-          { $set: { publicKeys: keys, claimToken: null, claimTokenExpiresAt: null } },
+          {
+            $set: {
+              publicKeys: capGroupKeys(keys, [...(freshPerson.publicKeys ?? []), deviceEntry]).keys,
+              claimToken: null,
+              claimTokenExpiresAt: null,
+            },
+          },
           { session }
         );
       } else {
@@ -567,7 +572,7 @@ export const claimMemberToken = async (
     }
     // An unverified (pre-verification) account has not proven it owns this email, and the seat
     // was offered to that email: same gate as unlock-invited. Verify the email, then retry.
-    const verified = await Person.findById(personIdStr).select("emailVerifiedAt").lean();
+    const verified = await Person.findById(personIdStr).select("emailVerifiedAt publicKeys").lean();
     if (!verified?.emailVerifiedAt) {
       throw new ConflictError(
         `Confirm that ${maskedEmail} is your email to accept this invite.`,
@@ -579,11 +584,11 @@ export const claimMemberToken = async (
     const keys = (Array.isArray(balance?.publicKeys) ? balance!.publicKeys : []).filter(
       (k) => k?.kid !== kid
     );
-    keys.push(buildDeviceEntry(safeJwk, { kid, label, trustedForAccount: true }));
-    while (keys.length > MAX_DEVICES) keys.shift();
+    const deviceEntry = buildDeviceEntry(safeJwk, { kid, label, trustedForAccount: true });
+    keys.push(deviceEntry);
     const claimed = await Balance.findOneAndUpdate(
       { _id: seat._id, claimToken, claimTokenExpiresAt: { $gt: new Date() } },
-      { $set: { claimToken: null, claimTokenExpiresAt: null, publicKeys: keys } },
+      { $set: { claimToken: null, claimTokenExpiresAt: null, publicKeys: capGroupKeys(keys, [...(verified.publicKeys ?? []), deviceEntry]).keys } },
       { returnDocument: "after" }
     );
     if (!claimed) throw new ForbiddenError(INVALID_CLAIM_MESSAGE);

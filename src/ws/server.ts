@@ -308,6 +308,7 @@ export function initDeviceAuthWs(
                   type: WS_SERVER_EVENTS.DEVICE_REVOKED,
                   kid: verified.kid,
                   requestId: verified.revokedRequestId,
+                  reason: verified.revokedReason,
                 });
                 setTimeout(() => {
                   if (ws.readyState === WebSocket.OPEN) {

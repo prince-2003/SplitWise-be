@@ -44,6 +44,7 @@ export async function verifyWsDeviceAuth(msg: {
   legacyKid?: string;
   trustedForAccount: boolean;
   revokedRequestId?: string;
+  revokedReason?: string;
 } | null> {
   const { personId, groupId, nonce, timestamp, signature } = msg;
   if (
@@ -159,6 +160,7 @@ export async function verifyWsDeviceAuth(msg: {
       kid: matchedRev.kid || "",
       trustedForAccount: false,
       revokedRequestId: matchedRev._id.toString(),
+      revokedReason: matchedRev.reason,
     };
   }
 

@@ -7,9 +7,11 @@ import { sha256Hex } from '@/utils/crypto';
 import {
   DeviceKeyVerifier,
   extractKidInfo,
+  findRevocationReason,
   isValidKeyId,
   isKeyOnAnyBalance,
   loadTrustedBalanceKeyEntries,
+  touchDeviceLastUsed,
 } from '@/utils/deviceKeys';
 import { logger, serializeError, updateTraceContext } from '@/utils/logger';
 import {
@@ -171,6 +173,10 @@ export function applyVerifiedDeviceLocals(
     ...(groupId ? { groupId } : {}),
   });
 
+  if (trustedForAccount && canonicalKid) {
+    void touchDeviceLastUsed(parsed.personId, canonicalKid, legacyKid);
+  }
+
   res.locals.auth = {
     personId: parsed.personId,
     kid: canonicalKid,
@@ -234,6 +240,7 @@ const groupDeviceAuth = (preloadGroup: boolean) => async (
       res.status(403).json({
         message: 'Device public key not registered for this member. Claim your invite first.',
         code: 'DEVICE_REVOKED',
+        reason: await findRevocationReason(parsed.personId, parsed.keyId),
       });
       return;
     }
@@ -248,7 +255,11 @@ const groupDeviceAuth = (preloadGroup: boolean) => async (
         method: parsed.method,
         path: parsed.apiPath,
       });
-      res.status(403).json({ message: 'Invalid ECDSA device signature.', code: 'INVALID_SIGNATURE' });
+      res.status(403).json({
+        message: 'Invalid ECDSA device signature.',
+        code: 'INVALID_SIGNATURE',
+        reason: await findRevocationReason(parsed.personId, parsed.keyId),
+      });
       return;
     }
 
@@ -317,6 +328,7 @@ export const authenticateAccountDevice = async (
       res.status(403).json({
         message: 'No trusted device public key registered for this account.',
         code: 'DEVICE_REVOKED',
+        reason: await findRevocationReason(parsed.personId, parsed.keyId),
       });
       return;
     }
@@ -336,6 +348,7 @@ export const authenticateAccountDevice = async (
       res.status(403).json({
         message: 'This device is no longer registered for this account.',
         code: 'DEVICE_REVOKED',
+        reason: await findRevocationReason(parsed.personId, parsed.keyId),
       });
       return;
     }

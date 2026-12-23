@@ -5,7 +5,7 @@ import { DeviceAuthRequest, IDeviceAuthRequest } from "@/models/deviceAuth";
 import { Person } from "@/models/user";
 import { getCoordinationAdapter } from "@/utils/coordination";
 import { generateToken, safeStringEqual, sha256Hex } from "@/utils/crypto";
-import { parsePublicKeyJwk } from "@/utils/deviceKeys";
+import { DeviceLimitOptions, parsePublicKeyJwk, pickDeviceToRemove } from "@/utils/deviceKeys";
 import {
   BadRequestError,
   ForbiddenError,
@@ -110,8 +110,12 @@ export async function completeTrustedDeviceRecovery(
   publicKeyJwk: Jwk,
   deviceLabel: string | undefined,
   extraInvalidationKeys: string[][] = []
-): Promise<{ kid: string; secrets: { groupId: string; groupSecret: string }[] }> {
-  const { kid, secrets } = await authorizeKeyAcrossAllGroups(
+): Promise<{
+  kid: string;
+  secrets: { groupId: string; groupSecret: string }[];
+  removedDevice?: string;
+}> {
+  const { kid, secrets, removedDevice } = await authorizeKeyAcrossAllGroups(
     personId,
     publicKeyJwk,
     deviceLabel
@@ -125,7 +129,7 @@ export async function completeTrustedDeviceRecovery(
     { personId, kid }
   );
 
-  return { kid, secrets };
+  return { kid, secrets, removedDevice };
 }
 
 /**
@@ -442,18 +446,18 @@ const pendingApprovalFilter = (requestId: string, personId: string) => ({
 /**
  * Verifies the 6-digit code typed on the trusted device against the code shown on the new
  * device (constant-time). Wrong codes are counted atomically; the 5th wrong code cancels the
- * request and notifies the waiting device exactly like a deny.
+ * request and notifies the waiting device exactly like a deny. Returns the new device's key.
  */
 async function verifyApprovalCode(
   requestId: string,
   verifiedPersonId: string,
   code: string | undefined,
   actor?: QueryInvalidationActor
-): Promise<void> {
+): Promise<Jwk> {
   const doc = await DeviceAuthRequest.findOne(
     pendingApprovalFilter(requestId, verifiedPersonId)
   )
-    .select("code")
+    .select("code publicKeyJwk")
     .lean();
   if (!doc) {
     throw new NotFoundError("Sign-in request not found or expired.");
@@ -461,7 +465,7 @@ async function verifyApprovalCode(
   const provided = typeof code === "string" ? code.trim() : "";
   const stored = typeof doc.code === "string" ? doc.code : "";
   if (/^\d{6}$/.test(provided) && stored && safeStringEqual(provided, stored)) {
-    return;
+    return doc.publicKeyJwk!;
   }
 
   const bumped = await DeviceAuthRequest.findOneAndUpdate(
@@ -504,10 +508,16 @@ export const respondToDeviceApproval = async (
   verifiedPersonId: string,
   action: "approve" | "deny",
   actor?: QueryInvalidationActor,
-  code?: string
+  code?: string,
+  removeKid?: string
 ) => {
+  const limit: DeviceLimitOptions = { keepKid: actor?.kid, mustChoose: true, removeKid };
   if (action === "approve") {
-    await verifyApprovalCode(requestId, verifiedPersonId, code, actor);
+    const newKey = await verifyApprovalCode(requestId, verifiedPersonId, code, actor);
+    // Only after the code is right: a full account answers 409 with the devices to choose from and
+    // the request stays pending. Checked again inside the transaction that adds the key.
+    const account = await Person.findById(verifiedPersonId).select("publicKeys").lean();
+    pickDeviceToRemove(account?.publicKeys ?? [], parsePublicKeyJwk(newKey).kid, limit);
   }
 
   // Atomically claim the pending request to prevent concurrent approve/deny races
@@ -531,13 +541,16 @@ export const respondToDeviceApproval = async (
   }
 
   let secrets: { groupId: string; groupSecret: string }[];
+  let removedDevice: string | undefined;
   try {
     const authRes = await authorizeKeyAcrossAllGroups(
       verifiedPersonId,
       claimed.publicKeyJwk!,
-      claimed.deviceLabel
+      claimed.deviceLabel,
+      limit
     );
     secrets = authRes.secrets;
+    removedDevice = authRes.removedDevice;
     claimed.status = "approved";
     claimed.approvedGroupSecrets = secrets;
     await claimed.save();
@@ -565,5 +578,5 @@ export const respondToDeviceApproval = async (
     requestId,
     groupCount: secrets.length,
   });
-  return { status: "approved" as const, groupCount: secrets.length };
+  return { status: "approved" as const, groupCount: secrets.length, removedDevice };
 };

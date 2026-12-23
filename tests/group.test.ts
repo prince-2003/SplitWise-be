@@ -629,7 +629,9 @@ describe('services/group & controllers/group', () => {
     assert.equal(savedKeys[4].trustedForAccount, false);
     assert.equal(savedKeys[4].kid, kpNew.kid);
 
-    // 6th distinct device with trusted=true shifts oldest out (max 5 cap), propagates trust to Person.publicKeys, and creates revocation
+    // 6th key in the group, trusted: the account still has room, so the group-only key gives way (not an
+    // account device), trust propagates to Person.publicKeys, and the dropped key gets a revocation
+    const groupOnly = savedKeys[4];
     const kp6 = generateTestKeyPair();
     t.mock.method(Person, 'findById', () =>
       createQueryMock({ _id: memberId, publicKeys: [...existing4] })
@@ -657,15 +659,16 @@ describe('services/group & controllers/group', () => {
     });
     await completeDeviceLink(groupId, 'valid-link-token-1234', kp6.publicKeyJwk, 'Sixth Device');
     assert.equal(savedKeys.length, 5);
-    assert.equal(savedKeys.some((k) => k.kid === existing4[0].kid), false);
+    assert.deepEqual(savedKeys.slice(0, 4).map((k) => k.kid), existing4.map((k) => k.kid));
     assert.equal(savedKeys[4].kid, kp6.kid);
     assert.equal(savedKeys[4].trustedForAccount, true);
-    assert.equal(personKeysAfterEvict.some((k) => k.kid === existing4[0].kid), false);
+    assert.deepEqual(personKeysAfterEvict.map((k) => k.kid), [...existing4.map((k) => k.kid), kp6.kid]);
     assert.equal(revCreated.length, 1);
     assert.equal(revCreated[0].kind, 'revocation');
-    assert.equal(revCreated[0].kid, existing4[0].kid);
+    assert.equal(revCreated[0].kid, groupOnly.kid);
 
     // Re-linking existing untrusted kid via trusted link upgrades trustedForAccount to true & deduplicates
+    savedKeys = [...existing4, groupOnly];
     t.mock.method(Balance, 'findOneAndUpdate', () =>
       createQueryMock({
         _id: newObjectId(),

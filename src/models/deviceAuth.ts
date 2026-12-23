@@ -10,6 +10,8 @@ export interface IDeviceAuthRequest extends Document {
   pollTokenHash?: string;
   tokenHash?: string;
   kid?: string;
+  /** Why a revoked device was removed (kind "revocation"). */
+  reason?: string;
   publicKeyJwk?: Jwk;
   deviceLabel: string;
   status: "pending" | "processing" | "approved" | "denied" | "completed" | "cancelled";
@@ -37,6 +39,7 @@ const deviceAuthRequestSchema = new Schema<IDeviceAuthRequest>(
     previousPollTokenHash: { type: String },
     tokenHash: { type: String, index: true },
     kid: { type: String },
+    reason: { type: String },
     publicKeyJwk: { type: Schema.Types.Mixed },
     deviceLabel: { type: String, default: "Browser device" },
     status: {

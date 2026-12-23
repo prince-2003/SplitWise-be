@@ -160,6 +160,7 @@ export async function verifyPasskeyLogin(
 
   let kid: string;
   let groups: { groupId: string; groupSecret: string }[];
+  let removedDevice: string | undefined;
   try {
     const recovery = await completeTrustedDeviceRecovery(
       personId,
@@ -169,6 +170,7 @@ export async function verifyPasskeyLogin(
     );
     kid = recovery.kid;
     groups = recovery.secrets;
+    removedDevice = recovery.removedDevice;
   } catch (err) {
     const notExpired =
       !challengeDoc.expiresAt || new Date(challengeDoc.expiresAt).getTime() > Date.now();
@@ -223,5 +225,6 @@ export async function verifyPasskeyLogin(
     email: person.email,
     passkeyBackedUp: verification.authenticationInfo.credentialBackedUp,
     groups,
+    removedDevice,
   };
 }

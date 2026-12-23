@@ -6,7 +6,7 @@ import { generateToken, safeStringEqual } from "@/utils/crypto";
 import { newClaimTokenExpiry, newGroupInviteExpiry } from "@/utils/inviteExpiry";
 import { runInTransaction } from "@/utils/db";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
-import { MAX_DEVICES, matchesKid } from "@/utils/deviceKeys";
+import { capGroupKeys, MAX_DEVICES, matchesKid } from "@/utils/deviceKeys";
 import { BadRequestError, ForbiddenError, NotFoundError } from "@/utils/errors";
 import { serializeError } from "@/utils/logger";
 import { notifyQueryInvalidation } from "@/ws/deviceAuthWs";
@@ -119,14 +119,19 @@ export const mergeBalanceDeviceEntries = async (
     );
     if (!alreadyPresent) {
       keys.push(entry);
-      while (keys.length > MAX_DEVICES) keys.shift();
       changed = true;
     }
   }
   if (changed || balance.claimToken) {
     await Balance.updateOne(
       { _id: balance._id },
-      { $set: { publicKeys: keys, claimToken: null, claimTokenExpiresAt: null } }
+      {
+        $set: {
+          publicKeys: capGroupKeys(keys, entries).keys,
+          claimToken: null,
+          claimTokenExpiresAt: null,
+        },
+      }
     );
   }
 };

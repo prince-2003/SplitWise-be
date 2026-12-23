@@ -5,9 +5,9 @@ import { Person } from "@/models/user";
 import { computeKid, generateToken } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
 import {
+  capGroupKeys,
   DeviceRevocationNotification,
   emitDeviceRevocationNotifications,
-  MAX_DEVICES,
   matchesKid,
   parsePublicKeyJwk,
   recordDeviceRevocations,
@@ -50,7 +50,8 @@ async function isKidActiveInOtherGroups(
 export const createDeviceLinkToken = async (
   groupId: string,
   personId: string,
-  trusted = true
+  trusted = true,
+  creatorKid?: string
 ): Promise<{ linkToken: string; expiresAt: Date }> => {
   const linkToken = generateToken();
   const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
@@ -61,6 +62,7 @@ export const createDeviceLinkToken = async (
         deviceLinkToken: linkToken,
         deviceLinkExpiresAt: expiresAt,
         deviceLinkTrusted: trusted,
+        deviceLinkKid: creatorKid ?? null,
       },
     },
     { returnDocument: 'after' }
@@ -76,7 +78,7 @@ export const createDeviceLinkToken = async (
   return { linkToken, expiresAt };
 };
 
-/** Consumes a deviceLinkToken and registers the new device's ECDSA public key (deduplicated, max 5). */
+/** Consumes a deviceLinkToken and registers the new device's ECDSA public key (deduplicated). */
 export const completeDeviceLink = async (
   groupId: string,
   linkToken: string,
@@ -86,12 +88,13 @@ export const completeDeviceLink = async (
   personId: string;
   person: { _id: string; name: string; email: string };
   trustedForAccount: boolean;
+  removedDevice?: string;
 }> => {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
   const label = (deviceLabel || "Linked device").slice(0, 60);
   const addedAt = new Date().toISOString();
 
-  const { personIdStr, personDoc, trustedForAccount, notifications } =
+  const { personIdStr, personDoc, trustedForAccount, notifications, removedDevice } =
     await runInTransaction(async (session) => {
       const balance = await Balance.findOneAndUpdate(
         {
@@ -116,11 +119,29 @@ export const completeDeviceLink = async (
       }
 
       const trusted = Boolean(balance.deviceLinkTrusted);
-      const existingKeys = Array.isArray(balance.publicKeys)
-        ? [...balance.publicKeys]
-        : [];
+      const pDoc = balance.person;
+      const pIdStr = pDoc._id.toString();
+
+      // The account list first: it decides who is removed, and this group's list follows it.
+      const account = trusted
+        ? await upsertPersonPublicKey(
+            pIdStr,
+            { kid, jwk: safeJwk, label, addedAt },
+            session,
+            { keepKid: balance.deviceLinkKid ?? undefined }
+          )
+        : {
+            accountKeys: ((await Person.findById(pIdStr).select("publicKeys").session(session).lean())
+              ?.publicKeys ?? []) as KeyEntry[],
+            removedDevice: undefined,
+            notifications: [],
+          };
+      const removedKid = account.removedDevice?.kid;
+      // `balance` was read before the account step removed that device from it.
+      const existingKeys = (Array.isArray(balance.publicKeys) ? balance.publicKeys : []).filter(
+        (k) => !removedKid || !matchesKid(removedKid, k?.jwk || k, k?.kid)
+      );
       const existingIdx = existingKeys.findIndex((k) => k.kid === kid);
-      const evictedDevices: { kid: string; jwk: Jwk }[] = [];
 
       if (existingIdx >= 0) {
         existingKeys[existingIdx] = {
@@ -139,61 +160,35 @@ export const completeDeviceLink = async (
           trustedForAccount: trusted,
           jwk: safeJwk,
         });
-        while (existingKeys.length > MAX_DEVICES) {
-          const evicted = existingKeys.shift();
-          const evictedJwk = evicted?.jwk || evicted;
-          if (evictedJwk?.x && evictedJwk?.y) {
-            const evictedKid = evicted?.kid || computeKid(evictedJwk);
-            if (evictedKid !== kid) {
-              evictedDevices.push({ kid: evictedKid, jwk: evictedJwk });
-            }
-          }
-        }
       }
+      const capped =
+        existingIdx >= 0
+          ? { keys: existingKeys, dropped: [] }
+          : capGroupKeys(existingKeys, [...account.accountKeys, { kid, jwk: safeJwk }]);
 
       await Balance.updateOne(
         { _id: balance._id },
-        { $set: { publicKeys: existingKeys } },
+        { $set: { publicKeys: capped.keys } },
         { session }
       );
 
-      const pDoc = balance.person;
-      const pIdStr = pDoc._id.toString();
-
-      if (trusted) {
-        await upsertPersonPublicKey(
-          pIdStr,
-          {
-            kid,
-            jwk: safeJwk,
-            label,
-            addedAt,
-          },
-          session
-        );
-      }
-
-      const revocationsToEmit = [];
-      for (const ev of evictedDevices) {
-        if (!(await isKidActiveInOtherGroups(pIdStr, groupId, ev.kid, session))) {
-          revocationsToEmit.push({
-            kid: ev.kid,
-            jwk: ev.jwk,
-            removeFromPerson: true,
-            reason: "max_devices_evicted",
-          });
+      const goneEverywhere = [];
+      for (const dropped of capped.dropped) {
+        if (!(await isKidActiveInOtherGroups(pIdStr, groupId, dropped.kid, session))) {
+          goneEverywhere.push(dropped);
         }
       }
-      const txNotifications: DeviceRevocationNotification[] =
-        revocationsToEmit.length > 0
-          ? await recordDeviceRevocations(pIdStr, revocationsToEmit, session)
-          : [];
+      const txNotifications: DeviceRevocationNotification[] = [
+        ...account.notifications,
+        ...(await recordDeviceRevocations(pIdStr, goneEverywhere, session)),
+      ];
 
       return {
         personIdStr: pIdStr,
         personDoc: pDoc,
         trustedForAccount: trusted,
         notifications: txNotifications,
+        removedDevice: account.removedDevice?.label,
       };
     });
 
@@ -226,6 +221,7 @@ export const completeDeviceLink = async (
       email: personDoc.email,
     },
     trustedForAccount,
+    removedDevice,
   };
 };
 

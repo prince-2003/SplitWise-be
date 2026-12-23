@@ -2,18 +2,11 @@ import { Balance } from "@/models/balance";
 import { Person } from "@/models/user";
 import { computeKid } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
-import {
-  emitDeviceRevocationNotifications,
-  matchesKid,
-  recordDeviceRevocations,
-  removePersonPublicKey,
-} from "@/utils/deviceKeys";
+import { emitDeviceRevocationNotifications, removeDeviceEverywhere } from "@/utils/deviceKeys";
 import { NotFoundError } from "@/utils/errors";
 import { QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { deviceAuthLogger, emitAccountInvalidation } from "./shared";
-import type { Jwk } from '@/utils/crypto';
 import type { KeyEntry } from '@/utils/deviceKeys';
-import type { BalanceKeyOp } from '@/utils/deviceKeys';
 
 /** Lists all unique linked devices across Person.publicKeys and every group the user belongs to. */
 export const listAccountDevices = async (personId: string) => {
@@ -85,71 +78,11 @@ export const revokeAccountDevice = async (
   actor?: QueryInvalidationActor
 ) => {
   const { removedCount, notifications } = await runInTransaction(async (session) => {
-    const personRemovedJwk = await removePersonPublicKey(personId, kid, session);
-    const balances = await Balance.find({ person: personId }).session(session).lean();
-    let count = 0;
-    let removedJwk: Jwk | null = personRemovedJwk;
-    const bulkOps: BalanceKeyOp[] = [];
-
-    for (const balance of balances) {
-      const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
-      const filtered = existing.filter((e) => {
-        const jwk = e?.jwk || e;
-        const match = matchesKid(kid, jwk, e?.kid);
-        if (match && !removedJwk && jwk?.x && jwk?.y) {
-          removedJwk = jwk;
-        }
-        return !match;
-      });
-
-      if (filtered.length !== existing.length) {
-        bulkOps.push({
-          updateOne: {
-            filter: { _id: balance._id },
-            update: { $set: { publicKeys: filtered } },
-          },
-        });
-        count += 1;
-      }
-    }
-
-    if (count === 0 && !personRemovedJwk) {
+    const removal = await removeDeviceEverywhere(personId, kid, "account_device_revoked", session);
+    if (!removal.found) {
       throw new NotFoundError("Device not found.");
     }
-
-    if (bulkOps.length > 0) {
-      await Balance.bulkWrite(bulkOps, { session });
-    }
-
-    const personPushDoc = await Person.findById(personId)
-      .select("+pushSubscriptions")
-      .session(session)
-      .lean();
-    if (
-      Array.isArray(personPushDoc?.pushSubscriptions) &&
-      personPushDoc.pushSubscriptions.some((s) => s?.kid === kid)
-    ) {
-      await Person.updateOne(
-        { _id: personId },
-        { $pull: { pushSubscriptions: { kid } } },
-        { session }
-      );
-    }
-
-    const revNotifications = await recordDeviceRevocations(
-      personId,
-      [
-        {
-          kid,
-          jwk: removedJwk,
-          removeFromPerson: false,
-          reason: "account_device_revoked",
-        },
-      ],
-      session
-    );
-
-    return { removedCount: count, notifications: revNotifications };
+    return removal;
   });
 
   emitDeviceRevocationNotifications(personId, notifications);

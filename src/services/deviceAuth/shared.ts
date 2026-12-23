@@ -1,12 +1,12 @@
 import { Balance } from "@/models/balance";
 import { Group } from "@/models/group";
 import { Person } from "@/models/user";
-import { computeKid } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
 import {
-  DeviceRevocationNotification,
+  capGroupKeys,
+  DeviceLimitOptions,
   emitDeviceRevocationNotifications,
-  MAX_DEVICES,
+  matchesKid,
   parsePublicKeyJwk,
   recordDeviceRevocations,
   upsertPersonPublicKey,
@@ -18,7 +18,7 @@ import {
   QueryInvalidationActor,
 } from "@/ws/deviceAuthWs";
 import type { Jwk } from '@/utils/crypto';
-import type { KeyEntry } from '@/utils/deviceKeys';
+import type { DeviceRevocationTarget, KeyEntry } from '@/utils/deviceKeys';
 import type { BalanceKeyOp } from '@/utils/deviceKeys';
 
 export const TTL_MS = 5 * 60 * 1000;
@@ -53,22 +53,26 @@ export function emitAccountInvalidation(
  * so for an account that never proved it owns its email (`Person.emailVerifiedAt` null) only the
  * groups it has already accessed (>= 1 device key on its Balance there) are unlocked. Groups that
  * merely invited the email stay locked (`lockedCount`) until the owner verifies the address.
+ *
+ * On a full account one device is removed (see `pickDeviceToRemove`); `removedDevice` is its label.
  */
 export async function authorizeKeyAcrossAllGroups(
   personId: string,
   publicKeyJwk: Jwk,
-  deviceLabel?: string
+  deviceLabel?: string,
+  limit: DeviceLimitOptions = {}
 ): Promise<{
   kid: string;
   secrets: { groupId: string; groupSecret: string }[];
   lockedCount: number;
+  removedDevice?: string;
 }> {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
   const label = (deviceLabel || "Browser device").slice(0, 60);
   const now = new Date();
 
-  const { secrets, revocations, lockedCount } = await runInTransaction(async (session) => {
-    await upsertPersonPublicKey(
+  const { secrets, revocations, lockedCount, removedDevice } = await runInTransaction(async (session) => {
+    const account = await upsertPersonPublicKey(
       personId,
       {
         kid,
@@ -76,7 +80,8 @@ export async function authorizeKeyAcrossAllGroups(
         label,
         addedAt: now.toISOString(),
       },
-      session
+      session,
+      limit
     );
 
     const memberGroups = await Group.find({ members: personId })
@@ -86,8 +91,9 @@ export async function authorizeKeyAcrossAllGroups(
     if (memberGroups.length === 0) {
       return {
         secrets: [] as { groupId: string; groupSecret: string }[],
-        revocations: [] as DeviceRevocationNotification[],
+        revocations: account.notifications,
         lockedCount: 0,
+        removedDevice: account.removedDevice,
       };
     }
 
@@ -115,14 +121,14 @@ export async function authorizeKeyAcrossAllGroups(
         });
     const locked = memberGroups.length - groups.length;
 
-    const evictedDevices = new Map<string, Jwk>();
+    const droppedKeys = new Map<string, DeviceRevocationTarget>();
     const bulkOps: BalanceKeyOp[] = [];
     const groupSecrets: { groupId: string; groupSecret: string }[] = [];
 
     for (const g of groups) {
       const gid = g._id.toString();
       const balanceDoc = balanceByGroup.get(gid);
-      const keys: KeyEntry[] = Array.isArray(balanceDoc?.publicKeys)
+      let keys: KeyEntry[] = Array.isArray(balanceDoc?.publicKeys)
         ? [...balanceDoc.publicKeys]
         : [];
 
@@ -135,17 +141,10 @@ export async function authorizeKeyAcrossAllGroups(
           trustedForAccount: true,
         };
       } else {
-        while (keys.length >= MAX_DEVICES) {
-          const evicted = keys.shift();
-          const evictedJwk = evicted?.jwk || evicted;
-          if (evictedJwk?.x && evictedJwk?.y) {
-            const evictedKid = evicted?.kid || computeKid(evictedJwk);
-            if (evictedKid !== kid && !evictedDevices.has(evictedKid)) {
-              evictedDevices.set(evictedKid, evictedJwk);
-            }
-          }
-        }
         keys.push({ kid, jwk: safeJwk, label, trustedForAccount: true, addedAt: now });
+        const capped = capGroupKeys(keys, account.accountKeys);
+        keys = capped.keys;
+        for (const d of capped.dropped) droppedKeys.set(d.kid, d);
       }
 
       if (balanceDoc) {
@@ -174,33 +173,23 @@ export async function authorizeKeyAcrossAllGroups(
       await Balance.bulkWrite(bulkOps, { session });
     }
 
-    const revocationsToEmit = [];
-    for (const [evictedKid, evictedJwk] of evictedDevices.entries()) {
-      const stillPresent = bulkOps.some((op) =>
-        (op.updateOne.update.$set.publicKeys || []).some(
-          (k) =>
-            (k.kid || (k.jwk?.x && k.jwk?.y ? computeKid(k.jwk) : "")) === evictedKid
+    const goneEverywhere = [...droppedKeys.values()].filter(
+      (d) =>
+        !bulkOps.some((op) =>
+          op.updateOne.update.$set.publicKeys.some((k) => matchesKid(d.kid, k.jwk ?? k, k.kid))
         )
-      );
-      if (!stillPresent) {
-        revocationsToEmit.push({
-          kid: evictedKid,
-          jwk: evictedJwk,
-          removeFromPerson: true,
-          reason: "max_devices_evicted",
-        });
-      }
-    }
+    );
+    const dropped = await recordDeviceRevocations(personId, goneEverywhere, session);
 
-    const txRevocations =
-      revocationsToEmit.length > 0
-        ? await recordDeviceRevocations(personId, revocationsToEmit, session)
-        : [];
-
-    return { secrets: groupSecrets, revocations: txRevocations, lockedCount: locked };
+    return {
+      secrets: groupSecrets,
+      revocations: [...account.notifications, ...dropped],
+      lockedCount: locked,
+      removedDevice: account.removedDevice,
+    };
   });
 
-  // Notify any devices evicted due to MAX_DEVICES cap strictly after commit
+  // Notify any devices removed by the limit strictly after commit
   if (revocations.length > 0) {
     emitDeviceRevocationNotifications(personId, revocations);
   }
@@ -213,5 +202,5 @@ export async function authorizeKeyAcrossAllGroups(
     evictedCount: revocations.length,
   });
 
-  return { kid, secrets, lockedCount };
+  return { kid, secrets, lockedCount, removedDevice: removedDevice?.label };
 }

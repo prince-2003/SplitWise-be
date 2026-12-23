@@ -1,0 +1,344 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import mongoose from 'mongoose';
+import { InMemoryMongoStore } from './helpers/inMemoryDb';
+import { createMockReq, createMockRes, generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
+import { respondToDeviceApprovalHandler } from '@/controllers/deviceAuth';
+import { authenticateAccountDevice, authenticateGroupDevice } from '@/middleware/auth/deviceSignature';
+import { respondDeviceApprovalSchema } from '@/middleware/validate';
+import { completeAccountLink, createAccountLink } from '@/services/deviceAuth/accountLinks';
+import { completeTrustedDeviceRecovery } from '@/services/deviceAuth/approvals';
+import { revokeAccountDevice } from '@/services/deviceAuth/devices';
+import { completeDeviceLink, createDeviceLinkToken } from '@/services/group/devices';
+import { mergeBalanceDeviceEntries } from '@/services/group/directGroup';
+
+const DAY = 24 * 60 * 60 * 1000;
+const daysAgo = (n: number) => new Date(Date.now() - n * DAY);
+
+/** An account with `count` devices in one group. Device 0 is the oldest one but was used today; device 2 was used longest ago. */
+function setup(t: any, count = 5) {
+  const db = new InMemoryMongoStore();
+  db.install(t);
+  const original = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
+  Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
+  t.after(() => {
+    if (original) Object.defineProperty(mongoose.connection, 'readyState', original);
+    else delete (mongoose.connection as any).readyState;
+  });
+
+  const personId = newObjectId();
+  const groupId = newObjectId();
+  const devices = Array.from({ length: count }, () => generateTestKeyPair());
+  const lastUsed = [daysAgo(0), undefined, daysAgo(90), daysAgo(3), daysAgo(2)];
+  const keys = devices.map((kp, i) => ({
+    kid: kp.kid,
+    jwk: kp.publicKeyJwk,
+    label: `Device ${i}`,
+    addedAt: daysAgo(100 - i * 20).toISOString(),
+    ...(lastUsed[i] ? { lastUsedAt: lastUsed[i] } : {}),
+  }));
+  db.collections.persons.push({
+    _id: personId,
+    name: 'Alice',
+    email: 'alice@example.com',
+    emailVerifiedAt: new Date(),
+    publicKeys: keys,
+    pushSubscriptions: [{ endpoint: 'https://push.example/2', kid: devices[2]?.kid }],
+  });
+  db.collections.groups.push({ _id: groupId, name: 'Trip', members: [personId], groupSecret: 'secret' });
+  db.collections.balances.push({
+    _id: newObjectId(),
+    person: personId,
+    group: groupId,
+    publicKeys: keys.map(({ kid, jwk, label, addedAt }) => ({ kid, jwk, label, addedAt, trustedForAccount: true })),
+  });
+  const person = () => db.collections.persons[0];
+  const balance = () => db.collections.balances[0];
+  return {
+    db,
+    personId,
+    groupId,
+    devices,
+    person,
+    balance,
+    personKids: () => person().publicKeys.map((k: any) => k.kid),
+    groupKids: () => balance().publicKeys.map((k: any) => k.kid),
+    revocations: () => db.collections.deviceAuthRequests.filter((r) => r.kind === 'revocation'),
+  };
+}
+
+type Ctx = ReturnType<typeof setup>;
+
+function pendingApproval(ctx: Ctx, code = '123456') {
+  const kp = generateTestKeyPair();
+  const requestId = newObjectId();
+  ctx.db.collections.deviceAuthRequests.push({
+    _id: requestId,
+    person: ctx.personId,
+    kind: 'approval',
+    code,
+    failedCodeAttempts: 0,
+    kid: kp.kid,
+    publicKeyJwk: kp.publicKeyJwk,
+    deviceLabel: 'New phone',
+    status: 'pending',
+    approvedGroupSecrets: [],
+    expiresAt: new Date(Date.now() + 60_000),
+  });
+  const request = () => ctx.db.collections.deviceAuthRequests.find((r) => r._id === requestId);
+  const respond = async (body: Record<string, unknown>, approver = ctx.devices[0]) => {
+    const res = createMockRes();
+    res.locals.verifiedPersonId = ctx.personId;
+    res.locals.verifiedKeyKid = approver.kid;
+    res.locals.idempotencyKey = `n-${newObjectId()}`;
+    await respondToDeviceApprovalHandler(createMockReq({ method: 'POST', params: { requestId }, body }), res as any);
+    return res;
+  };
+  return { kp, requestId, request, respond };
+}
+
+async function signed(kp: TestKeyPair, personId: string, groupId?: string) {
+  const nonce = `nonce-${newObjectId()}`;
+  const timestamp = String(Date.now());
+  const path = groupId ? `/groups/${groupId}/devices` : '/users/me/groups';
+  const req = createMockReq({
+    path,
+    params: groupId ? { groupId } : {},
+    headers: {
+      'x-person-id': personId,
+      'x-nonce': nonce,
+      'x-timestamp': timestamp,
+      'x-key-id': kp.kid,
+      'x-signature': kp.signHttp('GET', path, nonce, '', timestamp),
+    },
+  });
+  // Unique per call so the shared signature-failure limiter never kicks in.
+  req.ip = `10.0.0.${nonce}`;
+  const res = createMockRes();
+  let nextCalled = false;
+  await (groupId ? authenticateGroupDevice : authenticateAccountDevice)(req, res as any, () => {
+    nextCalled = true;
+  });
+  await waitFor(5);
+  return { res, nextCalled };
+}
+
+describe('device last-used time', () => {
+  it('is written at most once a day per device, from account and group requests', async (t) => {
+    const ctx = setup(t);
+    const kp = ctx.devices[1];
+    const Person = mongoose.model('Person');
+    const writes = () => (Person.updateOne as any).mock.callCount();
+
+    assert.equal((await signed(kp, ctx.personId, ctx.groupId)).nextCalled, true);
+    const stamped = ctx.person().publicKeys[1].lastUsedAt;
+    assert.ok(Date.now() - new Date(stamped).getTime() < 5000);
+    assert.equal(ctx.person().publicKeys[3].lastUsedAt.getTime() < Date.now() - DAY, true);
+    assert.equal(writes(), 1);
+
+    assert.equal((await signed(kp, ctx.personId)).nextCalled, true);
+    assert.equal(writes(), 1);
+    assert.equal(new Date(ctx.person().publicKeys[1].lastUsedAt).getTime(), new Date(stamped).getTime());
+
+    // A device already stamped today (e.g. by the process that ran before a restart) is not rewritten.
+    const before = ctx.person().publicKeys[0].lastUsedAt.getTime();
+    await signed(ctx.devices[0], ctx.personId);
+    assert.equal(ctx.person().publicKeys[0].lastUsedAt.getTime(), before);
+  });
+});
+
+describe('approving a sixth device', () => {
+  it('schema accepts removeKid only when approving', () => {
+    const removeKid = 'a'.repeat(16);
+    const ok = respondDeviceApprovalSchema.safeParse({ action: 'approve', code: '123456', removeKid });
+    assert.equal(ok.success && ok.data.removeKid, removeKid);
+    assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'approve', code: '123456', removeKid: 'x' }).success, false);
+    assert.equal(respondDeviceApprovalSchema.safeParse({ action: 'deny', removeKid }).success, false);
+  });
+
+  it('asks which device to remove only after the correct code, and removes nothing until then', async (t) => {
+    const ctx = setup(t);
+    const { respond, request, kp } = pendingApproval(ctx);
+
+    const wrong = await respond({ action: 'approve', code: '654321', removeKid: ctx.devices[2].kid });
+    assert.equal(wrong.statusCode, 400);
+    assert.equal(wrong.body.devices, undefined);
+    assert.equal(request().failedCodeAttempts, 1);
+
+    const full = await respond({ action: 'approve', code: '123456' });
+    assert.equal(full.statusCode, 409);
+    assert.equal(full.body.code, 'DEVICE_LIMIT_REACHED');
+    // Least recently used first; device 1 was never seen, so it counts from when it was added.
+    assert.deepEqual(
+      full.body.devices.map((d: any) => d.label),
+      ['Device 2', 'Device 1', 'Device 3', 'Device 4']
+    );
+    assert.deepEqual(Object.keys(full.body.devices[0]).sort(), ['kid', 'label', 'lastUsedAt']);
+    assert.equal(request().status, 'pending');
+    assert.equal(ctx.personKids().length, 5);
+    assert.equal(ctx.revocations().length, 0);
+
+    // Its own device, an unknown device: asked again, nothing changes.
+    for (const removeKid of [ctx.devices[0].kid, 'f'.repeat(16)]) {
+      const res = await respond({ action: 'approve', code: '123456', removeKid });
+      assert.equal(res.statusCode, 409);
+    }
+    assert.equal(request().status, 'pending');
+    assert.equal(ctx.personKids().length, 5);
+
+    const ok = await respond({ action: 'approve', code: '123456', removeKid: ctx.devices[3].kid });
+    assert.equal(ok.statusCode, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.removedDevice, 'Device 3');
+    assert.equal(request().status, 'approved');
+    const expected = [0, 1, 2, 4].map((i) => ctx.devices[i].kid).concat(kp.kid);
+    assert.deepEqual(ctx.personKids(), expected);
+    assert.deepEqual(ctx.groupKids(), expected);
+    assert.deepEqual(
+      ctx.revocations().map((r) => [r.kid, r.status, r.reason]),
+      [[ctx.devices[3].kid, 'pending', 'max_devices_evicted']]
+    );
+  });
+
+  it('keeps counting wrong codes across the two steps', async (t) => {
+    const ctx = setup(t);
+    const { respond, request } = pendingApproval(ctx);
+    const wrong = { action: 'approve', code: '654321' };
+    for (let i = 0; i < 4; i++) await respond(wrong);
+    assert.equal((await respond({ action: 'approve', code: '123456' })).statusCode, 409);
+    const last = await respond({ ...wrong, removeKid: ctx.devices[2].kid });
+    assert.match(last.body.message, /Too many incorrect codes/);
+    assert.equal(request().status, 'denied');
+    assert.equal((await respond({ action: 'approve', code: '123456', removeKid: ctx.devices[2].kid })).statusCode, 404);
+    assert.equal(ctx.personKids().length, 5);
+  });
+
+  it('removes nothing on deny, or when there is room by the time it is confirmed', async (t) => {
+    const ctx = setup(t);
+    const denied = pendingApproval(ctx);
+    await denied.respond({ action: 'deny' });
+    assert.equal(ctx.personKids().length, 5);
+
+    await revokeAccountDevice(ctx.personId, ctx.devices[4].kid);
+    const { respond } = pendingApproval(ctx);
+    const ok = await respond({ action: 'approve', code: '123456', removeKid: ctx.devices[2].kid });
+    assert.equal(ok.statusCode, 200);
+    assert.equal(ok.body.removedDevice, undefined);
+    assert.ok(ctx.personKids().includes(ctx.devices[2].kid));
+  });
+});
+
+describe('adding a device with nobody there to choose', () => {
+  it('passkey and backup-code sign-in remove the least recently used device everywhere and name it', async (t) => {
+    const ctx = setup(t);
+    // A second group the removed device was in, and one it never reached.
+    const second = { ...ctx.balance(), _id: newObjectId(), group: newObjectId() };
+    ctx.db.collections.groups.push({ _id: second.group, name: 'Flat', members: [ctx.personId], groupSecret: 's2' });
+    ctx.db.collections.balances.push(second);
+    const kp = generateTestKeyPair();
+
+    const res = await completeTrustedDeviceRecovery(ctx.personId, kp.publicKeyJwk as any, 'Laptop');
+
+    assert.equal(res.removedDevice, 'Device 2');
+    const expected = [0, 1, 3, 4].map((i) => ctx.devices[i].kid).concat(kp.kid);
+    assert.deepEqual(ctx.personKids(), expected);
+    for (const b of ctx.db.collections.balances) {
+      assert.deepEqual(b.publicKeys.map((k: any) => k.kid), expected);
+    }
+    assert.deepEqual(ctx.person().pushSubscriptions, []);
+    assert.equal(ctx.revocations().length, 1);
+    assert.ok(ctx.revocations()[0].expiresAt.getTime() > Date.now() + 300 * DAY);
+  });
+
+  it('reports nothing when there is room or the device is already registered', async (t) => {
+    const ctx = setup(t);
+    const again = await completeTrustedDeviceRecovery(ctx.personId, ctx.devices[4].publicKeyJwk as any, 'Laptop');
+    assert.equal(again.removedDevice, undefined);
+    assert.equal(ctx.personKids().length, 5);
+  });
+
+  it('an account link never removes the device that made it', async (t) => {
+    const ctx = setup(t);
+    const creator = ctx.devices[2];
+    const { accountLinkToken } = await createAccountLink(ctx.personId, creator.kid);
+    const kp = generateTestKeyPair();
+    const res = await completeAccountLink(accountLinkToken, kp.publicKeyJwk as any, 'Laptop');
+    assert.equal(res.removedDevice, 'Device 1');
+    assert.ok(ctx.personKids().includes(creator.kid));
+  });
+
+  it('a trusted group device link follows the account list and never removes its creator', async (t) => {
+    const ctx = setup(t);
+    const creator = ctx.devices[2];
+    const { linkToken } = await createDeviceLinkToken(ctx.groupId, ctx.personId, true, creator.kid);
+    const kp = generateTestKeyPair();
+    const res = await completeDeviceLink(ctx.groupId, linkToken, kp.publicKeyJwk as any, 'Laptop');
+    assert.equal(res.removedDevice, 'Device 1');
+    const expected = [0, 2, 3, 4].map((i) => ctx.devices[i].kid).concat(kp.kid);
+    assert.deepEqual(ctx.personKids(), expected);
+    assert.deepEqual(ctx.groupKids(), expected);
+  });
+});
+
+describe('group lists follow the account list', () => {
+  it('a group-only recovery key never pushes out an account device, only an older group-only key', async (t) => {
+    const ctx = setup(t);
+    const link = async () => {
+      const { linkToken } = await createDeviceLinkToken(ctx.groupId, ctx.personId, false);
+      const kp = generateTestKeyPair();
+      const res = await completeDeviceLink(ctx.groupId, linkToken, kp.publicKeyJwk as any, 'Recovered');
+      assert.equal(res.removedDevice, undefined);
+      return kp.kid;
+    };
+    const account = ctx.devices.map((d) => d.kid);
+    const first = await link();
+    assert.deepEqual(ctx.groupKids(), [...account, first]);
+    const second = await link();
+    assert.deepEqual(ctx.groupKids(), [...account, second]);
+    assert.deepEqual(ctx.personKids(), account);
+    assert.deepEqual(ctx.revocations().map((r) => r.kid), [first]);
+  });
+
+  it('a direct group merge drops old non-account keys, not account devices', async (t) => {
+    const ctx = setup(t);
+    const stale = generateTestKeyPair();
+    const entries = ctx.person().publicKeys;
+    ctx.balance().publicKeys = [entries[0], { kid: stale.kid, jwk: stale.publicKeyJwk }, ...entries.slice(1, 4)];
+    await mergeBalanceDeviceEntries(ctx.balance(), entries);
+    assert.deepEqual([...ctx.groupKids()].sort(), ctx.devices.map((d) => d.kid).sort());
+  });
+});
+
+describe('a removed device is told why', () => {
+  it('403 answers carry the reason of the revocation, for account and group requests', async (t) => {
+    const ctx = setup(t);
+    await completeTrustedDeviceRecovery(ctx.personId, generateTestKeyPair().publicKeyJwk as any, 'Laptop');
+    // Acknowledged over WebSocket by another tab: the HTTP answer still explains it.
+    ctx.revocations()[0].status = 'completed';
+    const removed = ctx.devices[2];
+
+    const account = await signed(removed, ctx.personId);
+    assert.equal(account.res.statusCode, 403);
+    assert.equal(account.res.body.code, 'DEVICE_REVOKED');
+    assert.equal(account.res.body.reason, 'max_devices_evicted');
+
+    const group = await signed(removed, ctx.personId, ctx.groupId);
+    assert.equal(group.res.statusCode, 403);
+    assert.equal(group.res.body.code, 'INVALID_SIGNATURE');
+    assert.equal(group.res.body.reason, 'max_devices_evicted');
+
+    await revokeAccountDevice(ctx.personId, ctx.devices[3].kid);
+    const manual = await signed(ctx.devices[3], ctx.personId);
+    assert.equal(manual.res.body.reason, 'account_device_revoked');
+  });
+
+  it('gives no reason to a device that is registered again', async (t) => {
+    const ctx = setup(t);
+    const kp = ctx.devices[2];
+    await completeTrustedDeviceRecovery(ctx.personId, generateTestKeyPair().publicKeyJwk as any, 'Laptop');
+    await completeTrustedDeviceRecovery(ctx.personId, kp.publicKeyJwk as any, 'Back again');
+    ctx.balance().publicKeys = ctx.balance().publicKeys.filter((k: any) => k.kid !== kp.kid);
+    const group = await signed(kp, ctx.personId, ctx.groupId);
+    assert.equal(group.res.statusCode, 403);
+    assert.equal(group.res.body.reason, undefined);
+  });
+});

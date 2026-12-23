@@ -126,6 +126,10 @@ function matchesCondition(docVal: any, cond: any): boolean {
           if (!Array.isArray(docVal) || docVal.length !== Number(expected)) {
             return false;
           }
+        } else if (op === '$not') {
+          if (matchesCondition(docVal, expected)) return false;
+        } else if (op === '$elemMatch') {
+          if (!Array.isArray(docVal) || !docVal.some((item) => matchesFilter(item, expected))) return false;
         }
       }
       return true;
@@ -162,6 +166,21 @@ function matchesFilter(doc: any, filter: Record<string, any> = {}): boolean {
     if (!matchesCondition(val, cond)) return false;
   }
   return true;
+}
+
+/** Resolves the positional `$` in `$set` paths to the array element the filter's `$elemMatch` matched. */
+function resolvePositional(doc: any, filter: Record<string, any>, update: Record<string, any>): Record<string, any> {
+  if (!update.$set) return update;
+  const $set = Object.fromEntries(
+    Object.entries(update.$set).map(([path, value]) => {
+      const [arrayPath, rest] = path.split('.$.');
+      const match = filter[arrayPath]?.$elemMatch;
+      if (!rest || !match) return [path, value];
+      const idx = getByPath(doc, arrayPath).findIndex((item: any) => matchesFilter(item, match));
+      return [`${arrayPath}.${idx}.${rest}`, value];
+    })
+  );
+  return { ...update, $set };
 }
 
 function makeDuplicateKeyError(message = 'E11000 duplicate key error'): Error {
@@ -764,7 +783,7 @@ export class InMemoryMongoStore {
         return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1 };
       }
       const before = cloneValue(store.collections[col][idx]);
-      store.collections[col][idx] = store.applyUpdate(before, update, false);
+      store.collections[col][idx] = store.applyUpdate(before, resolvePositional(before, filter, update), false);
       store.assertUniqueConstraints(col);
       return { matchedCount: 1, modifiedCount: 1 };
     });

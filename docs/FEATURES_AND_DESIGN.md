@@ -67,7 +67,11 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 ### Feature: Bounded Device Keys & Automatic Eviction (`MAX_DEVICES = 5`)
 - **Why it was created:** Without a per-member device cap, stale public keys accumulate indefinitely on `Balance` and `Person` documents and old browsers never learn they were replaced.
 - **What it does:**
-  - `src/utils/deviceKeys.ts` caps keys at `MAX_DEVICES = 5` (evicting the oldest key FIFO when a 6th distinct device `kid` is linked).
+  - `Person.publicKeys[]` (the account list) is capped at `MAX_DEVICES = 5` and decides who is removed; `removeDeviceEverywhere` then takes that device out of every group. Group lists only drop keys that are not account devices (`capGroupKeys`), so a group-only recovery key can sit next to 5 account devices.
+  - Each key has a `lastUsedAt`, written at most once a day (`touchDeviceLastUsed`); keys without one count from `addedAt`.
+  - Approving a 6th device: after the correct 6-digit code the server answers `409 DEVICE_LIMIT_REACHED` with the approver's other devices, least recently used first, and the request stays pending. The approver repeats the call with `removeKid`; removing and adding are one transaction. Nothing is removed otherwise, and the new device never sees the list.
+  - Passkey, backup code, account link and device link never block: the least recently used device is removed (never the one that made the link) and the response names it in `removedDevice`.
+  - Devices removed by the limit are told `reason: "max_devices_evicted"` (WS `device:revoked` and the 403 body), so the client can keep unsynced changes for the same account. That notice lives a year instead of 30 days.
   - Revoked or evicted keys trigger `recordDeviceRevocationsAndNotify` (creating a 30-day pending `DeviceAuthRequest` with `kind: "revocation"` and broadcasting `device:revoked` over WebSockets) so even offline devices receive a revocation notice upon reconnecting.
   - Revoking a device inside one group removes it from `Person.publicKeys[]` and emits account-wide `device:revoked` only if no other group still holds that `kid`.
 

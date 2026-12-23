@@ -70,7 +70,8 @@ export const respondToDeviceApprovalHandler = async (
       verifiedPersonId,
       action,
       { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid },
-      typeof req.body?.code === "string" ? req.body.code : undefined
+      typeof req.body?.code === "string" ? req.body.code : undefined,
+      typeof req.body?.removeKid === "string" ? req.body.removeKid : undefined
     );
     await persistIdempotency(req.params.groupId || null, verifiedPersonId, res, 200, result);
     return res.status(200).json(result);
@@ -85,7 +86,7 @@ export const createAccountLinkHandler = async (
 ) => {
   try {
     const verifiedPersonId: string = res.locals.verifiedPersonId;
-    const result = await createAccountLink(verifiedPersonId);
+    const result = await createAccountLink(verifiedPersonId, res.locals.verifiedKeyKid);
     await persistIdempotency(req.params.groupId || null, verifiedPersonId, res, 201, result);
     return res.status(201).json(result);
   } catch (error) {

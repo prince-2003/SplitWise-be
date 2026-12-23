@@ -12,6 +12,11 @@ export const CLAIM_TOKEN_EXPIRED_MESSAGE =
 export const GROUP_INVITE_EXPIRED_MESSAGE =
   'This invite link has expired. Ask a group member for a new link.';
 
+/** `code` of the 409 (with `devices`) returned when approving a device needs one removed first. */
+export const DEVICE_LIMIT_REACHED_CODE = 'DEVICE_LIMIT_REACHED';
+/** `reason` sent to a device that was signed out to make room for a new one, not by someone's choice to revoke it. */
+export const DEVICE_LIMIT_REVOKE_REASON = 'max_devices_evicted';
+
 /** 403 for account-wide actions attempted from a device that is not account-trusted. */
 export const TRUSTED_DEVICE_REQUIRED_MESSAGE =
   'Verify this device from an existing trusted device before managing account-wide access.';

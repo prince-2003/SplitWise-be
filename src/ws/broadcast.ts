@@ -59,7 +59,8 @@ export function deliverApprovalResolvedLocal(
 export function deliverDeviceRevokedLocal(
   personId: string,
   kid: string,
-  requestId?: string
+  requestId?: string,
+  reason?: string
 ): boolean {
   const deliverToSet = (sockets: Set<AuthedSocket> | undefined): boolean => {
     if (!sockets || sockets.size === 0) return false;
@@ -71,6 +72,7 @@ export function deliverDeviceRevokedLocal(
           type: WS_SERVER_EVENTS.DEVICE_REVOKED,
           kid,
           ...(requestId ? { requestId } : {}),
+          ...(reason ? { reason } : {}),
         });
         hit = true;
         if (ws.kid === kid || ws.legacyKid === kid) {
@@ -247,7 +249,7 @@ export function deliverQueryInvalidationLocal(
 export type BroadcastEvent =
   | { kind: "approval_pending"; personId: string; reqItem: Parameters<typeof deliverNewApprovalRequestLocal>[1] }
   | { kind: "approval_resolved"; requestId: string; payload: Parameters<typeof deliverApprovalResolvedLocal>[1] }
-  | { kind: "device_revoked"; personId: string; kid: string; requestId?: string }
+  | { kind: "device_revoked"; personId: string; kid: string; requestId?: string; reason?: string }
   | { kind: "group_kicked"; personId: string; groupId: string }
   | { kind: "account_deleted"; personId: string }
   | { kind: "member_recovery_issued"; personId: string; event: Parameters<typeof deliverMemberRecoveryIssuedLocal>[1] }
@@ -266,7 +268,7 @@ export function dispatchBroadcastEvent(event: BroadcastEvent): void {
   } else if (event.kind === "approval_resolved") {
     deliverApprovalResolvedLocal(event.requestId, event.payload);
   } else if (event.kind === "device_revoked") {
-    deliverDeviceRevokedLocal(event.personId, event.kid, event.requestId);
+    deliverDeviceRevokedLocal(event.personId, event.kid, event.requestId, event.reason);
   } else if (event.kind === "group_kicked") {
     deliverGroupKickedLocal(event.personId, event.groupId);
   } else if (event.kind === "account_deleted") {
@@ -314,13 +316,15 @@ export function notifyApprovalResolved(
 export function notifyDeviceRevoked(
   personId: string,
   kid: string,
-  requestId?: string
+  requestId?: string,
+  reason?: string
 ): boolean {
   void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, {
     kind: "device_revoked",
     personId,
     kid,
     requestId,
+    reason,
   });
   return true;
 }

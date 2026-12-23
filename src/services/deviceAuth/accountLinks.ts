@@ -38,12 +38,14 @@ export const cancelAccountLinks = async (personId: string) => {
   return { cancelled };
 };
 
-export const createAccountLink = async (personId: string) => {
+/** `creatorKid`: the device showing the link, which must not be the one removed when it is used. */
+export const createAccountLink = async (personId: string, creatorKid?: string) => {
   await cancelAccountLinks(personId);
   const token = generateToken();
   await DeviceAuthRequest.create({
     person: personId,
     kind: "account_link",
+    kid: creatorKid,
     tokenHash: sha256Hex(token),
     status: "pending",
     expiresAt: new Date(Date.now() + TTL_MS),
@@ -82,10 +84,11 @@ export const completeAccountLink = async (
     throw new NotFoundError("Account not found.");
   }
 
-  const { kid, secrets: groups } = await authorizeKeyAcrossAllGroups(
+  const { kid, secrets: groups, removedDevice } = await authorizeKeyAcrossAllGroups(
     personId,
     publicKeyJwk,
-    deviceLabel
+    deviceLabel,
+    { keepKid: doc.kid }
   );
   await clearPendingApprovalsForPerson(personId, { personId, kid });
   emitAccountInvalidation(personId, { personId, kid });
@@ -99,6 +102,7 @@ export const completeAccountLink = async (
   return {
     person,
     groups,
+    removedDevice,
   };
 };
 
@@ -109,10 +113,11 @@ export const unlockInvitedGroups = async (
   deviceLabel?: string,
   actor?: QueryInvalidationActor
 ) => {
-  const { kid, secrets: groups, lockedCount } = await authorizeKeyAcrossAllGroups(
+  const { kid, secrets: groups, lockedCount, removedDevice } = await authorizeKeyAcrossAllGroups(
     personId,
     publicKeyJwk,
-    deviceLabel
+    deviceLabel,
+    { keepKid: actor?.kid }
   );
   emitAccountInvalidation(personId, actor);
   deviceAuthLogger.info("device_auth.invited_groups_unlocked", {
@@ -123,5 +128,5 @@ export const unlockInvitedGroups = async (
   });
   // lockedGroupCount > 0: groups that invited this email stay locked until the account holder
   // verifies the email (POST /users/me/email-verification).
-  return { groups, lockedGroupCount: lockedCount };
+  return { groups, lockedGroupCount: lockedCount, removedDevice };
 };

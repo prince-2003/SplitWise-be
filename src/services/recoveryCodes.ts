@@ -205,6 +205,7 @@ export async function recoverWithCode(input: {
 
   let kid: string;
   let groups: { groupId: string; groupSecret: string }[];
+  let removedDevice: string | undefined;
   try {
     const recovery = await completeTrustedDeviceRecovery(
       personId,
@@ -214,6 +215,7 @@ export async function recoverWithCode(input: {
     );
     kid = recovery.kid;
     groups = recovery.secrets;
+    removedDevice = recovery.removedDevice;
   } catch (err) {
     if (mongoose.connection.readyState === 1 || Boolean((Person.updateOne as { mock?: unknown }).mock)) {
       try {
@@ -248,5 +250,6 @@ export async function recoverWithCode(input: {
     email: person.email,
     remainingRecoveryCodes,
     groups,
+    removedDevice,
   };
 }

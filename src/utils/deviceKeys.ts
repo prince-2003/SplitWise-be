@@ -4,12 +4,17 @@ import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Group } from '@/models/group';
 import { Person } from '@/models/user';
 import { computeKid, Jwk, sha256Hex, validatePublicKeyJwk, verifyEcdsaSignature } from '@/utils/crypto';
-import { AppError, BadRequestError } from '@/utils/errors';
+import { InMemoryCoordinationAdapter } from '@/utils/coordination';
+import { AppError, BadRequestError, ConflictError } from '@/utils/errors';
 import { logger, serializeError } from '@/utils/logger';
 import { notifyDeviceRevoked } from '@/ws/deviceAuthWs';
+import { DEVICE_LIMIT_REACHED_CODE, DEVICE_LIMIT_REVOKE_REASON } from '@contract/index';
 
 const deviceKeyLogger = logger.child({ component: 'deviceKeys' });
-const REVOCATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const REVOCATION_TTL_MS = 30 * DAY_MS;
+/** Longer: a device removed by the limit keeps its unsynced changes, so it must still learn why after months offline. */
+const LIMIT_REVOCATION_TTL_MS = 365 * DAY_MS;
 
 export const MAX_DEVICES = 5;
 
@@ -19,6 +24,7 @@ export type KeyEntry = Jwk & {
   jwk?: Jwk | null;
   label?: string;
   addedAt?: Date | string;
+  lastUsedAt?: Date | string;
   trustedForAccount?: boolean;
 };
 
@@ -222,44 +228,224 @@ export function extractKidInfo(entry: KeyEntry | null | undefined): { canonicalK
   return { canonicalKid, legacyKid };
 }
 
+// Per process on purpose: this only saves writes, the filter below is what makes it once a day.
+const lastUsedThrottle = new InMemoryCoordinationAdapter();
+
+/** Records that an account device was used today. Fire-and-forget: never delays or fails the request. */
+export async function touchDeviceLastUsed(
+  personId: string,
+  kid: string,
+  legacyKid = kid
+): Promise<void> {
+  if (mongoose.connection.readyState !== 1) return;
+  if (!(await lastUsedThrottle.consumeNonce(`${personId}:${kid}`, DAY_MS))) return;
+  const now = Date.now();
+  try {
+    await Person.updateOne(
+      {
+        _id: personId,
+        publicKeys: {
+          $elemMatch: {
+            kid: { $in: [kid, legacyKid] },
+            lastUsedAt: { $not: { $gt: new Date(now - DAY_MS) } },
+          },
+        },
+      },
+      { $set: { 'publicKeys.$.lastUsedAt': new Date(now) } },
+      { timestamps: false }
+    );
+  } catch (err) {
+    deviceKeyLogger.warn('device_key.last_used_failed', { personId, kid, error: serializeError(err) });
+  }
+}
+
+export interface DeviceLimitOptions {
+  /** The signed-in device behind this request; never removed. */
+  keepKid?: string;
+  /** Approval: the approver has to name the device to remove instead of having one picked. */
+  mustChoose?: boolean;
+  removeKid?: string;
+}
+
 /**
- * Adds or updates an account-trusted key in `Person.publicKeys[]` (deduplicated by `kid`, max 5).
+ * The device that has to go so `newKid` fits on the account (the least recently used unless one was
+ * chosen), or null when there is room. With `mustChoose` and no valid choice: 409 with the choices.
+ */
+export function pickDeviceToRemove(
+  accountKeys: KeyEntry[],
+  newKid: string,
+  { keepKid, mustChoose, removeKid }: DeviceLimitOptions = {}
+): { kid: string; label: string } | null {
+  const isKey = (kid: string | undefined, e: KeyEntry) =>
+    Boolean(kid) && matchesKid(kid!, e.jwk ?? e, e.kid);
+  if (accountKeys.length < MAX_DEVICES || accountKeys.some((e) => isKey(newKid, e))) return null;
+
+  const usedMs = (e: KeyEntry) => new Date(e.lastUsedAt ?? e.addedAt ?? 0).getTime() || 0;
+  const choices = accountKeys
+    .filter((e) => !isKey(keepKid, e))
+    .sort((a, b) => usedMs(a) - usedMs(b));
+  const chosen = choices.find((e) => isKey(removeKid, e));
+  if (!chosen && mustChoose) {
+    throw new ConflictError(
+      `You already have ${MAX_DEVICES} devices. Remove one on the Devices page, then approve this one.`,
+      {
+        code: DEVICE_LIMIT_REACHED_CODE,
+        devices: choices.map((e) => ({
+          ...describe(e),
+          lastUsedAt: usedMs(e) ? new Date(usedMs(e)).toISOString() : null,
+        })),
+      }
+    );
+  }
+  return describe(chosen ?? choices[0]);
+}
+
+const describe = (e: KeyEntry) => ({
+  kid: extractKidInfo(e).canonicalKid ?? '',
+  label: e.label || 'Linked device',
+});
+
+/**
+ * Group lists follow the account list: when one is over the limit only keys that are not in
+ * `protectedKeys` (group-only or very old ones) give way, oldest first.
+ */
+export function capGroupKeys(
+  keys: KeyEntry[],
+  protectedKeys: KeyEntry[]
+): { keys: KeyEntry[]; dropped: DeviceRevocationTarget[] } {
+  const keep = new Set(protectedKeys.map((k) => extractKidInfo(k).canonicalKid));
+  const dropped: DeviceRevocationTarget[] = [];
+  let over = keys.length - MAX_DEVICES;
+  const kept = keys.filter((k) => {
+    const { canonicalKid } = extractKidInfo(k);
+    if (over <= 0 || keep.has(canonicalKid)) return true;
+    over -= 1;
+    if (canonicalKid) dropped.push({ kid: canonicalKid, jwk: k.jwk ?? k, reason: DEVICE_LIMIT_REVOKE_REASON });
+    return false;
+  });
+  return { keys: kept, dropped };
+}
+
+/**
+ * Adds or updates an account-trusted key in `Person.publicKeys[]` (deduplicated by `kid`). On a full
+ * list the device from `pickDeviceToRemove` is removed everywhere in the same transaction.
  */
 export async function upsertPersonPublicKey(
   personId: string,
   entry: { kid: string; jwk: Jwk; label: string; addedAt: Date | string },
-  session?: mongoose.ClientSession
-): Promise<void> {
-  const query = Person.findById(personId).select('publicKeys');
-  if (session) query.session(session);
-  const person = await query.lean();
-  if (!person) return;
+  session: mongoose.ClientSession,
+  limit: DeviceLimitOptions = {}
+): Promise<{
+  accountKeys: KeyEntry[];
+  removedDevice?: { kid: string; label: string };
+  notifications: DeviceRevocationNotification[];
+}> {
+  const person = await Person.findById(personId).select('publicKeys').session(session).lean();
+  if (!person) return { accountKeys: [], notifications: [] };
 
-  const keys = Array.isArray(person.publicKeys) ? [...person.publicKeys] : [];
-  const idx = keys.findIndex((k) => k?.kid === entry.kid);
-  let evictedCount = 0;
-  if (idx >= 0) {
-    keys[idx] = { ...keys[idx], ...entry };
-  } else {
-    keys.push(entry);
-    while (keys.length > MAX_DEVICES) {
-      keys.shift();
-      evictedCount += 1;
-    }
+  let keys: KeyEntry[] = Array.isArray(person.publicKeys) ? [...person.publicKeys] : [];
+  const removedDevice = pickDeviceToRemove(keys, entry.kid, limit) ?? undefined;
+  let notifications: DeviceRevocationNotification[] = [];
+  if (removedDevice) {
+    ({ notifications } = await removeDeviceEverywhere(
+      personId,
+      removedDevice.kid,
+      DEVICE_LIMIT_REVOKE_REASON,
+      session
+    ));
+    keys = keys.filter((k) => !matchesKid(removedDevice.kid, k.jwk ?? k, k.kid));
   }
 
-  await Person.updateOne(
-    { _id: personId },
-    { $set: { publicKeys: keys } },
-    session ? { session } : undefined
-  );
+  const idx = keys.findIndex((k) => matchesKid(entry.kid, k?.jwk ?? k, k?.kid));
+  if (idx >= 0) keys[idx] = { ...keys[idx], ...entry };
+  else keys.push(entry);
+
+  await Person.updateOne({ _id: personId }, { $set: { publicKeys: keys } }, { session });
   deviceKeyLogger.debug('device_key.person_upserted', {
     personId,
     kid: entry.kid,
     replaced: idx >= 0,
-    evictedCount,
+    removedKid: removedDevice?.kid,
     totalKeys: keys.length,
   });
+  return { accountKeys: keys, removedDevice, notifications };
+}
+
+/**
+ * Removes a device from `Person.publicKeys[]`, every Balance and the push subscriptions, and records
+ * the revocation notice. Callers emit the returned notifications after commit.
+ */
+export async function removeDeviceEverywhere(
+  personId: string,
+  kid: string,
+  reason: string,
+  session: mongoose.ClientSession
+): Promise<{ found: boolean; removedCount: number; notifications: DeviceRevocationNotification[] }> {
+  const personRemovedJwk = await removePersonPublicKey(personId, kid, session);
+  const balances = await Balance.find({ person: personId }).session(session).lean();
+  let removedJwk: Jwk | null = personRemovedJwk;
+  const bulkOps: BalanceKeyOp[] = [];
+
+  for (const balance of balances) {
+    const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
+    const filtered = existing.filter((e) => {
+      const jwk = e?.jwk || e;
+      const match = matchesKid(kid, jwk, e?.kid);
+      if (match && !removedJwk && jwk?.x && jwk?.y) {
+        removedJwk = jwk;
+      }
+      return !match;
+    });
+
+    if (filtered.length !== existing.length) {
+      bulkOps.push({
+        updateOne: {
+          filter: { _id: balance._id },
+          update: { $set: { publicKeys: filtered } },
+        },
+      });
+    }
+  }
+
+  if (bulkOps.length === 0 && !personRemovedJwk) {
+    return { found: false, removedCount: 0, notifications: [] };
+  }
+
+  if (bulkOps.length > 0) {
+    await Balance.bulkWrite(bulkOps, { session });
+  }
+
+  const personPushDoc = await Person.findById(personId)
+    .select('+pushSubscriptions')
+    .session(session)
+    .lean();
+  if (
+    Array.isArray(personPushDoc?.pushSubscriptions) &&
+    personPushDoc.pushSubscriptions.some((s) => s?.kid === kid)
+  ) {
+    await Person.updateOne({ _id: personId }, { $pull: { pushSubscriptions: { kid } } }, { session });
+  }
+
+  const notifications = await recordDeviceRevocations(
+    personId,
+    [{ kid, jwk: removedJwk, removeFromPerson: false, reason }],
+    session
+  );
+  return { found: true, removedCount: bulkOps.length, notifications };
+}
+
+/** Why `kid` was removed from this account; undefined if it never was, or is registered again. */
+export async function findRevocationReason(
+  personId: string,
+  kid: string | undefined
+): Promise<string | undefined> {
+  if (!kid || mongoose.connection.readyState !== 1) return undefined;
+  if (await Person.exists({ _id: personId, 'publicKeys.kid': kid })) return undefined;
+  const revocation = await DeviceAuthRequest.findOne({ person: personId, kind: 'revocation', kid })
+    .sort({ createdAt: -1 })
+    .select('reason')
+    .lean();
+  return revocation?.reason;
 }
 
 /**
@@ -336,9 +522,13 @@ export async function recordDeviceRevocations(
         person: personId,
         kind: 'revocation' as const,
         kid: target.kid,
+        reason: target.reason,
         publicKeyJwk: revJwk,
         status: 'pending' as const,
-        expiresAt: new Date(Date.now() + REVOCATION_TTL_MS),
+        expiresAt: new Date(
+          Date.now() +
+            (target.reason === DEVICE_LIMIT_REVOKE_REASON ? LIMIT_REVOCATION_TTL_MS : REVOCATION_TTL_MS)
+        ),
       };
       const [revDoc] = await DeviceAuthRequest.create(
         [revData],
@@ -371,7 +561,7 @@ export function emitDeviceRevocationNotifications(
       hasRevocationRecord: n.hasRevocationRecord,
       reason: n.reason,
     });
-    notifyDeviceRevoked(personId, n.kid, n.requestId);
+    notifyDeviceRevoked(personId, n.kid, n.requestId, n.reason);
   }
 }
 

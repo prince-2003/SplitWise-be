@@ -448,13 +448,14 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
         ])
       );
       // g1 has 5 devices (will evict existing5[0]), g2 has no balance doc yet (will upsert)
-      t.mock.method(Balance, 'find', () =>
-        createQueryMock([{ _id: newObjectId(), group: g1, publicKeys: [...existing5] }])
-      );
+      const g1Balance = { _id: newObjectId(), group: g1, publicKeys: [...existing5] };
+      t.mock.method(Balance, 'find', () => createQueryMock([{ ...g1Balance }]));
 
+      // First write removes the device everywhere, the second adds the new key to every group.
       let bulkOps: any[] = [];
       t.mock.method(Balance, 'bulkWrite', async (ops: any[]) => {
         bulkOps = ops;
+        g1Balance.publicKeys = ops[0].updateOne.update.$set.publicKeys;
         return {};
       });
       const revDocsCreated: any[] = [];
@@ -480,7 +481,11 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       await waitFor(40);
       assert.equal(
         messages.some(
-          (m) => m.type === 'device:revoked' && m.kid === kp0.kid && m.requestId === revDocsCreated[0]._id
+          (m) =>
+            m.type === 'device:revoked' &&
+            m.kid === kp0.kid &&
+            m.requestId === revDocsCreated[0]._id &&
+            m.reason === 'max_devices_evicted'
         ),
         true
       );
@@ -902,7 +907,7 @@ describe('ws/deviceAuthWs', () => {
       const revReqId = newObjectId();
       t.mock.method(DeviceAuthRequest, 'find', () =>
         createQueryMock([
-          { _id: revReqId, kid: kpRevoked.kid, publicKeyJwk: kpRevoked.publicKeyJwk },
+          { _id: revReqId, kid: kpRevoked.kid, publicKeyJwk: kpRevoked.publicKeyJwk, reason: 'max_devices_evicted' },
         ])
       );
       let ackUpdate: any = null;
@@ -928,7 +933,9 @@ describe('ws/deviceAuthWs', () => {
       );
       await waitFor(40);
       assert.equal(
-        revokedClient.messages.some((m) => m.type === 'device:revoked' && m.requestId === revReqId),
+        revokedClient.messages.some(
+          (m) => m.type === 'device:revoked' && m.requestId === revReqId && m.reason === 'max_devices_evicted'
+        ),
         true
       );
 
