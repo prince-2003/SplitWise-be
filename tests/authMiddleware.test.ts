@@ -4,6 +4,7 @@ import {
   allowMemberOrInviteSecret,
   authenticateAccountDevice,
   authenticateGroupDevice,
+  authenticateGroupDeviceWithGroup,
   enforceIdempotency,
   requireGroupMember,
   requireGroupOwner,
@@ -797,5 +798,82 @@ describe('middleware/auth — authenticateGroupDevice, authenticateAccountDevice
     assert.ok(staleCleanedFilter.createdAt.$lt instanceof Date);
     assert.equal(createdLock.key, 'idem-fallback-1');
     assert.equal(savedPayload.statusCode, 201);
+  });
+});
+
+describe('middleware/auth — authenticateGroupDeviceWithGroup', () => {
+  const groupId = newObjectId();
+  const personId = newObjectId();
+  const key = generateTestKeyPair();
+  const path = `/groups/${groupId}/expenses`;
+
+  const run = async (nonce: string, signer = key) => {
+    const ts = String(Date.now());
+    const req = createMockReq({
+      method: 'GET',
+      baseUrl: `/groups/${groupId}`,
+      path: '/expenses',
+      params: { groupId },
+      headers: {
+        'x-person-id': personId,
+        'x-nonce': nonce,
+        'x-timestamp': ts,
+        'x-signature': signer.signHttp('GET', path, nonce, '', ts),
+      },
+    });
+    const res = createMockRes();
+    let passed = false;
+    await authenticateGroupDeviceWithGroup(req, res as any, () => {
+      passed = true;
+    });
+    return { req, res, passed };
+  };
+
+  const mockKey = (t: any) =>
+    t.mock.method(Balance, 'findOne', () =>
+      createQueryMock({ group: groupId, person: personId, publicKeys: [{ kid: key.kid, jwk: key.publicKeyJwk }] })
+    );
+
+  it('exposes the group only when signature and nonce pass', async (t) => {
+    mockKey(t);
+    const group = { _id: groupId, members: [personId] };
+    t.mock.method(Group, 'findById', () => createQueryMock(group));
+
+    const bad = await run('nonce-bad-0123456789', generateTestKeyPair());
+    assert.equal(bad.res.statusCode, 403);
+    assert.equal(bad.res.locals.group, undefined);
+
+    const ok = await run('nonce-ok-0123456789');
+    assert.equal(ok.passed, true);
+    assert.deepEqual(ok.res.locals.group, group);
+
+    const replay = await run('nonce-ok-0123456789');
+    assert.equal(replay.res.statusCode, 401);
+    assert.equal(replay.res.locals.group, undefined);
+  });
+
+  it('still rejects a non-member', async (t) => {
+    mockKey(t);
+    t.mock.method(Group, 'findById', () => createQueryMock({ _id: groupId, members: [newObjectId()] }));
+    const { req, res, passed } = await run('nonce-outsider-0123456789');
+    assert.equal(passed, true);
+    let member = false;
+    await requireGroupMember(req, res as any, () => {
+      member = true;
+    });
+    assert.equal(member, false);
+    assert.equal(res.statusCode, 403);
+  });
+
+  it('keeps the auth answer when the group read fails, and 404s a missing group', async (t) => {
+    mockKey(t);
+    t.mock.method(Group, 'findById', () => createQueryRejectMock(new Error('db down')));
+    const bad = await run('nonce-down-0123456789', generateTestKeyPair());
+    assert.equal(bad.res.statusCode, 403);
+
+    t.mock.method(Group, 'findById', () => createQueryMock(null));
+    const { req, res } = await run('nonce-gone-0123456789');
+    await requireGroupMember(req, res as any, () => {});
+    assert.equal(res.statusCode, 404);
   });
 });

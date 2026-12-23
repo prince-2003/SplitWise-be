@@ -17,6 +17,7 @@ import {
 } from '@/controllers/expenses';
 import {
   authenticateGroupDevice,
+  authenticateGroupDeviceWithGroup,
   enforceIdempotency,
   requireGroupMember,
 } from '@/middleware/auth';
@@ -41,10 +42,10 @@ const expenseRouter = Router({ mergeParams: true });
 expenseRouter.use(['/expenses', '/balances', '/settlements'], validateObjectIdParams('groupId'));
 
 // ── READ ONLY (strictly ECDSA-authenticated group members) ───────────────────
-expenseRouter.get('/expenses', authenticateGroupDevice, requireGroupMember, getExpensesHandler);
-expenseRouter.get('/balances', authenticateGroupDevice, requireGroupMember, getGroupBalancesHandler);
-expenseRouter.get('/settlements', authenticateGroupDevice, requireGroupMember, getGroupSettlementsHandler);
-expenseRouter.get('/settlements/history', authenticateGroupDevice, requireGroupMember, getSettlementHistoryHandler);
+expenseRouter.get('/expenses', authenticateGroupDeviceWithGroup, requireGroupMember, getExpensesHandler);
+expenseRouter.get('/balances', authenticateGroupDeviceWithGroup, requireGroupMember, getGroupBalancesHandler);
+expenseRouter.get('/settlements', authenticateGroupDeviceWithGroup, requireGroupMember, getGroupSettlementsHandler);
+expenseRouter.get('/settlements/history', authenticateGroupDeviceWithGroup, requireGroupMember, getSettlementHistoryHandler);
 
 // ── WRITE: DEVICE AUTH -> GROUP MEMBERSHIP -> VALIDATION -> IDEMPOTENCY
 expenseRouter.post(

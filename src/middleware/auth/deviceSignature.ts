@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { Balance } from '@/models/balance';
+import { Group } from '@/models/group';
 import { Person } from '@/models/user';
 import { getCoordinationAdapter } from '@/utils/coordination';
 import { sha256Hex } from '@/utils/crypto';
@@ -197,7 +198,7 @@ export function applyVerifiedDeviceLocals(
  * Pure AuthN middleware: verifies stateless ECDSA P-256 device signature + canonical request payload
  * against `Balance.publicKeys[]` for `req.params.groupId`.
  */
-export const authenticateGroupDevice = async (
+const groupDeviceAuth = (preloadGroup: boolean) => async (
   req: Request,
   res: Response,
   next: NextFunction
@@ -214,7 +215,13 @@ export const authenticateGroupDevice = async (
     const parsed = parseDeviceHeaders(req, res);
     if (!parsed) return;
 
-    const balance = await Balance.findOne({ group: groupId, person: parsed.personId }).lean();
+    // A failed group read resolves to undefined: requireGroupMember then reads it again and reports it.
+    const [balance, group] = await Promise.all([
+      Balance.findOne({ group: groupId, person: parsed.personId }).lean(),
+      preloadGroup
+        ? Group.findById(groupId).lean().then((g) => g, () => undefined)
+        : undefined,
+    ]);
     const rawEntries: any[] = Array.isArray(balance?.publicKeys) ? balance.publicKeys : [];
 
     if (!balance || rawEntries.length === 0) {
@@ -247,6 +254,8 @@ export const authenticateGroupDevice = async (
 
     const trustedForAccount = matchedEntry?.trustedForAccount !== false;
     applyVerifiedDeviceLocals(res, parsed, matchedEntry, 'group', trustedForAccount, groupId);
+    // Only after signature and nonce pass; requireGroupMember still checks membership.
+    if (group) res.locals.group = group;
     next();
   } catch (err) {
     authLogger.error('auth.group_device.error', {
@@ -256,6 +265,11 @@ export const authenticateGroupDevice = async (
     res.status(500).json({ message: 'Error verifying device signature.' });
   }
 };
+
+export const authenticateGroupDevice = groupDeviceAuth(false);
+
+/** Same checks, but loads the group alongside the key. Use only before `requireGroupMember`. */
+export const authenticateGroupDeviceWithGroup = groupDeviceAuth(true);
 
 /**
  * Account-level AuthN middleware: verifies stateless ECDSA P-256 device signature
