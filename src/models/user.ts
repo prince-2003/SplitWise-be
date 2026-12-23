@@ -55,6 +55,8 @@ export interface IPerson extends Document {
    * auto-unlocking of groups that invited this email (see services/deviceAuth/shared.ts).
    */
   emailVerifiedAt?: Date | null;
+  /** The real address of an account the operator suspended (see src/scripts/support.ts). */
+  suspendedEmail?: string | null;
   /** Privacy-safe Web Push subscriptions (max 5, select: false). */
   pushSubscriptions?: IPushSubscription[];
 }
@@ -134,6 +136,10 @@ const personSchema = new Schema<IPerson>({
   emailVerifiedAt: {
     type: Date,
     default: null
+  },
+  suspendedEmail: {
+    type: String,
+    default: undefined
   },
   pushSubscriptions: {
     type: [pushSubscriptionSchema],

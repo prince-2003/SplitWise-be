@@ -9,7 +9,7 @@ import { serializeError } from "@/utils/logger";
 import { fromPaise, readPaise, toPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { PaginationQuery, PersistInTx, expensesLogger, idOf, findDeletedPersonIds } from "./shared";
+import { PaginationQuery, PersistInTx, expensesLogger, idOf, findDeletedPersonIds, hasDepartedParty } from "./shared";
 import { applyKittySetAside, simplifyBalances, KittySetAside } from "./kitty";
 import { addDeltaPaise, applyBalanceDeltas, readNetPaise } from "./balances";
 
@@ -447,6 +447,13 @@ export const voidSettlement = async (
       fromId === verifiedPersonId || toId === verifiedPersonId || effectiveOwner === verifiedPersonId;
     if (!isAllowed) {
       throw new ForbiddenError("Only settlement participants or the group owner can void a settlement.");
+    }
+
+    // Reversing puts debt back on both sides; someone who left or deleted their account can't clear it.
+    if (await hasDepartedParty([fromId, toId], members, session)) {
+      throw new ConflictError(
+        "This payment involves someone who has left the group or deleted their account, so it can't be voided."
+      );
     }
 
     const res: any = await Settlement.updateOne(

@@ -6,7 +6,7 @@ import { runInTransaction } from "@/utils/db";
 import { fromPaise, readPaise, toPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus, PersistInTx, findDeletedPersonIds, notifyDisputedCreator } from "./shared";
+import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus, PersistInTx, findDeletedPersonIds, hasDepartedParty, notifyDisputedCreator } from "./shared";
 import { addExpenseEffect, applyBalanceDeltas } from "./balances";
 import { assertKittyRules } from "./kitty";
 
@@ -33,12 +33,8 @@ const assertOldPartiesAreMembers = async (
   members: any[],
   session: mongoose.ClientSession
 ) => {
-  const current = new Set(members.map((m) => m.toString()));
   const involved = [expense.paid_by, ...(expense.split_details || []).map((s) => s.id)];
-  const gone =
-    involved.some((id) => !current.has(idOf(id)!)) ||
-    (await findDeletedPersonIds(involved, session)).size > 0;
-  if (gone) {
+  if (await hasDepartedParty(involved, members, session)) {
     throw new ConflictError(
       "This expense involves someone who has left the group or deleted their account, so it can't be changed, deleted or flagged."
     );

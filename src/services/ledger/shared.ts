@@ -39,6 +39,16 @@ export const findDeletedPersonIds = async (
   );
 };
 
+/** True when anyone here has left the group or deleted their account, so nothing can be settled with them. */
+export const hasDepartedParty = async (
+  ids: any[],
+  members: any[],
+  session: ClientSession
+): Promise<boolean> => {
+  const current = new Set(members.map((m) => m.toString()));
+  return ids.some((id) => !current.has(idOf(id)!)) || (await findDeletedPersonIds(ids, session)).size > 0;
+};
+
 /** Tells an expense's creator someone flagged it (fixed privacy-safe template, best effort). */
 export const notifyDisputedCreator = (groupId: string, expense: any, flaggerId: string) => {
   const creatorId = idOf(expense?.created_by) ?? idOf(expense?.paid_by);

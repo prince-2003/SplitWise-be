@@ -893,6 +893,20 @@ export const deleteMyAccount = async (
       invalidations.push({ groupId: gid, coMemberIds });
       await closePendingLedgerItemsForDeparture(gid, personId, session);
 
+      // Generated group titles carry member names; deletion must take this one out of them.
+      if (group.directPairKey) {
+        // 1:1 titles can't be renamed by users, so rebuild it (the name in it may be an old one).
+        const other = coMemberIds[0]
+          ? await Person.findById(coMemberIds[0]).select('name').session(session).lean()
+          : null;
+        group.name = other ? `${other.name} & Deleted user` : 'Deleted user';
+      } else if (group.convertedFromDirectAt) {
+        group.name = group.name
+          .split(/(, | & )/)
+          .map((part) => (part === person.name ? 'Deleted user' : part))
+          .join('');
+      }
+
       if (!nonZeroGroupIds.has(gid)) {
         const remainingMembers = group.members.filter(
           (m) => m.toString() !== personId
