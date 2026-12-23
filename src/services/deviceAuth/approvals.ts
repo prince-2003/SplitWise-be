@@ -67,7 +67,7 @@ export async function clearPendingApprovalsForPerson(
     kind: "approval",
     status: "pending",
   })
-    .select("_id")
+    .select("_id kid")
     .lean();
 
   if (!Array.isArray(pendingDocs) || pendingDocs.length === 0) {
@@ -86,7 +86,9 @@ export async function clearPendingApprovalsForPerson(
     if (updated) {
       const requestId = updated._id.toString();
       cancelledIds.push(requestId);
-      notifyApprovalResolved(requestId, { status: "expired" });
+      // The device that signed in another way must not be told its own request ran out.
+      const own = Boolean(actor?.kid) && doc.kid === actor?.kid;
+      notifyApprovalResolved(requestId, { status: own ? "completed" : "expired" });
     }
   }
 

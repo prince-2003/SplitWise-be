@@ -135,7 +135,7 @@ async function signed(kp: TestKeyPair, personId: string, groupId?: string) {
 }
 
 describe('device last-used time', () => {
-  it('is written at most once a day per device, from account and group requests', async (t) => {
+  it('is written at most once an hour per device, from account and group requests', async (t) => {
     const ctx = setup(t);
     const kp = ctx.devices[1];
     const Person = mongoose.model('Person');
@@ -151,7 +151,13 @@ describe('device last-used time', () => {
     assert.equal(writes(), 1);
     assert.equal(new Date(ctx.person().publicKeys[1].lastUsedAt).getTime(), new Date(stamped).getTime());
 
-    // A device already stamped today (e.g. by the process that ran before a restart) is not rewritten.
+    // An hour later the device is stamped again, so a device in constant use reads as recent.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 61 * 60 * 1000 });
+    await signed(kp, ctx.personId);
+    assert.ok(new Date(ctx.person().publicKeys[1].lastUsedAt).getTime() > new Date(stamped).getTime());
+    t.mock.timers.reset();
+
+    // A device already stamped recently (e.g. by the process that ran before a restart) is not rewritten.
     const before = ctx.person().publicKeys[0].lastUsedAt.getTime();
     await signed(ctx.devices[0], ctx.personId);
     assert.equal(ctx.person().publicKeys[0].lastUsedAt.getTime(), before);

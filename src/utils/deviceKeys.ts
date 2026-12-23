@@ -12,6 +12,8 @@ import { DEVICE_LIMIT_REACHED_CODE, DEVICE_LIMIT_REVOKE_REASON } from '@contract
 
 const deviceKeyLogger = logger.child({ component: 'deviceKeys' });
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** How stale `lastUsedAt` may get, so a device in constant use never looks like the one to remove. */
+const LAST_USED_STEP_MS = 60 * 60 * 1000;
 const REVOCATION_TTL_MS = 30 * DAY_MS;
 /** Longer: a device removed by the limit keeps its unsynced changes, so it must still learn why after months offline. */
 const LIMIT_REVOCATION_TTL_MS = 365 * DAY_MS;
@@ -228,17 +230,17 @@ export function extractKidInfo(entry: KeyEntry | null | undefined): { canonicalK
   return { canonicalKid, legacyKid };
 }
 
-// Per process on purpose: this only saves writes, the filter below is what makes it once a day.
+// Per process on purpose: this only saves writes, the filter below is what makes it once an hour.
 const lastUsedThrottle = new InMemoryCoordinationAdapter();
 
-/** Records that an account device was used today. Fire-and-forget: never delays or fails the request. */
+/** Records that an account device was used recently. Fire-and-forget: never delays or fails the request. */
 export async function touchDeviceLastUsed(
   personId: string,
   kid: string,
   legacyKid = kid
 ): Promise<void> {
   if (mongoose.connection.readyState !== 1) return;
-  if (!(await lastUsedThrottle.consumeNonce(`${personId}:${kid}`, DAY_MS))) return;
+  if (!(await lastUsedThrottle.consumeNonce(`${personId}:${kid}`, LAST_USED_STEP_MS))) return;
   const now = Date.now();
   try {
     await Person.updateOne(
@@ -247,7 +249,7 @@ export async function touchDeviceLastUsed(
         publicKeys: {
           $elemMatch: {
             kid: { $in: [kid, legacyKid] },
-            lastUsedAt: { $not: { $gt: new Date(now - DAY_MS) } },
+            lastUsedAt: { $not: { $gt: new Date(now - LAST_USED_STEP_MS) } },
           },
         },
       },

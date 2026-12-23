@@ -6,7 +6,7 @@ export type IPersonPublicKey = {
   jwk: Jwk;
   label: string;
   addedAt: Date | string;
-  /** Written at most once a day; missing until the device is first seen (then `addedAt` counts). */
+  /** Written at most once an hour; missing until the device is first seen (then `addedAt` counts). */
   lastUsedAt?: Date;
 };
 

@@ -329,7 +329,7 @@ export function notifyNewApprovalRequest(
 export function notifyApprovalResolved(
   requestId: string,
   payload: {
-    status: "approved" | "denied" | "expired";
+    status: "approved" | "denied" | "expired" | "completed";
     groups?: { groupId: string; groupSecret: string }[];
     personId?: string;
   }
