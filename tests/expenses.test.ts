@@ -211,7 +211,7 @@ describe('services/expenses & controllers/expenses', () => {
       return chain;
     });
 
-    const list = await getExpensesForGroup(groupId);
+    const list = (await getExpensesForGroup(groupId)) as any;
     assert.deepEqual(capturedFilter, { group: groupId, deletedAt: null });
     assert.deepEqual(capturedSort, { createdAt: -1, _id: -1 });
     assert.equal(list.length, 1);
@@ -608,7 +608,7 @@ describe('services/expenses & controllers/expenses', () => {
     assert.equal(res.statusCode, 403);
 
     t.mock.method(Settlement, 'find', () => createQueryMock([{ _id: newObjectId(), amount: 5 }]));
-    const hist = await getSettlementHistory(groupId);
+    const hist = (await getSettlementHistory(groupId)) as any;
     assert.equal(hist.length, 1);
   });
 
@@ -1186,16 +1186,16 @@ describe('services/expenses & controllers/expenses', () => {
         },
         { personId: alice }
       );
-      const page1 = await getExpensesForGroup(groupId, { paginated: true, limit: 1 });
+      const page1 = (await getExpensesForGroup(groupId, { paginated: true, limit: 1 })) as any;
       assert.equal(page1.items.length, 1);
       assert.equal(page1.items[0]._id, String(exp2._id));
       assert.equal(page1.items[0].created_by.name, 'Alice');
       assert.equal(page1.hasMore, true);
-      const page2 = await getExpensesForGroup(groupId, {
+      const page2 = (await getExpensesForGroup(groupId, {
         paginated: true,
         limit: 1,
         before: page1.nextCursor,
-      });
+      })) as any;
       assert.equal(page2.items.length, 1);
       assert.equal(page2.items[0]._id, exp1Id);
       assert.equal(page2.items[0].last_edited_by.name, 'Alice');

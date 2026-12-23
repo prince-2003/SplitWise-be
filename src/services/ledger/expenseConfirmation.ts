@@ -35,7 +35,7 @@ const decidePendingExpense = async (
     }
 
     const status = readExpenseStatus(expense);
-    const pending = (expense.pendingPayerIds || []).map((id: any) => idOf(id)!);
+    const pending = (expense.pendingPayerIds || []).map((id) => idOf(id)!);
     const namedPayers = new Set<string>([idOf(expense.paid_by)!, ...pending]);
     if (!namedPayers.has(verifiedPersonId)) {
       throw new ForbiddenError("Only a payer named on this expense can confirm or reject it.");
@@ -64,7 +64,7 @@ const decidePendingExpense = async (
     }
 
     const now = new Date();
-    let update: Record<string, any>;
+    let update: Record<string, unknown>;
     let resultingStatus: ExpenseStatus;
     if (decision.kind === "reject") {
       const trimmedReason = typeof decision.reason === "string" ? decision.reason.trim() : "";
@@ -104,8 +104,8 @@ const decidePendingExpense = async (
     ).lean();
 
     return {
-      updatedExpense: formatExpenseRow(updated),
-      memberIds: (group.members || []).map((m: any) => m.toString()),
+      updatedExpense: formatExpenseRow(updated!),
+      memberIds: (group.members || []).map((m) => m.toString()),
       nextStatus: resultingStatus,
     };
   });

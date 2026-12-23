@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import { EXPENSE_CATEGORIES, EXPENSE_KINDS, EXPENSE_SOURCES, Expense, ExpenseStatus, IExpense, ISplitDetail } from "@/models/expenses";
+import { EXPENSE_CATEGORIES, EXPENSE_KINDS, EXPENSE_SOURCES, Expense, ExpenseStatus, IExpense, IExpenseDispute, ISplitDetail } from "@/models/expenses";
 import { Group } from "@/models/group";
 import { parseExpenseDate } from "@/utils/dates";
 import { runInTransaction } from "@/utils/db";
@@ -14,7 +14,7 @@ import { assertKittyRules } from "./kitty";
  * Payers named on an expense other than the person writing it. Each of them must confirm before
  * the expense affects balances, so nobody can create a debt between two other people.
  */
-const computePendingPayerIds = (payerIds: any[], requesterId: string | undefined): string[] => {
+const computePendingPayerIds = (payerIds: unknown[], requesterId: string | undefined): string[] => {
   const pending = new Set<string>();
   for (const payer of payerIds) {
     const id = idOf(payer);
@@ -30,7 +30,7 @@ const computePendingPayerIds = (payerIds: any[], requesterId: string | undefined
  */
 const assertOldPartiesAreMembers = async (
   expense: IExpense,
-  members: any[],
+  members: unknown[],
   session: mongoose.ClientSession
 ) => {
   const involved = [expense.paid_by, ...(expense.split_details || []).map((s) => s.id)];
@@ -42,7 +42,7 @@ const assertOldPartiesAreMembers = async (
 };
 
 /** New expense parties must not be deleted accounts (they stay in `members` while unsettled). */
-const assertNoDeletedParties = async (ids: any[], session: mongoose.ClientSession) => {
+const assertNoDeletedParties = async (ids: unknown[], session: mongoose.ClientSession) => {
   if ((await findDeletedPersonIds(ids, session)).size > 0) {
     throw new BadRequestError("Someone in this expense has deleted their account. Remove them and try again.");
   }
@@ -199,8 +199,8 @@ export const addExpenseToGroup = async (
 export const getExpensesForGroup = async (
   groupId: string,
   opts?: PaginationQuery
-): Promise<any> => {
-  const filter: Record<string, any> = { group: groupId, deletedAt: null };
+) => {
+  const filter: Record<string, unknown> = { group: groupId, deletedAt: null };
   if (opts?.before !== undefined) {
     if (!/^[a-f\d]{24}$/i.test(opts.before)) {
       throw new BadRequestError("Invalid pagination cursor.");
@@ -212,7 +212,7 @@ export const getExpensesForGroup = async (
 
   if (opts?.paginated || opts?.limit !== undefined || opts?.before !== undefined) {
     query.limit(pageSize + 1);
-  } else if (typeof (query as any).limit === "function") {
+  } else if (typeof query.limit === "function") {
     query.limit(200);
   }
 
@@ -310,7 +310,7 @@ export const deleteExpenseFromGroup = async (
     );
     await persist?.(session, null);
 
-    return (groupDoc.members || []).map((id: any) => id.toString());
+    return (groupDoc.members || []).map((id) => id.toString());
   });
 
   if (memberIds.length > 0) {
@@ -484,7 +484,7 @@ export const updateExpenseInGroup = async (
     }
     await applyBalanceDeltas(oldExpense.group, deltasPaise, session);
 
-    const updatePayload: Record<string, any> = {
+    const updatePayload: Record<string, unknown> = {
       description,
       amount: fromPaise(newAmountPaise),
       amountPaise: newAmountPaise,
@@ -548,7 +548,11 @@ const mutateExpenseDisputes = async (
   groupId: string,
   expenseId: string,
   verifiedPersonId: string,
-  computeDisputes: (expense: IExpense, members: any[], session: mongoose.ClientSession) => any[] | Promise<any[]>,
+  computeDisputes: (
+    expense: IExpense,
+    members: mongoose.Types.ObjectId[],
+    session: mongoose.ClientSession
+  ) => IExpenseDispute[] | Promise<IExpenseDispute[]>,
   logEvent: string,
   actor?: QueryInvalidationActor
 ) => {
@@ -559,7 +563,7 @@ const mutateExpenseDisputes = async (
     if (!group) throw new NotFoundError("Group not found.");
     if (group.archivedAt) throw new BadRequestError("This group is archived.");
 
-    const memberIdsList = (group.members || []).map((m: any) => m.toString());
+    const memberIdsList = (group.members || []).map((m) => m.toString());
     if (!memberIdsList.includes(verifiedPersonId)) {
       throw new ForbiddenError("You are not a member of this group.");
     }
@@ -577,7 +581,7 @@ const mutateExpenseDisputes = async (
     ).lean();
 
     return {
-      updatedExpense: formatExpenseRow(updated),
+      updatedExpense: formatExpenseRow(updated!),
       memberIds: memberIdsList,
     };
   });
@@ -624,7 +628,7 @@ export const disputeExpense = async (
         createdAt: new Date(),
       };
       const existingIdx = existingDisputes.findIndex(
-        (d: any) => (d.person?._id ?? d.person).toString() === verifiedPersonId
+        (d) => (d.person?._id ?? d.person).toString() === verifiedPersonId
       );
       if (existingIdx >= 0) {
         existingDisputes[existingIdx] = nextEntry;
@@ -656,7 +660,7 @@ export const clearExpenseDispute = async (
       return effectiveCreator === verifiedPersonId
         ? []
         : existingDisputes.filter(
-            (d: any) => (d.person?._id ?? d.person).toString() !== verifiedPersonId
+            (d) => (d.person?._id ?? d.person).toString() !== verifiedPersonId
           );
     },
     "expense.dispute_cleared",

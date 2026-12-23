@@ -60,12 +60,12 @@ export const addExpenseEffect = (
   map: Map<string, number>,
   payerId: string | mongoose.Types.ObjectId,
   amountPaise: number,
-  splits: Array<{ id: any; share?: number; sharePaise?: number }>,
+  splits: Array<{ id: string | mongoose.Types.ObjectId; share?: number; sharePaise?: number }>,
   sign: 1 | -1
 ) => {
   addDeltaPaise(map, payerId, sign * amountPaise);
   for (const split of splits) {
-    addDeltaPaise(map, split.id, -sign * readPaise(split as any));
+    addDeltaPaise(map, split.id, -sign * readPaise(split));
   }
 };
 
@@ -80,7 +80,7 @@ export const readNetPaise = async (
 
 export const getBalances = async (groupId: string) => {
   const balancesQuery = Balance.find({ group: groupId }).populate('person', 'name');
-  if (typeof (balancesQuery as any).limit === 'function') {
+  if (typeof balancesQuery.limit === 'function') {
     balancesQuery.limit(200);
   }
   const balances = await balancesQuery.lean();

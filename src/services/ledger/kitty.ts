@@ -1,14 +1,24 @@
 import mongoose from "mongoose";
 import { Expense } from "@/models/expenses";
-import { fromPaise, readPaise } from "@/utils/money";
+import { fromPaise, MoneyFields, readPaise } from "@/utils/money";
 import { BadRequestError, ConflictError } from "@/utils/errors";
 import { idOf, readExpenseStatus } from "./shared";
+
+/** The expense fields the kitty maths reads. */
+export type KittyExpense = MoneyFields & {
+  deletedAt?: Date | null;
+  status?: string | null;
+  kind?: string | null;
+  source?: string | null;
+  paid_by?: unknown;
+  split_details?: Array<MoneyFields & { id: unknown }> | null;
+};
 
 /**
  * Trip-kitty pool in integer paise. Mirrors the client formula: +top-ups, -refunds,
  * -kitty-funded spends. Only ACTIVE (confirmed) expenses count.
  */
-export const computeKittyPoolPaise = (expenses: any[]): number => {
+export const computeKittyPoolPaise = (expenses: KittyExpense[]): number => {
   let pool = 0;
   for (const expense of expenses) {
     if (!expense || expense.deletedAt || readExpenseStatus(expense) !== "active") continue;
@@ -34,7 +44,7 @@ const loadKittyPoolPaise = async (
     .session(session)
     .lean();
   return computeKittyPoolPaise(
-    (rows || []).filter((row: any) => !excludeExpenseId || idOf(row._id) !== excludeExpenseId)
+    (rows || []).filter((row) => !excludeExpenseId || idOf(row._id) !== excludeExpenseId)
   );
 };
 
@@ -45,12 +55,12 @@ const loadKittyPoolPaise = async (
  */
 export const assertKittyRules = async (args: {
   groupId: string | mongoose.Types.ObjectId;
-  group: { kittyEnabled?: boolean | null; kittyHolder?: any };
+  group: { kittyEnabled?: boolean | null; kittyHolder?: unknown };
   kind: string;
   source: string;
   payerId: string;
   requesterId: string;
-  splits: Array<{ id: any; sharePaise: number }>;
+  splits: Array<{ id: unknown; sharePaise: number }>;
   amountPaise: number;
   excludeExpenseId?: string;
   session: mongoose.ClientSession;
@@ -124,8 +134,8 @@ export interface KittySetAside {
  */
 export const applyKittySetAside = (
   balancesPaise: Map<string, number>,
-  group: { kittyEnabled?: boolean | null; kittyHolder?: any; members?: any[] },
-  expenses: any[]
+  group: { kittyEnabled?: boolean | null; kittyHolder?: unknown; members?: unknown[] },
+  expenses: KittyExpense[]
 ): { balances: Map<string, number>; kitty: KittySetAside | null } => {
   const unchanged = { balances: balancesPaise, kitty: null };
   const holderId = idOf(group.kittyHolder);

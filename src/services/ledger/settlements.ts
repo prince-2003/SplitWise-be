@@ -28,9 +28,9 @@ export const computeSimplifiedDebts = async (groupId: string, session?: mongoose
   const rawBalances = await balanceQuery.lean();
   const group = await groupQuery.lean();
 
-  const people = new Map<string, any>();
+  const people = new Map<string, { _id?: unknown; name?: string }>();
   const raw = new Map<string, number>();
-  for (const b of rawBalances as any[]) {
+  for (const b of rawBalances) {
     const id = idOf(b.person);
     if (!id) continue;
     people.set(id, b.person);
@@ -39,14 +39,14 @@ export const computeSimplifiedDebts = async (groupId: string, session?: mongoose
 
   let balances = raw;
   let kitty: KittySetAside | null = null;
-  if ((group as any)?.kittyEnabled && (group as any)?.kittyHolder) {
+  if (group?.kittyEnabled && group?.kittyHolder) {
     const expenseQuery = Expense.find({
       group: groupId,
       deletedAt: null,
       $or: [{ kind: { $in: ["kitty_topup", "kitty_refund"] } }, { source: "kitty" }],
     }).select("kind source amount amountPaise status deletedAt paid_by split_details");
     if (session) expenseQuery.session(session);
-    ({ balances, kitty } = applyKittySetAside(raw, group as any, (await expenseQuery.lean()) || []));
+    ({ balances, kitty } = applyKittySetAside(raw, group, (await expenseQuery.lean()) || []));
   }
   return { edges: simplifyBalances(balances), people, kitty };
 };
@@ -124,7 +124,7 @@ const sumPendingPaise = async (
     .select("amount amountPaise")
     .session(session)
     .lean();
-  return (pending || []).reduce((sum: number, s: any) => sum + readPaise(s), 0);
+  return (pending || []).reduce((sum: number, s) => sum + readPaise(s), 0);
 };
 
 const applySettlementDeltas = async (
@@ -283,7 +283,7 @@ const transitionPending = async (
   set: Record<string, unknown>,
   session: mongoose.ClientSession
 ) => {
-  const res: any = await Settlement.updateOne(
+  const res = await Settlement.updateOne(
     { _id: settlementId, group: groupId, status: "pending" },
     { $set: set },
     { session }
@@ -294,7 +294,7 @@ const transitionPending = async (
 };
 
 const fetchSettlementView = async (settlementId: string, session: mongoose.ClientSession) => {
-  const doc: any = await Settlement.findById(settlementId).session(session).lean();
+  const doc = await Settlement.findById(settlementId).session(session).lean();
   return doc ? { ...doc, status: readSettlementStatus(doc), amount: fromPaise(readPaise(doc)) } : doc;
 };
 
@@ -456,7 +456,7 @@ export const voidSettlement = async (
       );
     }
 
-    const res: any = await Settlement.updateOne(
+    const res = await Settlement.updateOne(
       { _id: settlementId, group: groupId, ...LEGACY_OR_CONFIRMED_FILTER },
       { $set: { status: "voided", voidedAt: now, voidedBy: verifiedPersonId } },
       { session }
@@ -486,8 +486,8 @@ export const voidSettlement = async (
 export const getSettlementHistory = async (
   groupId: string,
   opts?: PaginationQuery
-): Promise<any> => {
-  const filter: Record<string, any> = { group: groupId };
+) => {
+  const filter: Record<string, unknown> = { group: groupId };
   if (opts?.before !== undefined) {
     if (!/^[a-f\d]{24}$/i.test(opts.before)) {
       throw new BadRequestError("Invalid pagination cursor.");
@@ -502,11 +502,11 @@ export const getSettlementHistory = async (
 
   if (opts?.paginated || opts?.limit !== undefined || opts?.before !== undefined) {
     query.limit(pageSize + 1);
-  } else if (typeof (query as any).limit === 'function') {
+  } else if (typeof query.limit === 'function') {
     query.limit(200);
   }
 
-  const rows = (await query.lean()).map((row: any) => ({
+  const rows = (await query.lean()).map((row) => ({
     ...row,
     // Legacy rows (pre-confirmation flow) have no status and were applied immediately.
     status: readSettlementStatus(row),
@@ -518,6 +518,6 @@ export const getSettlementHistory = async (
 
   const hasMore = rows.length > pageSize;
   const items = hasMore ? rows.slice(0, pageSize) : rows;
-  const nextCursor = hasMore && items.length > 0 ? String((items[items.length - 1] as any)._id) : null;
+  const nextCursor = hasMore && items.length > 0 ? String(items[items.length - 1]._id) : null;
   return { items, nextCursor, hasMore };
 };

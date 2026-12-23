@@ -89,7 +89,7 @@ describe('creditor-confirmed settlements', () => {
     const suggestions = await getSettlements(groupId);
     assert.equal(suggestions[0].amount, 100);
 
-    const confirmed = await confirmSettlement(groupId, String(stl._id), creditor, { personId: creditor });
+    const confirmed = (await confirmSettlement(groupId, String(stl._id), creditor, { personId: creditor }))!;
     assert.equal(confirmed.status, 'confirmed');
     assert.ok(confirmed.confirmedAt instanceof Date);
     assert.equal(confirmed.respondedBy, creditor);
@@ -125,7 +125,7 @@ describe('creditor-confirmed settlements', () => {
     const { debtor, creditor, groupId, paiseOf, stlDoc } = setup(t);
     const stl = await recordSettlement(groupId, debtor, creditor, 25);
 
-    const rejected = await rejectSettlement(groupId, String(stl._id), creditor, '  never received  ');
+    const rejected = (await rejectSettlement(groupId, String(stl._id), creditor, '  never received  '))!;
     assert.equal(rejected.status, 'rejected');
     assert.equal(stlDoc(stl._id).rejectionReason, 'never received');
     assert.equal(stlDoc(stl._id).respondedBy, creditor);
@@ -253,7 +253,7 @@ describe('creditor-confirmed settlements', () => {
     });
     assert.equal(readSettlementStatus({}), 'confirmed');
 
-    const history = await getSettlementHistory(groupId);
+    const history = (await getSettlementHistory(groupId)) as any;
     assert.equal(history.length, 1);
     assert.equal(history[0].status, 'confirmed');
 

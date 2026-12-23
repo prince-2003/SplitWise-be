@@ -1,8 +1,8 @@
-import type { ClientSession } from "mongoose";
+import type { ClientSession, Types } from "mongoose";
 import { ExpenseStatus, IExpense } from "@/models/expenses";
 import { sendPushToPerson } from "@/utils/webPush";
 import { logger, serializeError } from "@/utils/logger";
-import { fromPaise, readPaise } from "@/utils/money";
+import { fromPaise, MoneyFields, readPaise } from "@/utils/money";
 import { Person } from "@/models/user";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
 
@@ -21,21 +21,21 @@ export const readExpenseStatus = (
 ): ExpenseStatus =>
   expense?.status === "pending" || expense?.status === "rejected" ? expense.status : "active";
 
-export const idOf = (value: any): string | undefined => {
-  const raw = value?._id ?? value;
+export const idOf = (value: unknown): string | undefined => {
+  const raw = (value as { _id?: unknown } | null | undefined)?._id ?? value;
   return raw === undefined || raw === null ? undefined : raw.toString();
 };
 
 /** Ids (of those given) whose account was deleted. They stay in `members` only while unsettled. */
 export const findDeletedPersonIds = async (
-  ids: any[],
+  ids: unknown[],
   session?: ClientSession | null
 ): Promise<Set<string>> => {
   const unique = [...new Set(ids.map((id) => idOf(id)).filter((id): id is string => Boolean(id)))];
   if (unique.length === 0) return new Set();
   const rows = await Person.find({ _id: { $in: unique } }).select("email").session(session ?? null).lean();
   return new Set(
-    (rows || []).filter((p: any) => isDeletedAccountEmail(p.email)).map((p: any) => p._id.toString())
+    (rows || []).filter((p) => isDeletedAccountEmail(p.email)).map((p) => p._id.toString())
   );
 };
 
@@ -50,7 +50,7 @@ export const hasDepartedParty = async (
 };
 
 /** Tells an expense's creator someone flagged it (fixed privacy-safe template, best effort). */
-export const notifyDisputedCreator = (groupId: string, expense: any, flaggerId: string) => {
+export const notifyDisputedCreator = (groupId: string, expense: { created_by?: unknown; paid_by?: unknown } | null | undefined, flaggerId: string) => {
   const creatorId = idOf(expense?.created_by) ?? idOf(expense?.paid_by);
   if (!creatorId || creatorId === flaggerId) return;
   void sendPushToPerson(creatorId, { groupId, kind: "expense_disputed" }).catch((err) => {
@@ -76,7 +76,7 @@ export const EXPENSE_INVALIDATION_KEYS = (groupId: string): string[][] => [
   ["group", groupId, "settlements"],
 ];
 
-export const populateExpenseQuery = <Q extends { populate: (...args: any[]) => any }>(query: Q): Q =>
+export const populateExpenseQuery = <Q extends { populate: (path: string, select: string) => Q }>(query: Q): Q =>
   query
     .populate("paid_by", "name")
     .populate("created_by", "name")
@@ -85,18 +85,27 @@ export const populateExpenseQuery = <Q extends { populate: (...args: any[]) => a
     .populate("disputes.person", "name")
     .populate("split_details.id", "name");
 
-export const formatExpenseRow = (expense: any) => ({
+/** A lean expense after populateExpenseQuery: people are `{ _id, name }`, or a bare id if gone. */
+export type ExpenseRow = MoneyFields & {
+  kind?: string | null;
+  source?: string | null;
+  status?: string | null;
+  pendingPayerIds?: unknown[] | null;
+  split_details?: Array<MoneyFields & { id?: Types.ObjectId | { _id?: Types.ObjectId; name?: string } | null }> | null;
+};
+
+export const formatExpenseRow = <T extends ExpenseRow>(expense: T) => ({
   ...expense,
   amount: fromPaise(readPaise(expense)),
   kind: expense.kind ?? "standard",
   source: expense.source ?? "personal",
   status: readExpenseStatus(expense),
   pendingPayerIds: Array.isArray(expense.pendingPayerIds)
-    ? expense.pendingPayerIds.map((id: any) => idOf(id)).filter(Boolean)
+    ? expense.pendingPayerIds.map((id) => idOf(id)).filter(Boolean)
     : [],
-  split_details: (expense.split_details || []).map((split: any) => ({
-    id: split.id?._id ?? split.id,
-    name: split.id?.name ?? "Former member",
+  split_details: (expense.split_details || []).map((split) => ({
+    id: (split.id as { _id?: Types.ObjectId } | null | undefined)?._id ?? split.id,
+    name: (split.id as { name?: string } | null | undefined)?.name ?? "Former member",
     share: fromPaise(readPaise(split)),
   })),
 });

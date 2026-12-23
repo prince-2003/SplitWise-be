@@ -397,11 +397,11 @@ describe('payer-confirmed expenses', () => {
       db.collections.balances.find((b) => b.person === bob.personId)!.amountPaise = 1000;
       db.collections.balances.find((b) => b.person === alice.personId)!.amountPaise = -1000;
 
-      const rows = await getExpensesForGroup(groupId);
+      const rows = (await getExpensesForGroup(groupId)) as any;
       assert.equal(rows[0].status, 'active');
       assert.deepEqual(rows[0].pendingPayerIds, []);
 
-      const disputed = await disputeExpense(groupId, expenseId, bob.personId, 'check');
+      const disputed = (await disputeExpense(groupId, expenseId, bob.personId, 'check')) as any;
       assert.equal(disputed.disputes.length, 1);
       await assert.rejects(() => confirmExpense(groupId, expenseId, bob.personId), /already confirmed/);
 
