@@ -9,6 +9,7 @@ export const GROUP_CATEGORIES = [
 ] as const;
 
 export interface IGroup extends Document {
+  createdAt?: Date;
   name: string;
   category: (typeof GROUP_CATEGORIES)[number];
   members: Types.ObjectId[];

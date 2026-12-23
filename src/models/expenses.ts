@@ -43,6 +43,7 @@ export interface ISplitDetail {
 
 
 export interface IExpense extends Document {
+  createdAt?: Date;
   description: string;
   amount: number;
   amountPaise?: number;

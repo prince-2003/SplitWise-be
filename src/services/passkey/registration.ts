@@ -126,7 +126,7 @@ export async function verifyPasskeyRegistration(
       expectedRPID: rpIds,
       requireUserVerification: true,
     });
-  } catch (err: any) {
+  } catch (err) {
     passkeyLogger.warn('passkey.registration_verification_failed', {
       personId,
       error: serializeError(err),
@@ -160,7 +160,7 @@ export async function verifyPasskeyRegistration(
     lastUsedAt: now,
   };
 
-  let updated: any = null;
+  let updated: { _id: unknown } | null = null;
   try {
     updated = await Person.findOneAndUpdate(
       {
@@ -173,8 +173,8 @@ export async function verifyPasskeyRegistration(
     )
       .select('_id')
       .lean();
-  } catch (err: any) {
-    if (err?.code === 11000) {
+  } catch (err) {
+    if ((err as { code?: number } | null)?.code === 11000) {
       throw new ConflictError('This passkey is already registered.');
     }
     throw err;

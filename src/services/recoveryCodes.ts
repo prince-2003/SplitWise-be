@@ -10,6 +10,7 @@ import {
   notifyTrustedQueryInvalidation,
   QueryInvalidationActor,
 } from '@/ws/deviceAuthWs';
+import type { Jwk } from '@/utils/crypto';
 
 const recoveryLogger = logger.child({ component: 'recoveryCodes' });
 
@@ -161,7 +162,7 @@ export async function generateRecoveryCodesForPerson(
 export async function recoverWithCode(input: {
   email: string;
   code: string;
-  publicKeyJwk: Record<string, any>;
+  publicKeyJwk: Jwk;
   deviceLabel?: string;
 }) {
   const { safeJwk } = parsePublicKeyJwk(input.publicKeyJwk);

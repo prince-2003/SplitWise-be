@@ -17,6 +17,9 @@ import {
   notifyTrustedQueryInvalidation,
   QueryInvalidationActor,
 } from "@/ws/deviceAuthWs";
+import type { Jwk } from '@/utils/crypto';
+import type { KeyEntry } from '@/utils/deviceKeys';
+import type { BalanceKeyOp } from '@/utils/deviceKeys';
 
 export const TTL_MS = 5 * 60 * 1000;
 export const MAX_PENDING_APPROVALS = 5;
@@ -53,7 +56,7 @@ export function emitAccountInvalidation(
  */
 export async function authorizeKeyAcrossAllGroups(
   personId: string,
-  publicKeyJwk: Record<string, any>,
+  publicKeyJwk: Jwk,
   deviceLabel?: string
 ): Promise<{
   kid: string;
@@ -94,7 +97,7 @@ export async function authorizeKeyAcrossAllGroups(
     })
       .session(session)
       .lean();
-    const balanceByGroup = new Map<string, any>();
+    const balanceByGroup = new Map<string, (typeof existingBalances)[number]>();
     for (const b of existingBalances) {
       balanceByGroup.set(b.group.toString(), b);
     }
@@ -112,18 +115,18 @@ export async function authorizeKeyAcrossAllGroups(
         });
     const locked = memberGroups.length - groups.length;
 
-    const evictedDevices = new Map<string, Record<string, any>>();
-    const bulkOps: any[] = [];
+    const evictedDevices = new Map<string, Jwk>();
+    const bulkOps: BalanceKeyOp[] = [];
     const groupSecrets: { groupId: string; groupSecret: string }[] = [];
 
     for (const g of groups) {
       const gid = g._id.toString();
       const balanceDoc = balanceByGroup.get(gid);
-      const keys: any[] = Array.isArray(balanceDoc?.publicKeys)
+      const keys: KeyEntry[] = Array.isArray(balanceDoc?.publicKeys)
         ? [...balanceDoc.publicKeys]
         : [];
 
-      const existingIdx = keys.findIndex((k: any) => k.kid === kid);
+      const existingIdx = keys.findIndex((k) => k.kid === kid);
       if (existingIdx >= 0) {
         keys[existingIdx] = {
           ...keys[existingIdx],
@@ -175,7 +178,7 @@ export async function authorizeKeyAcrossAllGroups(
     for (const [evictedKid, evictedJwk] of evictedDevices.entries()) {
       const stillPresent = bulkOps.some((op) =>
         (op.updateOne.update.$set.publicKeys || []).some(
-          (k: any) =>
+          (k) =>
             (k.kid || (k.jwk?.x && k.jwk?.y ? computeKid(k.jwk) : "")) === evictedKid
         )
       );

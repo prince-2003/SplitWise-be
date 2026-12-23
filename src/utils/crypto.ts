@@ -1,6 +1,7 @@
 import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, verify } from 'crypto';
 import { getRecoveryCodePepper } from '@/services/recoveryCodes';
 import { logger, serializeError } from '@/utils/logger';
+import type { JsonWebKey } from 'crypto';
 
 /** Constant-time UTF-8 string comparison. */
 export function safeStringEqual(a: string, b: string): boolean {
@@ -26,13 +27,16 @@ export function hashIp(ip: string | undefined): string {
   return createHmac('sha256', getRecoveryCodePepper()).update(`splitr:ip:v1:${ip}`).digest('hex');
 }
 
+/** A public key as stored or received; only x/y identify it. */
+export type Jwk = { kty?: string; crv?: string; x?: string; y?: string; [extra: string]: unknown };
+
 /** Computes canonical 16-char hex kid for an ECDSA P-256 JWK. */
-export function computeKid(jwk: Record<string, any>): string {
+export function computeKid(jwk: Jwk): string {
   return sha256Hex(`${jwk.x}:${jwk.y}`).slice(0, 16);
 }
 
 /** Validates an ECDSA P-256 public key JWK and returns a sanitized JWK + canonical kid. */
-export function validatePublicKeyJwk(publicKeyJwk: Record<string, any>) {
+export function validatePublicKeyJwk(publicKeyJwk: Jwk) {
   if (
     !publicKeyJwk ||
     publicKeyJwk.kty !== 'EC' ||
@@ -52,7 +56,7 @@ export function validatePublicKeyJwk(publicKeyJwk: Record<string, any>) {
     ext: true,
   };
   try {
-    createPublicKey({ key: safeJwk as any, format: 'jwk' });
+    createPublicKey({ key: safeJwk as JsonWebKey, format: 'jwk' });
   } catch (err) {
     logger.debug('crypto.invalid_jwk_curve', { error: serializeError(err) });
     throw new Error('Invalid ECDSA P-256 curve point.');
@@ -65,12 +69,12 @@ export function validatePublicKeyJwk(publicKeyJwk: Record<string, any>) {
  * against a stored JWK public key.
  */
 export function verifyEcdsaSignature(
-  publicKeyJwk: Record<string, any>,
+  publicKeyJwk: Jwk,
   canonicalMessage: string,
   signatureBase64: string
 ): boolean {
   try {
-    const keyObj = createPublicKey({ key: publicKeyJwk as any, format: 'jwk' });
+    const keyObj = createPublicKey({ key: publicKeyJwk as JsonWebKey, format: 'jwk' });
     const sigBuf = Buffer.from(signatureBase64, 'base64');
     return verify(
       'sha256',

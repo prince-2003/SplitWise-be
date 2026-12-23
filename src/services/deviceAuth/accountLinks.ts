@@ -11,6 +11,7 @@ import {
   emitAccountInvalidation,
   TTL_MS,
 } from "./shared";
+import type { Jwk } from '@/utils/crypto';
 
 /**
  * Cancels every still-usable account pairing link for this person. A pairing
@@ -53,7 +54,7 @@ export const createAccountLink = async (personId: string) => {
 
 export const completeAccountLink = async (
   accountLinkToken: string,
-  publicKeyJwk: Record<string, any>,
+  publicKeyJwk: Jwk,
   deviceLabel?: string
 ) => {
   // Validate the JWK curve point BEFORE consuming the one-time accountLinkToken
@@ -104,7 +105,7 @@ export const completeAccountLink = async (
 /** Unlocks the member's groups for this device's account key (invited-only groups need a verified email). */
 export const unlockInvitedGroups = async (
   personId: string,
-  publicKeyJwk: Record<string, any>,
+  publicKeyJwk: Jwk,
   deviceLabel?: string,
   actor?: QueryInvalidationActor
 ) => {

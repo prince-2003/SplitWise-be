@@ -42,7 +42,7 @@ export const EMAIL_CODE_ERRORS = {
 } as const;
 
 class ServiceUnavailableError extends AppError {
-  constructor(message: string, details?: Record<string, any>) {
+  constructor(message: string, details?: Record<string, unknown>) {
     super(message, 503, details);
   }
 }
@@ -151,8 +151,8 @@ export async function requestEmailCode(input: {
         },
         { upsert: true, returnDocument: 'after' }
       ).lean();
-    } catch (err: any) {
-      if (err?.code !== 11000) throw err;
+    } catch (err) {
+      if ((err as { code?: number } | null)?.code !== 11000) throw err;
       return EmailVerification.findOneAndUpdate(key, { $inc: { sendCount: 1 } }, { returnDocument: 'after' }).lean();
     }
   };

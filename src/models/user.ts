@@ -1,11 +1,12 @@
 import { Schema, model, Document } from 'mongoose';
+import type { Jwk } from '@/utils/crypto';
 
-export interface IPersonPublicKey {
+export type IPersonPublicKey = {
   kid: string;
-  jwk: Record<string, any>;
+  jwk: Jwk;
   label: string;
   addedAt: Date | string;
-}
+};
 
 export interface IPersonPasskey {
   credentialId: string;
@@ -36,6 +37,7 @@ export interface IPushSubscription {
 }
 
 export interface IPerson extends Document {
+  createdAt?: Date;
   email: string;
   name: string;
   upiId?: string | null;

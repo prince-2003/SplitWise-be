@@ -19,6 +19,8 @@ import {
   toPublicKeyBytes,
   webauthnAdapter,
 } from './config';
+import type { Jwk } from '@/utils/crypto';
+import type { Types } from 'mongoose';
 
 /**
  * Generates WebAuthn login options. Always uses empty allowCredentials to avoid
@@ -31,7 +33,7 @@ export async function createPasskeyLoginOptions(
 ) {
   const normalizedEmail = email?.trim().toLowerCase();
   let matchedPerson: {
-    _id: any;
+    _id: Types.ObjectId;
     passkeys?: { credentialId: string; transports?: string[] }[];
   } | null = null;
 
@@ -49,7 +51,7 @@ export async function createPasskeyLoginOptions(
   }
 
   const { rpId } = getWebAuthnConfig(originHeader);
-  const allowCredentials: any[] = [];
+  const allowCredentials: { id: string }[] = [];
 
   const options = await webauthnAdapter.generateAuthenticationOptions({
     rpID: rpId,
@@ -82,7 +84,7 @@ export async function verifyPasskeyLogin(
   input: {
     challengeId: string;
     assertion: AuthenticationResponseJSON;
-    publicKeyJwk: Record<string, any>;
+    publicKeyJwk: Jwk;
     deviceLabel?: string;
   },
   originHeader?: string
@@ -142,7 +144,7 @@ export async function verifyPasskeyLogin(
       },
       requireUserVerification: true,
     });
-  } catch (err: any) {
+  } catch (err) {
     passkeyLogger.warn('passkey.authentication_verification_failed', {
       personId,
       credentialId,

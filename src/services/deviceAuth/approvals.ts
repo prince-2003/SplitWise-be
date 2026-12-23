@@ -1,7 +1,7 @@
 import { randomInt } from "crypto";
 import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
-import { DeviceAuthRequest } from "@/models/deviceAuth";
+import { DeviceAuthRequest, IDeviceAuthRequest } from "@/models/deviceAuth";
 import { Person } from "@/models/user";
 import { getCoordinationAdapter } from "@/utils/coordination";
 import { generateToken, safeStringEqual, sha256Hex } from "@/utils/crypto";
@@ -30,6 +30,7 @@ import {
   OTP_RESEND_COOLDOWN_MS,
   TTL_MS,
 } from "./shared";
+import type { Jwk } from '@/utils/crypto';
 
 type TrustedApprovalItem = Parameters<typeof notifyNewApprovalRequest>[1];
 
@@ -75,14 +76,14 @@ export async function clearPendingApprovalsForPerson(
   const cancelledIds: string[] = [];
   for (const doc of pendingDocs) {
     const updated = await DeviceAuthRequest.findOneAndUpdate(
-      { _id: (doc as any)._id, kind: "approval", status: "pending" },
+      { _id: doc._id, kind: "approval", status: "pending" },
       { $set: { status: "completed" } },
       { returnDocument: 'after' }
     )
       .select("_id")
       .lean();
     if (updated) {
-      const requestId = (updated as any)._id.toString();
+      const requestId = updated._id.toString();
       cancelledIds.push(requestId);
       notifyApprovalResolved(requestId, { status: "expired" });
     }
@@ -106,7 +107,7 @@ export async function clearPendingApprovalsForPerson(
  */
 export async function completeTrustedDeviceRecovery(
   personId: string,
-  publicKeyJwk: Record<string, any>,
+  publicKeyJwk: Jwk,
   deviceLabel: string | undefined,
   extraInvalidationKeys: string[][] = []
 ): Promise<{ kid: string; secrets: { groupId: string; groupSecret: string }[] }> {
@@ -189,7 +190,7 @@ function createSyntheticApprovalResponse() {
 
 export const requestDeviceApproval = async (
   email: string,
-  publicKeyJwk: Record<string, any>,
+  publicKeyJwk: Jwk,
   deviceLabel?: string
 ) => {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
@@ -237,7 +238,7 @@ export const requestDeviceApproval = async (
   if (
     hasPersonDevice &&
     Array.isArray(person.publicKeys) &&
-    person.publicKeys.some((k: any) => k?.kid === kid)
+    person.publicKeys.some((k) => k?.kid === kid)
   ) {
     // The caller presented a public key already registered on this account (same trust level
     // as POST /users returning keyRegistered:true), so echoing the personId leaks nothing new.
@@ -265,9 +266,9 @@ export const requestDeviceApproval = async (
       existing.expiresAt = new Date(Date.now() + TTL_MS);
     }
     await existing.save();
-    const reqId = (existing._id as any).toString();
-    const createdMs = (existing as any).createdAt
-      ? new Date((existing as any).createdAt).getTime()
+    const reqId = existing._id.toString();
+    const createdMs = existing.createdAt
+      ? new Date(existing.createdAt).getTime()
       : 0;
     if (Date.now() - createdMs > OTP_RESEND_COOLDOWN_MS) {
       notifyNewApprovalRequest(
@@ -275,7 +276,7 @@ export const requestDeviceApproval = async (
         trustedApprovalItem({
           _id: reqId,
           deviceLabel: existing.deviceLabel,
-          createdAt: ((existing as any).createdAt || new Date()).toISOString(),
+          createdAt: (existing.createdAt || new Date()).toISOString(),
         })
       );
       emitAccountInvalidation(personId, { personId, kid });
@@ -325,13 +326,13 @@ export const requestDeviceApproval = async (
     expiresAt: new Date(Date.now() + TTL_MS),
   });
 
-  const reqId = (reqDoc._id as any).toString();
+  const reqId = reqDoc._id.toString();
   notifyNewApprovalRequest(
     personId,
     trustedApprovalItem({
       _id: reqId,
       deviceLabel: reqDoc.deviceLabel,
-      createdAt: ((reqDoc as any).createdAt || new Date()).toISOString(),
+      createdAt: (reqDoc.createdAt || new Date()).toISOString(),
     })
   );
   emitAccountInvalidation(personId, { personId, kid });
@@ -355,7 +356,7 @@ export const requestDeviceApproval = async (
 export const getDeviceApprovalStatus = async (
   requestId: string,
   pollToken?: string,
-  prefetchedDoc?: any
+  prefetchedDoc?: (IDeviceAuthRequest & { _id: unknown }) | null
 ) => {
   const doc = prefetchedDoc ?? (await DeviceAuthRequest.findById(requestId).lean());
   if (!doc) {
@@ -458,7 +459,7 @@ async function verifyApprovalCode(
     throw new NotFoundError("Sign-in request not found or expired.");
   }
   const provided = typeof code === "string" ? code.trim() : "";
-  const stored = typeof (doc as any).code === "string" ? (doc as any).code : "";
+  const stored = typeof doc.code === "string" ? doc.code : "";
   if (/^\d{6}$/.test(provided) && stored && safeStringEqual(provided, stored)) {
     return;
   }
@@ -471,7 +472,7 @@ async function verifyApprovalCode(
   if (!bumped) {
     throw new NotFoundError("Sign-in request not found or expired.");
   }
-  const attempts = Number((bumped as any).failedCodeAttempts) || 0;
+  const attempts = Number(bumped.failedCodeAttempts) || 0;
   deviceAuthLogger.warn("device_auth.approval_code_mismatch", {
     personId: verifiedPersonId,
     requestId,

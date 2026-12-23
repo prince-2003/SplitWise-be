@@ -3,7 +3,7 @@ import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
 import { Group } from '@/models/group';
 import { Person } from '@/models/user';
-import { computeKid, sha256Hex, validatePublicKeyJwk, verifyEcdsaSignature } from '@/utils/crypto';
+import { computeKid, Jwk, sha256Hex, validatePublicKeyJwk, verifyEcdsaSignature } from '@/utils/crypto';
 import { AppError, BadRequestError } from '@/utils/errors';
 import { logger, serializeError } from '@/utils/logger';
 import { notifyDeviceRevoked } from '@/ws/deviceAuthWs';
@@ -13,9 +13,27 @@ const REVOCATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const MAX_DEVICES = 5;
 
+/** An entry of `publicKeys[]`: usually `{ kid, jwk, ... }`; very old rows hold the bare JWK. */
+export type KeyEntry = Jwk & {
+  kid?: string;
+  jwk?: Jwk | null;
+  label?: string;
+  addedAt?: Date | string;
+  trustedForAccount?: boolean;
+};
+
+/** The `bulkWrite` operation that replaces the keys on one Balance. */
+export type BalanceKeyOp = {
+  updateOne: {
+    filter: Record<string, unknown>;
+    update: { $set: Record<string, unknown> & { publicKeys: KeyEntry[] }; $setOnInsert?: Record<string, number> };
+    upsert?: boolean;
+  };
+};
+
 export interface StoredDeviceKey {
   kid: string;
-  jwk: Record<string, any>;
+  jwk: Jwk;
   label: string;
   addedAt: Date | string;
   trustedForAccount?: boolean;
@@ -23,12 +41,12 @@ export interface StoredDeviceKey {
 
 export interface DeviceRevocationTarget {
   kid: string;
-  jwk?: Record<string, any> | null;
+  jwk?: Jwk | null;
   removeFromPerson?: boolean;
   reason?: string;
 }
 
-export function parsePublicKeyJwk(publicKeyJwk: Record<string, any>) {
+export function parsePublicKeyJwk(publicKeyJwk: Jwk) {
   try {
     return validatePublicKeyJwk(publicKeyJwk);
   } catch (err) {
@@ -42,7 +60,7 @@ export function parsePublicKeyJwk(publicKeyJwk: Record<string, any>) {
   }
 }
 
-export function getAllKidsForJwk(jwk: Record<string, any>, storedKid?: string): string[] {
+export function getAllKidsForJwk(jwk: Jwk, storedKid?: string): string[] {
   const kids = new Set<string>();
   if (storedKid) kids.add(storedKid);
   if (jwk?.x && jwk?.y) {
@@ -52,7 +70,7 @@ export function getAllKidsForJwk(jwk: Record<string, any>, storedKid?: string): 
   return Array.from(kids);
 }
 
-export function matchesKid(kid: string, jwk: Record<string, any>, storedKid?: string): boolean {
+export function matchesKid(kid: string, jwk: Jwk, storedKid?: string): boolean {
   return getAllKidsForJwk(jwk, storedKid).includes(kid);
 }
 
@@ -96,7 +114,7 @@ export class DeviceKeyVerifier {
     return this.verifications > 0;
   }
 
-  find(entries: any[]): any | undefined {
+  find<T extends KeyEntry>(entries: T[]): T | undefined {
     for (const entry of entries) {
       const k = entry && entry.jwk ? entry.jwk : entry;
       if (!k) continue;
@@ -119,8 +137,8 @@ export class DeviceKeyVerifier {
   }
 }
 
-function sortByAddedAtDesc(entries: any[]): any[] {
-  const ts = (e: any) => {
+function sortByAddedAtDesc(entries: KeyEntry[]): KeyEntry[] {
+  const ts = (e: KeyEntry) => {
     const t = new Date(e?.addedAt ?? 0).getTime();
     return Number.isFinite(t) ? t : 0;
   };
@@ -147,13 +165,13 @@ function sortByAddedAtDesc(entries: any[]): any[] {
 export async function loadTrustedBalanceKeyEntries(
   personId: string,
   kid?: string
-): Promise<any[]> {
+): Promise<KeyEntry[]> {
   const groups = await Group.find({ members: personId }).select('_id').lean();
-  const groupIds = groups.map((g: any) => g._id);
+  const groupIds = groups.map((g) => g._id);
   if (groupIds.length === 0) return [];
 
-  const collect = (balances: any[]): any[] => {
-    const out: any[] = [];
+  const collect = (balances: Array<{ publicKeys?: KeyEntry[] }>): KeyEntry[] => {
+    const out: KeyEntry[] = [];
     for (const b of balances) {
       if (!Array.isArray(b?.publicKeys)) continue;
       for (const entry of b.publicKeys) {
@@ -188,7 +206,7 @@ export async function loadTrustedBalanceKeyEntries(
   );
 }
 
-export function extractKidInfo(entry: any): { canonicalKid?: string; legacyKid?: string } {
+export function extractKidInfo(entry: KeyEntry | null | undefined): { canonicalKid?: string; legacyKid?: string } {
   const matchedKey = entry && entry.jwk ? entry.jwk : entry;
   const canonicalKid =
     matchedKey?.x && matchedKey?.y ? computeKid(matchedKey) : entry?.kid || undefined;
@@ -201,7 +219,7 @@ export function extractKidInfo(entry: any): { canonicalKid?: string; legacyKid?:
  */
 export async function upsertPersonPublicKey(
   personId: string,
-  entry: { kid: string; jwk: Record<string, any>; label: string; addedAt: Date | string },
+  entry: { kid: string; jwk: Jwk; label: string; addedAt: Date | string },
   session?: mongoose.ClientSession
 ): Promise<void> {
   const query = Person.findById(personId).select('publicKeys');
@@ -210,7 +228,7 @@ export async function upsertPersonPublicKey(
   if (!person) return;
 
   const keys = Array.isArray(person.publicKeys) ? [...person.publicKeys] : [];
-  const idx = keys.findIndex((k: any) => k?.kid === entry.kid);
+  const idx = keys.findIndex((k) => k?.kid === entry.kid);
   let evictedCount = 0;
   if (idx >= 0) {
     keys[idx] = { ...keys[idx], ...entry };
@@ -244,7 +262,7 @@ export async function removePersonPublicKey(
   personId: string,
   kid: string,
   session?: mongoose.ClientSession
-): Promise<Record<string, any> | null> {
+): Promise<Jwk | null> {
   const query = Person.findById(personId).select('publicKeys');
   if (session) query.session(session);
   const person = await query.lean();
@@ -252,8 +270,8 @@ export async function removePersonPublicKey(
     return null;
   }
 
-  let removedJwk: Record<string, any> | null = null;
-  const filtered = person.publicKeys.filter((e: any) => {
+  let removedJwk: Jwk | null = null;
+  const filtered = person.publicKeys.filter((e) => {
     const jwk = e?.jwk || e;
     const matched = matchesKid(kid, jwk, e?.kid);
     if (matched && !removedJwk && jwk?.x && jwk?.y) {
@@ -318,7 +336,7 @@ export async function recordDeviceRevocations(
         [revData],
         session ? { session } : undefined
       );
-      requestId = (revDoc._id as any).toString();
+      requestId = revDoc._id.toString();
     }
 
     notifications.push({

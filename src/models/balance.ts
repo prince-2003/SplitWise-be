@@ -1,4 +1,5 @@
 import { Schema, model, Document, Types } from 'mongoose';
+import type { KeyEntry } from '@/utils/deviceKeys';
 
 export interface IBalance extends Document {
   person: Types.ObjectId;
@@ -6,7 +7,7 @@ export interface IBalance extends Document {
   amount: number;
   amountPaise?: number;
   /** Multi-device ECDSA P-256 Public Keys (JWK array, max 5 devices). */
-  publicKeys?: Record<string, any>[];
+  publicKeys?: KeyEntry[];
   /** One-time public claim token; cleared as soon as the member claims their seat. */
   claimToken?: string | null;
   /** When the claimToken stops being accepted; null on legacy tokens (lazily stamped on first use). */

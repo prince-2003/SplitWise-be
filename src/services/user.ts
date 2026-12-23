@@ -38,6 +38,13 @@ import {
   notifyQueryInvalidation,
   QueryInvalidationActor,
 } from '@/ws/deviceAuthWs';
+import type { Jwk } from '@/utils/crypto';
+import type { KeyEntry } from '@/utils/deviceKeys';
+import type { BalanceKeyOp } from '@/utils/deviceKeys';
+
+/** A person as `.populate()` returns them: only the selected fields. */
+type PopulatedPerson = { _id: mongoose.Types.ObjectId; name?: string; email?: string; upiId?: string | null };
+type PopulatedSplit = { id: PopulatedPerson; share: number; sharePaise?: number };
 
 const userLogger = logger.child({ component: 'user' });
 
@@ -56,7 +63,7 @@ const pickLongestStandingSuccessorOwner = async (
     .session(session)
     .lean();
   const deleted = new Set(
-    people.filter((p: any) => isDeletedAccountEmail(p.email)).map((p: any) => String(p._id))
+    people.filter((p) => isDeletedAccountEmail(p.email)).map((p) => String(p._id))
   );
   return remainingMemberIds.find((id) => !deleted.has(id)) ?? null;
 };
@@ -64,7 +71,7 @@ const pickLongestStandingSuccessorOwner = async (
 export interface CreatePersonInput {
   name: string;
   email: string;
-  publicKeyJwk?: Record<string, any>;
+  publicKeyJwk?: Jwk;
   deviceLabel?: string;
   /** Terms version shown on the welcome screen; only persisted once a key is bound with email proof. */
   acceptedTermsVersion?: string;
@@ -112,14 +119,18 @@ export const createPerson = async (
       person = await Person.findOne({ email });
       if (!person) return { name, email, publicKeys: [] } as unknown as IPerson;
     } else {
-      person = await (Person as any).findOneAndUpdate(
+      // Mongoose's own generics for this call recurse past the compiler's depth limit.
+      const upsert = Person as unknown as {
+        findOneAndUpdate(filter: object, update: object, options: object): Promise<IPerson | null>;
+      };
+      person = await upsert.findOneAndUpdate(
         { email },
         { $setOnInsert: { name, email } },
         { upsert: true, returnDocument: 'after' }
       );
     }
-  } catch (err: any) {
-    if (err?.code === 11000) {
+  } catch (err) {
+    if ((err as { code?: number } | null)?.code === 11000) {
       const existing = await Person.findOne({ email });
       if (existing) {
         userLogger.debug('user.create_person_duplicate_resolved', {
@@ -139,7 +150,7 @@ export const createPerson = async (
     reqKid &&
       person &&
       Array.isArray(person.publicKeys) &&
-      person.publicKeys.some((k: any) => k?.kid === reqKid)
+      person.publicKeys.some((k) => k?.kid === reqKid)
   );
   userLogger.info('user.person_upserted', {
     personId: person?._id?.toString(),
@@ -149,9 +160,9 @@ export const createPerson = async (
   if (!keyRegistered && person) {
     // Not the account holder's device: never hand back stored profile fields (name masked).
     const plain =
-      typeof (person as any).toObject === 'function'
-        ? (person as any).toObject()
-        : { ...(person as any) };
+      typeof person.toObject === 'function'
+        ? person.toObject()
+        : { ...person };
     plain.name = name;
     return plain as IPerson;
   }
@@ -164,7 +175,7 @@ export const EMAIL_ACCOUNT_HAS_OTHER_DEVICES = 'EMAIL_ACCOUNT_HAS_OTHER_DEVICES'
 export interface EmailProofSignInInput {
   name: string;
   email: string;
-  publicKeyJwk: Record<string, any>;
+  publicKeyJwk: Jwk;
   deviceLabel?: string;
   acceptedTermsVersion?: string;
   /** Single-use proof (purpose `sign_in`) from POST /users/email-code/verify for this exact email. */
@@ -183,7 +194,7 @@ export type EmailProofSignInResult =
     }
   | { status: 'requires_device_approval' };
 
-const canonicalKidOf = (entry: any): string | null => {
+const canonicalKidOf = (entry: KeyEntry | null | undefined): string | null => {
   const jwk = entry?.jwk || entry;
   return jwk?.x && jwk?.y ? computeKid(jwk) : null;
 };
@@ -196,8 +207,8 @@ type BindingPlan =
       personId: string;
       hasAccountCredentials: boolean;
       /** Every other device key on the account (Person + all Balances), canonical kid -> jwk. */
-      others: Map<string, Record<string, any> | null>;
-      balanceOps: any[];
+      others: Map<string, Jwk | null>;
+      balanceOps: BalanceKeyOp[];
       passkeyCount: number;
       hasRecoveryCodes: boolean;
       /** True when binding would revoke anything (other keys, passkeys or recovery codes). */
@@ -216,8 +227,8 @@ async function loadBindingPlan(
   const person = await personQuery.lean();
   if (!person) throw invalidProofError();
   const personId = String(person._id);
-  const personKeys: any[] = Array.isArray(person.publicKeys) ? person.publicKeys : [];
-  if (personKeys.some((k: any) => k?.kid === kid || canonicalKidOf(k) === kid)) {
+  const personKeys: KeyEntry[] = Array.isArray(person.publicKeys) ? person.publicKeys : [];
+  if (personKeys.some((k) => k?.kid === kid || canonicalKidOf(k) === kid)) {
     return { kind: 'already_bound', personId };
   }
   const passkeyCount = Array.isArray(person.passkeys) ? person.passkeys.length : 0;
@@ -231,19 +242,19 @@ async function loadBindingPlan(
   const balanceQuery = Balance.find({ person: personId }).select('publicKeys');
   if (session) balanceQuery.session(session);
   const balances = await balanceQuery.lean();
-  const others = new Map<string, Record<string, any> | null>();
+  const others = new Map<string, Jwk | null>();
   for (const k of personKeys) {
     const ck = canonicalKidOf(k) ?? k?.kid;
     if (ck && ck !== kid) others.set(ck, (k?.jwk || k) ?? null);
   }
-  const balanceOps: any[] = [];
+  const balanceOps: BalanceKeyOp[] = [];
   for (const b of balances) {
-    const keys: any[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
+    const keys: KeyEntry[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
     for (const k of keys) {
       const ck = canonicalKidOf(k) ?? k?.kid;
       if (ck && ck !== kid && !others.has(ck)) others.set(ck, k?.jwk || null);
     }
-    const kept = keys.filter((k: any) => canonicalKidOf(k) === kid);
+    const kept = keys.filter((k) => canonicalKidOf(k) === kid);
     if (kept.length !== keys.length) {
       balanceOps.push({
         updateOne: { filter: { _id: b._id }, update: { $set: { publicKeys: kept } } },
@@ -455,7 +466,7 @@ export interface PaginationOptions {
  * Groups this person belongs to but cannot unlock yet because they only reached them through an
  * email invite and have not verified that email (see authorizeKeyAcrossAllGroups).
  */
-const findEmailLockedGroupIds = async (personId: string, groups: any[]): Promise<Set<string>> => {
+const findEmailLockedGroupIds = async (personId: string, groups: Array<{ _id: mongoose.Types.ObjectId }>): Promise<Set<string>> => {
   const locked = new Set<string>();
   if (groups.length === 0) return locked;
   const person = await Person.findById(personId).select('emailVerifiedAt').lean();
@@ -467,7 +478,7 @@ const findEmailLockedGroupIds = async (personId: string, groups: any[]): Promise
   })
     .select('group')
     .lean();
-  const accessedIds = new Set((accessed || []).map((b: any) => String(b.group)));
+  const accessedIds = new Set((accessed || []).map((b) => String(b.group)));
   for (const g of groups) {
     if (!accessedIds.has(String(g._id))) locked.add(String(g._id));
   }
@@ -476,13 +487,24 @@ const findEmailLockedGroupIds = async (personId: string, groups: any[]): Promise
 
 export const getMyGroups = async (personId: string, opts?: PaginationOptions) => {
   let locked = new Set<string>();
-  const mapGroup = (g: any) => {
+  const mapGroup = <
+    T extends {
+      _id: unknown;
+      members?: unknown;
+      archivedAt?: Date | null;
+      directPairKey?: string;
+      kittyEnabled?: boolean;
+      kittyHolder?: unknown;
+    },
+  >(
+    g: T
+  ) => {
     const isLocked = locked.has(String(g._id));
     return {
       ...g,
       members: Array.isArray(g.members)
-        ? g.members.map((m: any) => {
-            const safe: Record<string, any> = formatSafeMember(m);
+        ? g.members.map((m) => {
+            const safe: Record<string, unknown> = formatSafeMember(m);
             // Until the email is verified, an invited-only group reveals no payment handles.
             if (isLocked) delete safe.upiId;
             return safe;
@@ -501,8 +523,8 @@ export const getMyGroups = async (personId: string, opts?: PaginationOptions) =>
   if (!usePagination) {
     const query = Group.find({ members: personId })
       .select('-groupSecret')
-      .populate('members', 'name _id upiId email');
-    if (typeof (query as any).limit === 'function') {
+      .populate<{ members: PopulatedPerson[] }>('members', 'name _id upiId email');
+    if (typeof query.limit === 'function') {
       query.limit(200);
     }
     const groups = (await query.lean()) || [];
@@ -510,7 +532,7 @@ export const getMyGroups = async (personId: string, opts?: PaginationOptions) =>
     return groups.map(mapGroup);
   }
 
-  const filter: Record<string, any> = { members: personId };
+  const filter: Record<string, unknown> = { members: personId };
   if (opts?.before !== undefined) {
     if (!/^[a-f\d]{24}$/i.test(opts.before)) {
       throw new BadRequestError('Invalid pagination cursor.');
@@ -522,7 +544,7 @@ export const getMyGroups = async (personId: string, opts?: PaginationOptions) =>
     .sort({ _id: -1 })
     .limit(pageSize + 1)
     .select('-groupSecret')
-    .populate('members', 'name _id upiId email')
+    .populate<{ members: PopulatedPerson[] }>('members', 'name _id upiId email')
     .lean();
 
   locked = await findEmailLockedGroupIds(personId, rows || []);
@@ -546,13 +568,13 @@ export const updatePersonName = async (
   const lower = trimmed.toLowerCase();
 
   // Prevent duplicate display names across all groups the user belongs to (Person.name is global)
-  const groupsQuery = Group.find({ members: personId }).populate('members', 'name');
-  if (typeof (groupsQuery as any).limit === 'function') {
+  const groupsQuery = Group.find({ members: personId }).populate<{ members: PopulatedPerson[] }>('members', 'name');
+  if (typeof groupsQuery.limit === 'function') {
     groupsQuery.limit(200);
   }
   const groups = await groupsQuery.lean();
   for (const g of groups) {
-    const conflict = (g.members as any[]).some(
+    const conflict = g.members.some(
       (m) => m._id.toString() !== personId && m.name?.trim().toLowerCase() === lower
     );
     if (conflict) {
@@ -584,7 +606,7 @@ export const updatePersonName = async (
       ['group', gid, 'settlements'],
       ['group', gid, 'settlementsHistory'],
     ];
-    for (const m of (g.members as any[]) || []) {
+    for (const m of g.members || []) {
       const mId = (m?._id ?? m).toString();
       const existingKeys = keysByMember.get(mId) || [];
       existingKeys.push(...groupKeys);
@@ -621,7 +643,7 @@ export const updatePersonUpi = async (
   if (!updated) return null;
 
   const groupsQuery = Group.find({ members: personId }).select('_id members');
-  if (typeof (groupsQuery as any).limit === 'function') {
+  if (typeof groupsQuery.limit === 'function') {
     groupsQuery.limit(200);
   }
   const groups = (await groupsQuery.lean()) || [];
@@ -630,7 +652,7 @@ export const updatePersonUpi = async (
   keysByMember.set(personId, []);
   for (const g of groups) {
     const gid = g._id.toString();
-    for (const m of (g.members as any[]) || []) {
+    for (const m of g.members || []) {
       const mId = (m?._id ?? m).toString();
       const existingKeys = keysByMember.get(mId) || [];
       existingKeys.push(['group', gid, 'detail']);
@@ -666,7 +688,7 @@ export const exportMyData = async (personId: string) => {
     listAccountDevices(personId),
     Group.find({ members: personId })
       .select('-groupSecret')
-      .populate('members', 'name _id upiId')
+      .populate<{ members: PopulatedPerson[] }>('members', 'name _id upiId')
       .lean(),
     Balance.find({ person: personId })
       .select('group amount amountPaise')
@@ -678,7 +700,7 @@ export const exportMyData = async (personId: string) => {
     balanceByGroup.set(b.group.toString(), fromPaise(readPaise(b)));
   }
 
-  const groupIds = (groups || []).map((g: any) => g._id);
+  const groupIds = (groups || []).map((g) => g._id);
   const [rawExpenses, rawSettlements] =
     groupIds.length > 0
       ? await Promise.all([
@@ -688,13 +710,13 @@ export const exportMyData = async (personId: string) => {
             $or: [{ paid_by: personId }, { created_by: personId }, { 'split_details.id': personId }],
           })
             .sort({ createdAt: -1, _id: -1 })
-            .populate('paid_by', 'name')
-            .populate('split_details.id', 'name')
+            .populate<{ paid_by: PopulatedPerson }>('paid_by', 'name')
+            .populate<{ split_details: PopulatedSplit[] }>('split_details.id', 'name')
             .lean(),
           Settlement.find({ group: { $in: groupIds }, $or: [{ from: personId }, { to: personId }] })
             .sort({ settledAt: -1, _id: -1 })
-            .populate('from', 'name')
-            .populate('to', 'name')
+            .populate<{ from: PopulatedPerson }>('from', 'name')
+            .populate<{ to: PopulatedPerson }>('to', 'name')
             .lean(),
         ])
       : [[], []];
@@ -703,13 +725,13 @@ export const exportMyData = async (personId: string) => {
     ? person.passkeys.map(sanitizePasskeySummary)
     : [];
 
-  const formattedGroups = (groups || []).map((g: any) => ({
+  const formattedGroups = (groups || []).map((g) => ({
     id: g._id.toString(),
     name: g.name,
     category: g.category,
     owner: g.owner ? g.owner.toString() : null,
     members: Array.isArray(g.members)
-      ? g.members.map((m: any) => ({
+      ? g.members.map((m) => ({
           id: (m?._id ?? m).toString(),
           name: m?.name ?? 'Member',
           ...(m?.upiId ? { upiId: m.upiId } : {}),
@@ -723,7 +745,7 @@ export const exportMyData = async (personId: string) => {
   }));
 
   const expenses = (rawExpenses || [])
-    .map((e: any) => ({
+    .map((e) => ({
       id: e._id.toString(),
       groupId: e.group.toString(),
       description: e.description,
@@ -738,7 +760,7 @@ export const exportMyData = async (personId: string) => {
       expenseDate: e.expenseDate ?? null,
       notes: e.notes ?? null,
       splitDetails: Array.isArray(e.split_details)
-        ? e.split_details.map((s: any) => ({
+        ? e.split_details.map((s) => ({
             id: (s.id?._id ?? s.id).toString(),
             name: s.id?.name ?? 'Former member',
             share: fromPaise(readPaise(s)),
@@ -748,7 +770,7 @@ export const exportMyData = async (personId: string) => {
     }));
 
   const settlements = (rawSettlements || [])
-    .map((s: any) => ({
+    .map((s) => ({
       id: s._id.toString(),
       groupId: s.group.toString(),
       from: {
@@ -779,7 +801,7 @@ export const exportMyData = async (personId: string) => {
       name: person.name,
       email: person.email,
       upiId: person.upiId ?? null,
-      createdAt: (person as any).createdAt ?? null,
+      createdAt: person.createdAt ?? null,
       termsAcceptedVersion: person.termsAcceptedVersion ?? null,
       termsAcceptedAt: person.termsAcceptedAt ?? null,
     },
@@ -844,7 +866,7 @@ export const deleteMyAccount = async (
   }
 
   const personKids = Array.isArray(person.publicKeys)
-    ? person.publicKeys.map((k: any) => k?.kid).filter((k: any): k is string => Boolean(k))
+    ? person.publicKeys.map((k) => k?.kid).filter((k): k is string => Boolean(k))
     : [];
 
   const groupInvalidations = await runInTransaction(async (session) => {

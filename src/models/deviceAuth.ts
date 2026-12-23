@@ -1,6 +1,8 @@
 import { Schema, model, Document, Types } from "mongoose";
+import type { Jwk } from "@/utils/crypto";
 
 export interface IDeviceAuthRequest extends Document {
+  createdAt?: Date;
   person: Types.ObjectId;
   kind: "approval" | "account_link" | "revocation";
   code?: string;
@@ -8,7 +10,7 @@ export interface IDeviceAuthRequest extends Document {
   pollTokenHash?: string;
   tokenHash?: string;
   kid?: string;
-  publicKeyJwk?: Record<string, any>;
+  publicKeyJwk?: Jwk;
   deviceLabel: string;
   status: "pending" | "processing" | "approved" | "denied" | "completed" | "cancelled";
   approvedGroupSecrets?: { groupId: string; groupSecret: string }[];

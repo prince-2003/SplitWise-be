@@ -11,6 +11,9 @@ import {
 import { NotFoundError } from "@/utils/errors";
 import { QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { deviceAuthLogger, emitAccountInvalidation } from "./shared";
+import type { Jwk } from '@/utils/crypto';
+import type { KeyEntry } from '@/utils/deviceKeys';
+import type { BalanceKeyOp } from '@/utils/deviceKeys';
 
 /** Lists all unique linked devices across Person.publicKeys and every group the user belongs to. */
 export const listAccountDevices = async (personId: string) => {
@@ -47,7 +50,7 @@ export const listAccountDevices = async (personId: string) => {
   }
 
   for (const b of balances) {
-    const entries: any[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
+    const entries: KeyEntry[] = Array.isArray(b.publicKeys) ? b.publicKeys : [];
     const seenInGroup = new Set<string>();
     for (const e of entries) {
       const jwk = e?.jwk || e;
@@ -85,12 +88,12 @@ export const revokeAccountDevice = async (
     const personRemovedJwk = await removePersonPublicKey(personId, kid, session);
     const balances = await Balance.find({ person: personId }).session(session).lean();
     let count = 0;
-    let removedJwk: Record<string, any> | null = personRemovedJwk;
-    const bulkOps: any[] = [];
+    let removedJwk: Jwk | null = personRemovedJwk;
+    const bulkOps: BalanceKeyOp[] = [];
 
     for (const balance of balances) {
       const existing = Array.isArray(balance.publicKeys) ? balance.publicKeys : [];
-      const filtered = existing.filter((e: any) => {
+      const filtered = existing.filter((e) => {
         const jwk = e?.jwk || e;
         const match = matchesKid(kid, jwk, e?.kid);
         if (match && !removedJwk && jwk?.x && jwk?.y) {
@@ -124,7 +127,7 @@ export const revokeAccountDevice = async (
       .lean();
     if (
       Array.isArray(personPushDoc?.pushSubscriptions) &&
-      personPushDoc.pushSubscriptions.some((s: any) => s?.kid === kid)
+      personPushDoc.pushSubscriptions.some((s) => s?.kid === kid)
     ) {
       await Person.updateOne(
         { _id: personId },
