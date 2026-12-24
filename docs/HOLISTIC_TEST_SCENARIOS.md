@@ -20,7 +20,7 @@ The automated holistic suite boots the real server (`src/index.ts`, which mounts
 | --- | --- |
 | Full-stack scenarios (this Part A) | `holisticScenarios.test.ts`, `appRouting.test.ts`, `userAndApp.test.ts` |
 | Contract and crypto | `contract.test.ts` (canonical-string / money vectors shared with the frontend), `cryptoAndValidate.test.ts`, `authMiddleware.test.ts` |
-| Auth, devices, recovery | `deviceAuthAndWs.test.ts`, `approvalCode.test.ts`, `groupDeviceRevoke.test.ts`, `joinTrust.test.ts`, `renameTrust.test.ts`, `claimTokenIssuance.test.ts`, `recoveryAddons.test.ts` (recovery codes, passkeys) |
+| Auth, devices, recovery | `deviceAuthAndWs.test.ts`, `approvalCode.test.ts`, `groupDeviceRevoke.test.ts`, `joinTrust.test.ts`, `renameTrust.test.ts`, `claimTokenIssuance.test.ts`, `recoveryAddons.test.ts` (recovery codes, passkeys), `signInScenarios.test.ts` (the sign-in table in `EMAIL_VERIFICATION.md` 3.10), `newWayIn.test.ts` |
 | Links | `inviteExpiry.test.ts` (claim-token and group-invite expiry, resend) |
 | Ledger | `expenses.test.ts` (paise, backfill), `expenseConfirmation.test.ts`, `notices.test.ts` (change notices, who can clear a flag), `settlementConfirmation.test.ts` (also departure cleanup), `kittyRules.test.ts`, `transactionRetry.test.ts`, `idempotencySecrets.test.ts` |
 | Groups and account | `group.test.ts`, `groupDirectAndNudges.test.ts` (1:1 conversion, nudge limits, owner transfer on deletion), `nudgesTemplatesKittyGdpr.test.ts` (nudges, templates, kitty, GDPR), `privacyHardening.test.ts` |
@@ -70,7 +70,7 @@ Run this checklist with MongoDB `--replSet rs0` (`docker compose up` or local `m
    - In Profile B (online), edit that same expense (`v1 -> v2`).
    - Re-enable Network in Profile A. Verify `flushQueue()` uploads the new expense, surfaces the **Offline Sync Conflict** banner for the edited expense, and lets Alice choose **Keep Mine**, **Retry**, **Re-create as New** or **Discard**.
 3. **Device Approval, Eviction & Live Revocation:**
-   - Sign in as Alice in a fresh Incognito window (Profile C) using Alice's email. Verify Profile C displays the 6-digit code and Profile A shows the incoming approval prompt immediately.
+   - In a fresh Incognito window (Profile C) choose **Sign in**, **Try another way** and enter Alice's email. Verify Profile C displays the 6-digit code and Profile A shows the incoming approval prompt immediately.
    - Enter the code shown on Profile C and approve in Profile A -> Profile C automatically unlocks all of Alice's groups.
    - Open **Manage Account Devices** in Profile A and revoke Profile C. Verify Profile C receives `device:revoked`, clears its local auth state, and stops reconnecting.
 4. **Group-Only / Owner Recovery Isolation:**
