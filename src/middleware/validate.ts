@@ -173,6 +173,24 @@ export const claimPreviewSchema = z.object({
 const hasAtMostTwoDecimals = (val: number) =>
   Number.isFinite(val) && Math.abs(Math.round(val * 100) - val * 100) < 1e-6;
 
+/** Every route that stores splits uses this. A person listed twice is charged twice but shown once. */
+const splitDetailsSchema = z
+  .array(
+    z.object({
+      id: objectIdSchema,
+      share: z
+        .number()
+        .nonnegative('Share cannot be negative.')
+        .max(10_000_000)
+        .refine(hasAtMostTwoDecimals, { message: 'Share must have at most 2 decimal places.' }),
+    })
+  )
+  .min(1, 'At least one split participant is required.')
+  .max(50)
+  .refine((splits) => new Set(splits.map((s) => s.id.toLowerCase())).size === splits.length, {
+    message: 'Each person can only be in the split once.',
+  });
+
 export const expenseSchema = z.object({
   description: z.string().trim().min(1, 'Description is required.').max(200),
   amount: z
@@ -199,19 +217,7 @@ export const expenseSchema = z.object({
     .optional(),
   notes: z.string().trim().max(500, 'Notes cannot exceed 500 characters.').optional(),
   expectedVersion: z.number().int().positive().optional(),
-  split_details: z
-    .array(
-      z.object({
-        id: objectIdSchema,
-        share: z
-          .number()
-          .nonnegative('Share cannot be negative.')
-          .max(10_000_000)
-          .refine(hasAtMostTwoDecimals, { message: 'Share must have at most 2 decimal places.' }),
-      })
-    )
-    .min(1, 'At least one split participant is required.')
-    .max(50),
+  split_details: splitDetailsSchema,
 });
 
 export const disputeExpenseSchema = z.preprocess(
@@ -390,19 +396,7 @@ export const createTemplateSchema = z.object({
   category: z.enum(EXPENSE_CATEGORIES).optional(),
   notes: z.string().trim().max(500, 'Notes cannot exceed 500 characters.').optional(),
   splitMethod: z.enum(TEMPLATE_SPLIT_METHODS),
-  split_details: z
-    .array(
-      z.object({
-        id: objectIdSchema,
-        share: z
-          .number()
-          .nonnegative('Share cannot be negative.')
-          .max(10_000_000)
-          .refine(hasAtMostTwoDecimals, { message: 'Share must have at most 2 decimal places.' }),
-      })
-    )
-    .min(1, 'At least one split participant is required.')
-    .max(50),
+  split_details: splitDetailsSchema,
   cadence: z.enum(TEMPLATE_CADENCES),
   dayOfMonth: z.number().int().min(1).max(28).default(1),
   nextDueDate: z.string().trim().min(1).optional(),

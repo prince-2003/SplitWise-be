@@ -219,6 +219,26 @@ describe('middleware/validate', () => {
     assert.equal(emptySplits.success, false);
   });
 
+  it('expenses and templates refuse the same person twice in split_details', () => {
+    const p1 = `a${newObjectId().slice(1)}`;
+    const split_details = (second: string) => [{ id: p1, share: 4 }, { id: second, share: 6 }];
+    const expense = (second: string) =>
+      expenseSchema.safeParse({ description: 'x', amount: 10, split_details: split_details(second) });
+    const template = (second: string) =>
+      createTemplateSchema.safeParse({
+        title: 't', amount: 10, splitMethod: 'exact', cadence: 'monthly', split_details: split_details(second),
+      });
+    for (const parse of [expense, template]) {
+      assert.equal(parse(newObjectId()).success, true);
+      // An ObjectId is the same person in either case.
+      for (const same of [p1, p1.toUpperCase()]) {
+        const res = parse(same);
+        assert.equal(res.success, false);
+        assert.match(res.error!.issues[0].message, /only be in the split once/);
+      }
+    }
+  });
+
   it('split_details is capped at 50 and template shares need at most 2 decimals', () => {
     const splits = (n: number, share = 1) => Array.from({ length: n }, () => ({ id: newObjectId(), share }));
     assert.equal(expenseSchema.safeParse({ description: 'x', amount: 51, split_details: splits(50) }).success, true);
