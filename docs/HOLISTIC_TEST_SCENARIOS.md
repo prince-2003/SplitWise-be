@@ -22,7 +22,7 @@ The automated holistic suite boots the real server (`src/index.ts`, which mounts
 | Contract and crypto | `contract.test.ts` (canonical-string / money vectors shared with the frontend), `cryptoAndValidate.test.ts`, `authMiddleware.test.ts` |
 | Auth, devices, recovery | `deviceAuthAndWs.test.ts`, `approvalCode.test.ts`, `groupDeviceRevoke.test.ts`, `joinTrust.test.ts`, `renameTrust.test.ts`, `claimTokenIssuance.test.ts`, `recoveryAddons.test.ts` (recovery codes, passkeys) |
 | Links | `inviteExpiry.test.ts` (claim-token and group-invite expiry, resend) |
-| Ledger | `expenses.test.ts` (paise, backfill), `expenseConfirmation.test.ts`, `settlementConfirmation.test.ts` (also departure cleanup), `kittyRules.test.ts`, `transactionRetry.test.ts`, `idempotencySecrets.test.ts` |
+| Ledger | `expenses.test.ts` (paise, backfill), `expenseConfirmation.test.ts`, `notices.test.ts` (change notices, who can clear a flag), `settlementConfirmation.test.ts` (also departure cleanup), `kittyRules.test.ts`, `transactionRetry.test.ts`, `idempotencySecrets.test.ts` |
 | Groups and account | `group.test.ts`, `groupDirectAndNudges.test.ts` (1:1 conversion, nudge limits, owner transfer on deletion), `nudgesTemplatesKittyGdpr.test.ts` (nudges, templates, kitty, GDPR), `privacyHardening.test.ts` |
 | Infra and ops | `config.test.ts`, `health.test.ts`, `proxyIp.test.ts`, `coordinationRedis.test.ts`, `loggerAndTrace.test.ts`, `webPushSsrf.test.ts`, `webPushLibrary.test.ts` |
 

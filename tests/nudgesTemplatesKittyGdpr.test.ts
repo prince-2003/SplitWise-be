@@ -397,6 +397,13 @@ describe('Nudges, recurring templates, kitty pool and GDPR', () => {
       );
       assert.equal(nonMemberNudge.status, 400);
 
+      // Bob also hears about each new expense, on both endpoints; keep those pushes out of the reminder count.
+      let expensePushes = 0;
+      t.mock.method(webPushTransport, 'send', async () => {
+        expensePushes++;
+        return { status: 201 };
+      });
+
       // Add a tiny expense where Bob owes 50 paise (< 100 paise threshold)
       const smallExp = await signedFetch(
         baseUrl,
@@ -441,6 +448,9 @@ describe('Nudges, recurring templates, kitty pool and GDPR', () => {
         }
       );
       assert.equal(bigExp.status, 201);
+
+      for (let i = 0; i < 100 && expensePushes < 4; i++) await waitFor(10);
+      assert.equal(expensePushes, 4);
 
       // Intercept webPushTransport and trusted WS invalidations
       const pushCalls: { endpoint: string; headers: Record<string, string>; body: Uint8Array }[] =

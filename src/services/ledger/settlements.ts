@@ -2,12 +2,13 @@ import mongoose from "mongoose";
 import { Group } from "@/models/group";
 import { Expense } from "@/models/expenses";
 import { Balance } from "@/models/balance";
-import { Settlement, readSettlementStatus } from "@/models/settlement";
+import { ISettlement, Settlement, readSettlementStatus } from "@/models/settlement";
+import { Nudge } from "@/models/nudge";
 import { sendPushToPerson } from "@/utils/webPush";
 import { runInTransaction } from "@/utils/db";
 import { serializeError } from "@/utils/logger";
 import { fromPaise, readPaise, toPaise } from "@/utils/money";
-import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
+import { notifyQueryInvalidation, notifyTrustedQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
 import { PaginationQuery, PersistInTx, expensesLogger, idOf, findDeletedPersonIds, hasDepartedParty } from "./shared";
 import { applyKittySetAside, simplifyBalances, KittySetAside } from "./kitty";
@@ -400,6 +401,26 @@ export const rejectSettlement = async (
   return view;
 };
 
+/** Tells both sides of a payment, except whoever undid it: a push plus an in-app notice, best effort. */
+const notifyVoided = (groupId: string, settlement: ISettlement, actorId: string) => {
+  const failed = (err: unknown) =>
+    settlementLogger.warn("settlement.void_notice_failed", { groupId, error: serializeError(err) });
+  for (const to of [settlement.from.toString(), settlement.to.toString()]) {
+    if (to === actorId) continue;
+    void sendPushToPerson(to, { groupId, kind: "payment_voided" }).catch(failed);
+    void Nudge.create({
+      group: groupId,
+      from: actorId,
+      to,
+      kind: "payment_voided",
+      amount: fromPaise(readPaise(settlement)),
+      amountPaise: readPaise(settlement),
+    })
+      .then(() => notifyTrustedQueryInvalidation([to], [["user", to, "nudges"]]))
+      .catch(failed);
+  }
+};
+
 /**
  * DELETE on a settlement.
  * - pending:   the debtor (or group owner) cancels it → 'cancelled'; the creditor → 'rejected'.
@@ -413,7 +434,7 @@ export const voidSettlement = async (
   verifiedPersonId: string,
   actor?: QueryInvalidationActor
 ): Promise<void> => {
-  const { memberIds, outcome } = await runInTransaction(async (session) => {
+  const { memberIds, outcome, settlement } = await runInTransaction(async (session) => {
     const { settlement, group, status } = await loadSettlementForUpdate(groupId, settlementId, session);
     const fromId = settlement.from.toString();
     const toId = settlement.to.toString();
@@ -436,7 +457,7 @@ export const voidSettlement = async (
         },
         session
       );
-      return { memberIds: members, outcome: isCreditor ? "rejected" : "cancelled" };
+      return { memberIds: members, outcome: isCreditor ? "rejected" : "cancelled", settlement };
     }
 
     if (status !== "confirmed") {
@@ -468,12 +489,14 @@ export const voidSettlement = async (
     // Reverse the original application: from owes again, to is owed again.
     await applySettlementDeltas(groupId, fromId, toId, -readPaise(settlement), session);
 
-    return { memberIds: members, outcome: "voided" };
+    return { memberIds: members, outcome: "voided", settlement };
   });
 
   if (memberIds.length > 0) {
     notifyQueryInvalidation(memberIds, settlementInvalidationKeys(groupId), actor);
   }
+
+  if (outcome === "voided") notifyVoided(groupId, settlement, verifiedPersonId);
 
   settlementLogger.info(`settlement.${outcome}`, {
     groupId,

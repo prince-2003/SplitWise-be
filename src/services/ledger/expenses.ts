@@ -6,7 +6,7 @@ import { runInTransaction } from "@/utils/db";
 import { fromPaise, readPaise, toPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus, PersistInTx, findDeletedPersonIds, hasDepartedParty, notifyDisputedCreator } from "./shared";
+import { EXPENSE_INVALIDATION_KEYS, ExpenseMutationInput, PaginationQuery, expensesLogger, formatExpenseRow, idOf, notifyPendingPayers, populateExpenseQuery, readExpenseStatus, PersistInTx, findDeletedPersonIds, hasDepartedParty, notifyAffected, notifyDisputedCreator } from "./shared";
 import { addExpenseEffect, applyBalanceDeltas } from "./balances";
 import { assertKittyRules } from "./kitty";
 
@@ -182,6 +182,7 @@ export const addExpenseToGroup = async (
 
   notifyQueryInvalidation(memberIds, EXPENSE_INVALIDATION_KEYS(groupId), actor);
   notifyPendingPayers(groupId, pendingPayerIds);
+  if (pendingPayerIds.length === 0) notifyAffected(groupId, "expense_added", newExpense, effectiveCreator.toString());
 
   expensesLogger.info("expense.created", {
     groupId,
@@ -237,7 +238,7 @@ export const deleteExpenseFromGroup = async (
   actor?: QueryInvalidationActor,
   persist?: PersistInTx
 ): Promise<void> => {
-  const memberIds = await runInTransaction(async (session) => {
+  const { deleted, memberIds } = await runInTransaction(async (session) => {
     const expense = await Expense.findOne({ _id: expenseId, group: groupId }).session(session);
     if (!expense) {
       throw new NotFoundError("Expense not found.");
@@ -310,7 +311,7 @@ export const deleteExpenseFromGroup = async (
     );
     await persist?.(session, null);
 
-    return (groupDoc.members || []).map((id) => id.toString());
+    return { deleted: expense, memberIds: (groupDoc.members || []).map((id) => id.toString()) };
   });
 
   if (memberIds.length > 0) {
@@ -323,6 +324,10 @@ export const deleteExpenseFromGroup = async (
       ],
       actor
     );
+  }
+
+  if (readExpenseStatus(deleted) === "active") {
+    notifyAffected(groupId, "expense_deleted", deleted, verifiedPersonId);
   }
 
   expensesLogger.info("expense.deleted", {
@@ -368,7 +373,7 @@ export const updateExpenseInGroup = async (
       ? parseExpenseDate(expenseDate)
       : undefined;
 
-  const { updatedExpense, memberIds, pendingPayerIds } = await runInTransaction(async (session) => {
+  const { updatedExpense, memberIds, pendingPayerIds, before } = await runInTransaction(async (session) => {
     const oldExpense = await Expense.findOne({ _id: expenseId, group: groupId }).session(session);
     if (!oldExpense) {
       throw new NotFoundError("Expense not found to update.");
@@ -527,11 +532,18 @@ export const updateExpenseInGroup = async (
       updatedExpense: updated!,
       memberIds: Array.from(memberIdsSet),
       pendingPayerIds: nextPendingPayerIds,
+      before: oldExpense,
     };
   });
 
   notifyQueryInvalidation(memberIds, EXPENSE_INVALIDATION_KEYS(groupId), actor);
   notifyPendingPayers(groupId, pendingPayerIds);
+  if (readExpenseStatus(before) === "active") {
+    notifyAffected(groupId, "expense_edited", updatedExpense, verifiedPersonId, { before, exclude: pendingPayerIds });
+  } else if (pendingPayerIds.length === 0) {
+    // It only starts counting now.
+    notifyAffected(groupId, "expense_added", updatedExpense, verifiedPersonId);
+  }
 
   expensesLogger.info("expense.updated", {
     groupId,
@@ -655,13 +667,12 @@ export const clearExpenseDispute = async (
     expenseId,
     verifiedPersonId,
     (expense) => {
-      const effectiveCreator = (expense.created_by ?? expense.paid_by).toString();
       const existingDisputes = Array.isArray(expense.disputes) ? expense.disputes : [];
-      return effectiveCreator === verifiedPersonId
-        ? []
-        : existingDisputes.filter(
-            (d) => (d.person?._id ?? d.person).toString() !== verifiedPersonId
-          );
+      const others = existingDisputes.filter((d) => idOf(d.person) !== verifiedPersonId);
+      if (others.length > 0 && others.length === existingDisputes.length) {
+        throw new BadRequestError("Only the person who raised a flag can clear it.");
+      }
+      return others;
     },
     "expense.dispute_cleared",
     actor

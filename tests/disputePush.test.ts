@@ -29,6 +29,9 @@ describe('flagging an expense', () => {
       { personId: alice }
     );
 
+    await new Promise((r) => setTimeout(r, 20));
+    sent.length = 0; // Bob's notice about the new expense
+
     await disputeExpense(groupId, String(exp._id), bob, 'Wrong amount');
     assert.deepEqual(sent, [{ personId: alice, payload: { groupId, kind: 'expense_disputed' } }]);
 

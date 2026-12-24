@@ -4,7 +4,7 @@ import { runInTransaction } from "@/utils/db";
 import { readPaise } from "@/utils/money";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
-import { EXPENSE_INVALIDATION_KEYS, expensesLogger, formatExpenseRow, idOf, populateExpenseQuery, readExpenseStatus } from "./shared";
+import { EXPENSE_INVALIDATION_KEYS, expensesLogger, formatExpenseRow, idOf, notifyAffected, populateExpenseQuery, readExpenseStatus } from "./shared";
 import { addExpenseEffect, applyBalanceDeltas } from "./balances";
 
 type ConfirmationDecision = { kind: "confirm" } | { kind: "reject"; reason?: string };
@@ -111,6 +111,11 @@ const decidePendingExpense = async (
   });
 
   notifyQueryInvalidation(memberIds, EXPENSE_INVALIDATION_KEYS(groupId), actor);
+  if (nextStatus === "active") {
+    // It charges people from now on. Whoever wrote it already knows.
+    const writer = (updatedExpense.created_by ?? updatedExpense.paid_by) as unknown;
+    notifyAffected(groupId, "expense_added", updatedExpense, verifiedPersonId, { exclude: [idOf(writer)!] });
+  }
 
   expensesLogger.info(
     decision.kind === "reject" ? "expense.rejected" : "expense.confirmed",

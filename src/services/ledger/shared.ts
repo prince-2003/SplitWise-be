@@ -1,10 +1,12 @@
 import type { ClientSession, Types } from "mongoose";
 import { ExpenseStatus, IExpense } from "@/models/expenses";
+import { NoticeKind, Nudge } from "@/models/nudge";
 import { sendPushToPerson } from "@/utils/webPush";
 import { logger, serializeError } from "@/utils/logger";
 import { fromPaise, MoneyFields, readPaise } from "@/utils/money";
 import { Person } from "@/models/user";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
+import { notifyTrustedQueryInvalidation } from "@/ws/deviceAuthWs";
 
 /** Writes the idempotency record inside the ledger transaction so both commit (or neither) together. */
 export type PersistInTx = (session: ClientSession, body: unknown) => Promise<void>;
@@ -72,6 +74,56 @@ export const notifyPendingPayers = (groupId: string, pendingPayerIds: string[]) 
       });
     });
   }
+};
+
+type NotifiableExpense = Pick<IExpense, "paid_by" | "split_details" | "description" | "amount"> & {
+  _id?: unknown;
+  status?: string | null;
+};
+
+/**
+ * Tells everyone with a share or the payer that an expense which counts was added, changed or
+ * deleted: a push plus an in-app notice. Best effort, after commit: it can never fail the write.
+ * An expense has one unread notice per person; a later change updates it instead of piling up.
+ */
+export const notifyAffected = (
+  groupId: string,
+  kind: NoticeKind,
+  expense: NotifiableExpense,
+  actorId: string,
+  opts: { before?: NotifiableExpense; exclude?: string[] } = {}
+) => {
+  const affected = new Set<string>();
+  for (const e of [expense, opts.before]) {
+    if (!e) continue;
+    affected.add(idOf(e.paid_by)!);
+    for (const s of e.split_details) if (readPaise(s) > 0) affected.add(idOf(s.id)!);
+  }
+  for (const id of [actorId, ...(opts.exclude ?? [])]) affected.delete(id);
+  if (affected.size === 0) return;
+
+  const failed = (err: unknown) =>
+    expensesLogger.warn("expense.notice_failed", { groupId, kind, error: serializeError(err) });
+  const notice = {
+    group: groupId,
+    from: actorId,
+    kind,
+    expenseTitle: expense.description,
+    amount: expense.amount,
+    amountPaise: readPaise(expense),
+    createdAt: new Date(),
+  };
+  void (async () => {
+    for (const id of await findDeletedPersonIds([...affected])) affected.delete(id);
+    if (affected.size === 0) return;
+    for (const id of affected) void sendPushToPerson(id, { groupId, kind }).catch(failed);
+    await Nudge.bulkWrite(
+      [...affected].map((to) => ({
+        updateOne: { filter: { to, expenseId: idOf(expense)!, readAt: null }, update: { $set: notice }, upsert: true },
+      }))
+    );
+    for (const id of affected) notifyTrustedQueryInvalidation([id], [["user", id, "nudges"]]);
+  })().catch(failed);
 };
 
 export const EXPENSE_INVALIDATION_KEYS = (groupId: string): string[][] => [

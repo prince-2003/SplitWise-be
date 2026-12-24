@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { computeSimplifiedDebts } from '@/services/ledger/settlements';
 import { findDeletedPersonIds } from '@/services/ledger/shared';
 import { Group } from '@/models/group';
-import { Nudge } from '@/models/nudge';
+import { NOTICE_KINDS, NoticeKind, Nudge } from '@/models/nudge';
 import { Person } from '@/models/user';
 import { getCoordinationAdapter } from '@/utils/coordination';
 import { runInTransaction } from '@/utils/db';
@@ -87,6 +87,7 @@ export async function createNudge(
     const cooldownCutoff = new Date(Date.now() - NUDGE_COOLDOWN_MS);
     // Sender -> recipient cooldown applies across ALL groups (not per group).
     const recentPairNudge = await Nudge.exists({
+      kind: null, // notices don't count as reminders
       from: fromPersonId,
       to: toPersonId,
       createdAt: { $gt: cooldownCutoff },
@@ -96,6 +97,7 @@ export async function createNudge(
     }
 
     const recipientCount = await Nudge.countDocuments({
+      kind: null,
       to: toPersonId,
       createdAt: { $gt: cooldownCutoff },
     }).session(session);
@@ -162,14 +164,17 @@ export async function createNudge(
 }
 
 export async function listMyNudges(personId: string) {
-  const nudges = await Nudge.find({ to: personId })
-    .sort({ createdAt: -1, _id: -1 })
-    .limit(30)
-    .populate('from', 'name')
-    .populate('group', 'name')
-    .lean();
+  const list = (kind: null | { $in: readonly NoticeKind[] }) =>
+    Nudge.find({ to: personId, kind })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(30)
+      .populate('from', 'name')
+      .populate('group', 'name')
+      .lean();
 
-  return { nudges };
+  // Separate lists: older clients render everything in `nudges` as a payment reminder.
+  const [nudges, notices] = await Promise.all([list(null), list({ $in: NOTICE_KINDS })]);
+  return { nudges, notices };
 }
 
 export async function markNudgeRead(

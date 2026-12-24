@@ -10,7 +10,7 @@ Backend API server for **Splitr**, an offline-first, zero-password expense-split
 - **Trusted devices & recovery:** account-trusted vs group-only keys, 6-digit cross-device approval, 5-minute account/device links, WebAuthn passkeys, and one-time backup recovery codes (HMAC with `RECOVERY_CODE_PEPPER`). Max 5 devices per person.
 - **Groups & links:** multi-member groups and 1:1 ledgers (a 1:1 converts to a normal group when someone is added). Per-member claim links expire (`CLAIM_TOKEN_TTL_DAYS`, resendable); the shared invite secret expires and auto-rotates (`GROUP_INVITE_TTL_DAYS`). Members expose a `claimed` flag. Deleting an account hands group ownership to the longest-standing remaining member.
 - **Integer-paise ledger:** transactional expenses and balances; settlements need creditor confirmation; expenses naming another payer stay pending until that payer confirms; a departing member's pending items are cancelled/rejected; trip-kitty rules (holder-only spend/refund, capped refunds) are enforced server-side; disputes, soft-delete and optimistic `version` conflicts for offline sync.
-- **Real-time & push:** authenticated `/ws` hub with per-IP and per-socket limits, Redis fan-out across instances, SSRF-guarded VAPID web push, nudges.
+- **Real-time & push:** authenticated `/ws` hub with per-IP and per-socket limits, Redis fan-out across instances, SSRF-guarded VAPID web push, nudges, and notices when an expense or payment that involves you changes.
 - **Hardening:** helmet, rate limiting (`TRUST_PROXY_HOPS`-aware), zod validation, privacy-safe structured logging, GDPR export/deletion.
 
 ---

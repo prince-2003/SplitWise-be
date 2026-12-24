@@ -149,8 +149,11 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 ### Feature: Payer-Confirmed Expenses
 - **What it does:** An expense naming a payer other than its creator is stored `pending` and does not touch balances until that payer confirms (`POST .../expenses/:expenseId/confirm`); `.../reject` sets `rejected`. Statuses: `active | pending | rejected` (legacy documents without a status are active). Departing members' pending expenses are auto-rejected.
 
+### Feature: Change Notices
+- **What it does:** when an expense that counts is added, changed or deleted, everyone with a share and the payer (except whoever did it) gets a push and an in-app notice. When a confirmed payment is undone, both of its sides do, except whoever undid it. Notices are sent after the write commits and can never fail it. They are read from the nudge inbox (section 6).
+
 ### Feature: Expense Disputes
-- **What it does (`POST/DELETE /groups/:groupId/expenses/:expenseId/dispute`):** Any other group member can flag an expense with a reason; the creator can clear all flags and a disputer can withdraw their own.
+- **What it does (`POST/DELETE /groups/:groupId/expenses/:expenseId/dispute`):** Any other group member can flag an expense with a reason; only the person who raised a flag can clear it.
 
 ### Feature: Server-Enforced Trip Kitty
 - **What it does (`src/services/ledger/kitty.ts`, `assertKittyRules` on create and update):** Expenses carry `kind` (`standard | kitty_topup | kitty_refund`) and `source` (`personal | kitty`). The pool is top-ups minus refunds minus kitty-sourced spends (active expenses only). Top-ups must be paid by the contributor from their own money and split 100% to the kitty holder (the holder cannot top up to themselves); kitty-funded spends and refunds can only be recorded by the holder, must be paid by the holder, and refunds are capped at the remaining pool (`409`; overspending via a kitty-sourced expense is allowed because the holder may front money). Rule violations return `400`. History written before the kitty was disabled or its holder changed is left untouched.
@@ -174,7 +177,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **Why it was created:** Calculating who owes whom is only half the workflow — reminding debtors gently and letting them pay quickly via UPI closes the loop without needing external chat apps.
 - **What it does (`src/routers/user.ts`, `src/routers/group.ts`):**
   - `PATCH /users/me/upi` stores a user's UPI handle (trusted device).
-  - `POST /groups/:groupId/nudges` sends a settlement reminder to another group member; recipients view and acknowledge reminders via `GET /users/me/nudges` and `PATCH /users/me/nudges/:nudgeId/read`.
+  - `POST /groups/:groupId/nudges` sends a settlement reminder to another group member; recipients view and acknowledge reminders via `GET /users/me/nudges` and `PATCH /users/me/nudges/:nudgeId/read`. Change notices (`kind`: `expense_added | expense_edited | expense_deleted | payment_voided`) share the collection and come back in a separate `notices` array, one unread notice per person and expense. They don't count toward reminder limits, and their push text carries no title, name or amount.
   - `GET /users/push/vapid-key`, `POST /users/me/push-subscribe`, and `DELETE /users/me/push-subscribe` manage browser Web Push subscriptions alongside the PWA service worker. Push is disabled unless both `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` are set.
   - **SSRF guard (`src/utils/webPush.ts`):** subscription endpoints must be https on port 443, with no credentials, raw IPs or `.local`/`.internal`/`.localhost` names; DNS is resolved up front, private/loopback/link-local/CGNAT addresses are rejected, and the connection is pinned to the validated address (no redirects, 5s timeout).
 

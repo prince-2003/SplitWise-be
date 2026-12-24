@@ -4,6 +4,7 @@ import type { ClientRequest, IncomingMessage } from 'http';
 import https from 'https';
 import net from 'net';
 import webpush, { type Urgency } from 'web-push';
+import type { NoticeKind } from '@/models/nudge';
 import { Person } from '@/models/user';
 import { getCoordinationAdapter } from '@/utils/coordination';
 import { logger, serializeError } from '@/utils/logger';
@@ -354,6 +355,26 @@ export function buildExpenseDisputedPushPayload(groupId: string): ExpenseDispute
   };
 }
 
+const NOTICE_BODIES: Record<NoticeKind, string> = {
+  expense_added: 'Someone added an expense that includes you. Check it in Splitr',
+  expense_edited: 'Someone changed an expense that includes you. Check it in Splitr',
+  expense_deleted: 'Someone deleted an expense that included you. Check it in Splitr',
+  payment_voided: 'Someone undid a payment you made or received. Check it in Splitr',
+};
+
+/** Privacy-safe push about a changed expense or undone payment (no amounts, names or titles). */
+export function buildNoticePushPayload(kind: NoticeKind, groupId: string) {
+  const cleanGroupId = String(groupId);
+  return {
+    kind,
+    groupId: cleanGroupId,
+    title: 'Splitr',
+    body: NOTICE_BODIES[kind],
+    tag: `splitr-notice-${cleanGroupId}`,
+    url: `/?group=${cleanGroupId}`,
+  };
+}
+
 export interface SettlementPendingPushPayload {
   kind: 'settlement_pending';
   groupId: string;
@@ -522,6 +543,7 @@ export type PushKind =
   | 'settlement_pending'
   | 'expense_confirm'
   | 'expense_disputed'
+  | NoticeKind
   | 'member_recovery_issued'
   | 'device_approval_request'
   | 'recovery_sign_in';
@@ -570,7 +592,7 @@ export function buildWebPushRequest(
 export async function sendPushToPerson(
   personId: string,
   payload: Pick<NudgePushPayload, 'groupId'> & {
-    kind?: 'nudge' | 'settlement_pending' | 'expense_confirm' | 'expense_disputed' | 'member_recovery_issued';
+    kind?: 'nudge' | 'settlement_pending' | 'expense_confirm' | 'expense_disputed' | NoticeKind | 'member_recovery_issued';
   }
 ): Promise<{ enabled: boolean; sent: number; pruned: number }> {
   // Always rebuild from a fixed template so callers can never leak amounts/PII into a push.
@@ -583,6 +605,8 @@ export async function sendPushToPerson(
           ? buildExpenseDisputedPushPayload(payload.groupId)
         : payload.kind === 'member_recovery_issued'
           ? buildMemberRecoveryIssuedPushPayload(payload.groupId)
+        : payload.kind && payload.kind !== 'nudge'
+          ? buildNoticePushPayload(payload.kind, payload.groupId)
           : buildNudgePushPayload(payload.groupId);
   return deliverPush(personId, safePayload, {
     // Security alerts should wake the device; everything else can wait for

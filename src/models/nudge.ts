@@ -1,6 +1,14 @@
 import { Schema, model, Document, Types } from 'mongoose';
 
+/** In-app notices about expenses and payments share this collection (inbox, read state, 30-day expiry) with payment reminders. */
+export const NOTICE_KINDS = ['expense_added', 'expense_edited', 'expense_deleted', 'payment_voided'] as const;
+export type NoticeKind = (typeof NOTICE_KINDS)[number];
+
 export interface INudge extends Document {
+  /** Absent on payment reminders. */
+  kind?: NoticeKind;
+  expenseId?: Types.ObjectId;
+  expenseTitle?: string;
   group: Types.ObjectId;
   from: Types.ObjectId;
   to: Types.ObjectId;
@@ -12,6 +20,17 @@ export interface INudge extends Document {
 }
 
 const nudgeSchema = new Schema<INudge>({
+  kind: {
+    type: String,
+    enum: NOTICE_KINDS,
+  },
+  expenseId: {
+    type: Schema.Types.ObjectId,
+    ref: 'Expense',
+  },
+  expenseTitle: {
+    type: String,
+  },
   group: {
     type: Schema.Types.ObjectId,
     ref: 'Group',
