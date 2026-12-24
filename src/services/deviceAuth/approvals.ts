@@ -3,7 +3,6 @@ import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest, IDeviceAuthRequest } from "@/models/deviceAuth";
 import { Person } from "@/models/user";
-import { getCoordinationAdapter } from "@/utils/coordination";
 import { generateToken, safeStringEqual, sha256Hex } from "@/utils/crypto";
 import { DeviceLimitOptions, parsePublicKeyJwk } from "@/utils/deviceKeys";
 import {
@@ -13,6 +12,7 @@ import {
   TooManyRequestsError,
 } from "@/utils/errors";
 import { serializeError } from "@/utils/logger";
+import { overEmailLimit } from "@/utils/rateLimitStore";
 import { sendDeviceApprovalPush } from "@/utils/webPush";
 import {
   notifyApprovalResolved,
@@ -153,7 +153,16 @@ function pushApprovalRequest(personId: string, deviceLabel?: string | null): voi
 }
 
 const MAX_SYNTHETIC_APPROVALS = 10_000;
-const syntheticApprovals = new Map<string, { pollTokenHash: string; expiresAt: number }>();
+interface SyntheticApproval {
+  /** Email hash and device key: asking again finds the same request, as it does for a real account. */
+  key: string;
+  code: string;
+  pollTokenHash: string;
+  previousPollTokenHash?: string;
+  expiresAt: number;
+}
+// shortcut: in memory, so a restart or a second instance forgets them; move to Redis if there is ever more than one instance.
+const syntheticApprovals = new Map<string, SyntheticApproval>();
 
 function pruneSyntheticApprovals(now = Date.now()): void {
   for (const [id, entry] of syntheticApprovals) {
@@ -168,9 +177,7 @@ function pruneSyntheticApprovals(now = Date.now()): void {
   }
 }
 
-export function getSyntheticApproval(
-  requestId: string
-): { pollTokenHash: string; expiresAt: number } | null {
+export function getSyntheticApproval(requestId: string): SyntheticApproval | null {
   const entry = syntheticApprovals.get(requestId);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
@@ -180,15 +187,23 @@ export function getSyntheticApproval(
   return entry;
 }
 
-function createSyntheticApprovalResponse() {
+function findSyntheticApproval(key: string): [string, SyntheticApproval] | undefined {
+  pruneSyntheticApprovals();
+  return [...syntheticApprovals].find(([, entry]) => entry.key === key);
+}
+
+/** Must behave exactly like a real request, also when asked again (see `existing` below). */
+function syntheticApprovalResponse(key: string) {
   const now = Date.now();
-  pruneSyntheticApprovals(now);
-  const requestId = new mongoose.Types.ObjectId().toString();
-  const code = String(randomInt(100000, 1000000));
+  const [requestId, prior] = findSyntheticApproval(key) ?? [new mongoose.Types.ObjectId().toString()];
+  const code = prior?.code ?? String(randomInt(100000, 1000000));
   const pollToken = generateToken();
   syntheticApprovals.set(requestId, {
+    key,
+    code,
     pollTokenHash: sha256Hex(pollToken),
-    expiresAt: now + TTL_MS,
+    previousPollTokenHash: prior?.pollTokenHash,
+    expiresAt: prior && prior.expiresAt - now >= TTL_MS - 60_000 ? prior.expiresAt : now + TTL_MS,
   });
   return {
     requiresApproval: true as const,
@@ -202,32 +217,29 @@ function createSyntheticApprovalResponse() {
 export const requestDeviceApproval = async (
   email: string,
   publicKeyJwk: Jwk,
-  deviceLabel?: string
+  deviceLabel?: string,
+  ip?: string
 ) => {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
   const normalizedEmail = email.trim().toLowerCase();
 
-  // Per-email flood limit across all source IPs, applied BEFORE the account lookup and keyed on
-  // the email hash (not the personId) so unknown, keyless, and real accounts all hit an identical
-  // 429 — the response must never reveal whether the email has an account.
+  // Flood limit applied BEFORE the account lookup and keyed on the email hash (not the personId) so
+  // unknown, keyless, and real accounts all hit an identical 429 — the response must never reveal
+  // whether the email has an account.
   const emailHash = sha256Hex(normalizedEmail);
-  const reqCount = await getCoordinationAdapter().incrementWindow(
-    `otp-req:${emailHash}`,
-    OTP_EMAIL_WINDOW_MS
-  );
-  if (reqCount > MAX_OTP_REQUESTS_PER_EMAIL) {
+  if (await overEmailLimit("otp-req", normalizedEmail, ip, MAX_OTP_REQUESTS_PER_EMAIL, OTP_EMAIL_WINDOW_MS)) {
     deviceAuthLogger.warn("device_auth.approval_request_rate_limited", {
       emailHash: emailHash.slice(0, 16),
-      reqCount,
     });
     throw new TooManyRequestsError(
       "Too many sign-in approval requests for this account. Please wait a few minutes and try again."
     );
   }
 
+  const syntheticKey = `${emailHash}:${kid}`;
   const person = await Person.findOne({ email: normalizedEmail }).lean();
   if (!person) {
-    return createSyntheticApprovalResponse();
+    return syntheticApprovalResponse(syntheticKey);
   }
 
   const personId = person._id.toString();
@@ -242,7 +254,7 @@ export const requestDeviceApproval = async (
       })
     );
   if (!hasPersonDevice && !hasBalanceDevice) {
-    return createSyntheticApprovalResponse();
+    return syntheticApprovalResponse(syntheticKey);
   }
 
   // If this exact key is already registered on Person.publicKeys[], no approval is needed
@@ -320,12 +332,15 @@ export const requestDeviceApproval = async (
       personId,
       pendingCount,
     });
-    return createSyntheticApprovalResponse();
+    return syntheticApprovalResponse(syntheticKey);
   }
 
-  const code = String(randomInt(100000, 1000000));
+  // A device that got a synthetic answer earlier keeps the id and code it is showing.
+  const [priorId, prior] = findSyntheticApproval(syntheticKey) ?? [];
+  const code = prior?.code ?? String(randomInt(100000, 1000000));
   const pollToken = generateToken();
   const reqDoc = await DeviceAuthRequest.create({
+    ...(prior ? { _id: priorId, previousPollTokenHash: prior.pollTokenHash } : {}),
     person: personId,
     kind: "approval",
     code,
@@ -336,6 +351,8 @@ export const requestDeviceApproval = async (
     status: "pending",
     expiresAt: new Date(Date.now() + TTL_MS),
   });
+
+  if (priorId) syntheticApprovals.delete(priorId);
 
   const reqId = reqDoc._id.toString();
   notifyNewApprovalRequest(
@@ -376,7 +393,11 @@ export const getDeviceApprovalStatus = async (
       return { status: "expired" as const };
     }
     const providedHash = pollToken ? sha256Hex(pollToken.trim()) : "";
-    if (!pollToken || !safeStringEqual(providedHash, synthetic.pollTokenHash)) {
+    if (
+      !pollToken ||
+      (!safeStringEqual(providedHash, synthetic.pollTokenHash) &&
+        providedHash !== synthetic.previousPollTokenHash)
+    ) {
       deviceAuthLogger.warn("device_auth.approval_poll_unauthorized", {
         requestId,
       });

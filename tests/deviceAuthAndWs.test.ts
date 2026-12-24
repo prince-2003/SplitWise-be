@@ -166,10 +166,10 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       return null;
     });
 
-    // pendingCount >= MAX_PENDING_APPROVALS (5) -> synthetic-looking response (no DB record, no
+    // pendingCount >= MAX_PENDING_APPROVALS -> synthetic-looking response (no DB record, no
     // distinguishable 400) so the cap cannot be used to confirm that the account exists
     t.mock.method(DeviceAuthRequest, 'findOne', async () => null);
-    t.mock.method(DeviceAuthRequest, 'countDocuments', async () => 5);
+    t.mock.method(DeviceAuthRequest, 'countDocuments', async () => 30);
     const createsBeforeCap = dbApprovalCreates;
     const capRes: any = await requestDeviceApproval('a@example.com', kp.publicKeyJwk, 'Another');
     assert.equal(capRes.requiresApproval, true);
@@ -185,7 +185,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     });
     assert.equal(balanceExistsCalled, false);
 
-    // New request succeeds when pendingCount < 5
+    // New request succeeds below the cap
     t.mock.method(DeviceAuthRequest, 'countDocuments', async () => 2);
     t.mock.method(DeviceAuthRequest, 'create', async (doc: any) => ({
       _id: newObjectId(),
@@ -206,7 +206,8 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     let count = 0;
     t.mock.method(getCoordinationAdapter(), 'incrementWindow', async (key: string) => {
       windowKeys.push(key);
-      count += 1;
+      // Two counters per request: the email from one network, then the email in all.
+      if (key.split(':').length > 2) count += 1;
       return count;
     });
 
@@ -224,7 +225,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
     await requestDeviceApproval('ghost@example.com', kp.publicKeyJwk).catch((e) => (unknownErr = e));
     assert.equal(unknownErr?.statusCode, 429);
     assert.equal(lookups, 10, 'rate limit must short-circuit before the account lookup');
-    assert.ok(windowKeys.every((k) => k === `otp-req:${sha256Hex('ghost@example.com')}`));
+    assert.ok(windowKeys.every((k) => k.startsWith(`otp-req:${sha256Hex('ghost@example.com')}`)));
     assert.ok(windowKeys.every((k) => !k.includes('ghost@')));
 
     // Real account with a registered device: identical 429 status + message
@@ -427,7 +428,7 @@ describe('services/deviceAuth & controllers/deviceAuth', () => {
       const session = createMockSession();
       t.mock.method(mongoose, 'startSession', async () => session as any);
       const token = 'acc-link-token-123456';
-      t.mock.method(DeviceAuthRequest, 'findOne', () => createQueryMock({ _id: newObjectId(), person: personId }));
+      t.mock.method(DeviceAuthRequest, 'findOne', () => createQueryMock({ _id: newObjectId(), person: personId, kid: existing5[4].kid }));
       t.mock.method(DeviceAuthRequest, 'findOneAndUpdate', async () => ({
         _id: newObjectId(),
         person: personId,

@@ -84,8 +84,9 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **What it does (`src/services/deviceAuth/approvals.ts`, `src/routers/user.ts`):**
   1. New browser generates a local account keypair and calls `POST /users/device-auth/request` (`requestDeviceApproval`). Backend generates a 6-digit OTP and a single-use `pollToken` (returned to caller, stored only as `sha256Hex` in `pollTokenHash` + `previousPollTokenHash` for 60s retry grace) and broadcasts `device_auth:pending` over WS strictly to trusted sockets.
   2. **Abuse controls:**
-     - Email OTP window limit (`MAX_OTP_REQUESTS_PER_EMAIL`, `OTP_EMAIL_WINDOW_MS`) and `OTP_RESEND_COOLDOWN_MS` (30s cooldown) return `429 TooManyRequestsError` to prevent flooding trusted devices with popups.
-     - `MAX_PENDING_APPROVALS` bounds open approval documents per person.
+     - `overEmailLimit` (`src/utils/rateLimitStore.ts`): 10 requests per 15 min for one email from one network, and 100 for that email in all, so nobody else can use up the owner's allowance. Counted before the account lookup. `OTP_RESEND_COOLDOWN_MS` (30s) limits popups on trusted devices.
+     - `MAX_PENDING_APPROVALS` (30) bounds open approval documents per person.
+     - Unknown emails, accounts without devices and accounts at the cap get the same kind of answer, and asking again with the same device key returns the same request, as for a real one. If a real request becomes possible later it keeps that id and code.
      - `GET /users/device-auth/:requestId/status` (`verifyPollToken`) reads `x-poll-token` strictly from headers (no query string leakage into logs/proxies).
   3. Trusted device calls `POST /users/device-auth/:requestId/respond` (`approve` requires the 6-digit code shown on the new device; or `deny`), atomically claiming the request via `findOneAndUpdate`, authorizing the new key across all user groups (`authorizeKeyAcrossAllGroups`), and emitting `device_auth:resolved`.
 
@@ -99,7 +100,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **Why it was created:** Trusted devices can still be cleared or lost. Rather than weakening passwordless security with unauthenticated email links, Splitr adds hardware/OS-backed WebAuthn passkeys and one-time offline backup recovery codes (while intentionally leaving accounts locked if all trusted devices, passkeys, and backup codes are lost and there is no recovery email). The optional recovery email signs a device in with a code sent to it, even when the main inbox is lost; see `docs/EMAIL_VERIFICATION.md` 3.8.
 - **What it does:**
   - **Passkeys (`src/routers/passkey.ts`, `src/services/passkey/*`):** Powered by `@simplewebauthn/server` (`MAX_PASSKEYS = 10`). Relying party and origins come from `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGINS` (required in production). Authenticated trusted devices register/list/delete passkeys; unauthenticated browsers recover via `/users/passkeys/login/options` + `/login/verify`, which binds the browser's fresh ECDSA public key across all groups via `completeTrustedDeviceRecovery`.
-  - **Recovery Codes (`src/routers/recoveryCodes.ts`, `src/services/recoveryCodes.ts`):** Generates `RECOVERY_CODE_COUNT = 8` codes formatted `XXXX-XXXX-XXXX` using unambiguous 32-char Crockford Base32 (`RECOVERY_CODE_ALPHABET`, `RECOVERY_CODE_LENGTH = 12`). Only peppered HMAC hashes are stored; plaintext codes are returned once and redacted in logs. Recovery via `POST /users/recovery-codes/recover` enforces both per-IP (`10 / 15 min`) and per-email (`8 / 15 min`) rate limits.
+  - **Recovery Codes (`src/routers/recoveryCodes.ts`, `src/services/recoveryCodes.ts`):** Generates `RECOVERY_CODE_COUNT = 8` codes formatted `XXXX-XXXX-XXXX` using unambiguous 32-char Crockford Base32 (`RECOVERY_CODE_ALPHABET`, `RECOVERY_CODE_LENGTH = 12`). Only peppered HMAC hashes are stored; plaintext codes are returned once and redacted in logs. Recovery via `POST /users/recovery-codes/recover` enforces per-IP (`10 / 15 min`), per-email-and-network (`8 / 15 min`) and per-email (`100 / 15 min`) rate limits.
 
 ---
 
@@ -118,7 +119,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
   - `POST /groups/:groupId/claim` atomically consumes a single-use hashed `claimToken` bound to a specific member slot. Claim tokens expire after `CLAIM_TOKEN_TTL_DAYS` (default 14); an expired token returns a distinct error message from `contract/errors.ts`. `POST /groups/:groupId/members/:personId/invite` (any member) re-issues a fresh claim token for a member who has not claimed yet.
   - `POST /groups/:groupId/join` lets new people self-join using the shared `groupSecret`, which expires after `GROUP_INVITE_TTL_DAYS` (default 30).
   - `GET /groups/:groupId/invite` returns the current `groupSecret` and **auto-rotates it once expired**; `POST /groups/:groupId/invite/rotate` (owner-only) rotates immediately (members are notified via WS `query:invalidate`). Rotating `groupSecret` does **not** break already-verified members' ECDSA HTTP/WS sessions.
-  - Account links and device links (`?accountLink=`, `?link=`) are valid for 5 minutes (an owner's recovery link for 15).
+  - Account links and device links (`?accountLink=`, `?link=`) are valid for 5 minutes (an owner's recovery link for 15) and stop working at once when the device that made them is removed or loses that group.
 
 ### Feature: Group Governance (Kick, Leave, Edit, Archive, Ownership Transfer)
 - **Why it was created:** Groups evolve over time — owners leave, typos happen, settled trips finish, or inactive/removed members need cleanup without corrupting unsettled ledgers or stalling a group when the creator disappears.
@@ -153,7 +154,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **What it does:** when an expense that counts is added, changed or deleted, everyone with a share and the payer (except whoever did it) gets a push and an in-app notice. When a confirmed payment is undone, both of its sides do, except whoever undid it. Notices are sent after the write commits and can never fail it. They are read from the nudge inbox (section 6).
 
 ### Feature: Expense Disputes
-- **What it does (`POST/DELETE /groups/:groupId/expenses/:expenseId/dispute`):** Any other group member can flag an expense with a reason; only the person who raised a flag can clear it.
+- **What it does (`POST/DELETE /groups/:groupId/expenses/:expenseId/dispute`):** Any other group member can flag an expense with a reason; only the person who raised a flag can clear it. If that person left the group or deleted their account, whoever added the expense can clear that flag.
 
 ### Feature: Server-Enforced Trip Kitty
 - **What it does (`src/services/ledger/kitty.ts`, `assertKittyRules` on create and update):** Expenses carry `kind` (`standard | kitty_topup | kitty_refund`) and `source` (`personal | kitty`). The pool is top-ups minus refunds minus kitty-sourced spends (active expenses only). Top-ups must be paid by the contributor from their own money and split 100% to the kitty holder (the holder cannot top up to themselves); kitty-funded spends and refunds can only be recorded by the holder, must be paid by the holder, and refunds are capped at the remaining pool (`409`; overspending via a kitty-sourced expense is allowed because the holder may front money). Rule violations return `400`. History written before the kitty was disabled or its holder changed is left untouched.

@@ -309,7 +309,7 @@ export const verifyPollToken = async (
       new Date(doc.expiresAt) >= new Date() &&
       doc.previousPollTokenHash
         ? (doc.previousPollTokenHash as string)
-        : undefined;
+        : synthetic?.previousPollTokenHash;
 
     if (activePollHash) {
       const headerToken =

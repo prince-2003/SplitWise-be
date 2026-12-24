@@ -14,9 +14,8 @@ import {
 } from '@/services/recoveryCodes';
 import { persistIdempotency } from '@/controllers/helpers';
 import { getAuthenticatedActor, getAuthenticatedPersonId } from '@/routers/helpers';
-import { getCoordinationAdapter } from '@/utils/coordination';
 import { sendErrorResponse, TooManyRequestsError } from '@/utils/errors';
-import { createCoordinationRateLimitStore } from '@/utils/rateLimitStore';
+import { createCoordinationRateLimitStore, overEmailLimit } from '@/utils/rateLimitStore';
 
 const recoveryAttemptLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -80,12 +79,7 @@ recoveryCodesRouter.post(
   validateBody(recoverWithCodeSchema),
   async (req: Request, res: Response) => {
     try {
-      const normalizedEmail = req.body.email.trim().toLowerCase();
-      const emailAttempts = await getCoordinationAdapter().incrementWindow(
-        `recovery:email:${normalizedEmail}`,
-        15 * 60 * 1000
-      );
-      if (emailAttempts > 8) {
+      if (await overEmailLimit('recovery:email', req.body.email, req.ip, 8, 15 * 60 * 1000)) {
         throw new TooManyRequestsError(
           'Too many recovery attempts for this account, please try again later.'
         );

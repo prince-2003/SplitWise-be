@@ -367,7 +367,7 @@ export function initDeviceAuthWs(
               const doc = await DeviceAuthRequest.findById(msg.requestId);
               const synthetic = !doc ? getSyntheticApproval(msg.requestId) : null;
               const activePollHash = doc?.pollTokenHash || synthetic?.pollTokenHash;
-              const prevPollHash = doc?.previousPollTokenHash;
+              const prevPollHash = doc?.previousPollTokenHash || synthetic?.previousPollTokenHash;
               if (activePollHash) {
                 const providedHash =
                   typeof msg.pollToken === "string"

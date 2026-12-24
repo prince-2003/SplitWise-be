@@ -21,7 +21,7 @@ export const requestDeviceApprovalHandler = async (req: Request, res: Response) 
     if (!email || !publicKeyJwk) {
       throw new BadRequestError("email and publicKeyJwk are required.");
     }
-    const result = await requestDeviceApproval(email, publicKeyJwk, deviceLabel);
+    const result = await requestDeviceApproval(email, publicKeyJwk, deviceLabel, req.ip);
     return res.status(200).json(result);
   } catch (error) {
     return sendErrorResponse(res, error);

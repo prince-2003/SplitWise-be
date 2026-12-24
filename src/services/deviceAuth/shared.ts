@@ -24,9 +24,11 @@ import type { DeviceRevocationTarget, KeyEntry } from '@/utils/deviceKeys';
 import type { BalanceKeyOp } from '@/utils/deviceKeys';
 
 export const TTL_MS = 5 * 60 * 1000;
-export const MAX_PENDING_APPROVALS = 5;
+/** Per account. Above what one network may open (see MAX_OTP_REQUESTS_PER_EMAIL), so it cannot fill it alone. */
+export const MAX_PENDING_APPROVALS = 30;
 export const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
 export const OTP_EMAIL_WINDOW_MS = 15 * 60 * 1000;
+/** Per email and network; `overEmailLimit` adds a much higher total per email. */
 export const MAX_OTP_REQUESTS_PER_EMAIL = 10;
 
 export const deviceAuthLogger = logger.child({ component: "deviceAuth" });
