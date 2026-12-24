@@ -494,13 +494,13 @@ describe('signing in with the recovery email', () => {
     }
   });
 
-  it('the main email code alone still does not sign in to an account with devices', async (t) => {
+  it('the main email code alone does not sign in while the account has a recovery email', async (t) => {
     const ctx = await boot(t);
     ctx.withRecovery();
     const res = await ctx.call('POST', '/users', { name: 'Priya', email: MAIN, publicKeyJwk: generateTestKeyPair().publicKeyJwk, emailProofToken: await seedEmailProof(MAIN) });
     assert.equal(res.json.keyRegistered, false);
     assert.equal(ctx.person().publicKeys.length, 1);
-    assert.equal(res.text.includes('recovery'), false);
+    assert.equal(res.text.includes('@'), false, 'says that there is one, never which');
   });
 
   it('at 5 devices asks which one goes, keeps the proof until then, and removes only that one', async (t) => {

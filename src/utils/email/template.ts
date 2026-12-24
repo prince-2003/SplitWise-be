@@ -283,7 +283,7 @@ const NOT_YOURS =
 
 const SECURITY_ALERT_COPY: Record<
   SecurityAlertEvent,
-  (account: string) => Pick<EmailContent, 'subject' | 'heading' | 'intro'>
+  (account: string) => Pick<EmailContent, 'subject' | 'heading' | 'intro' | 'advice'>
 > = {
   passkey_sign_in: (account) => ({
     subject: 'New sign-in to your Splitr account',
@@ -299,6 +299,12 @@ const SECURITY_ALERT_COPY: Record<
     subject: 'New sign-in to your Splitr account',
     heading: 'A device signed in',
     intro: `A device signed in to ${account} with a link or QR code made on one of its devices.`,
+  }),
+  email_code_sign_in: (account) => ({
+    subject: 'New sign-in to your Splitr account',
+    heading: 'A device signed in',
+    intro: `A device signed in to ${account} with a code sent to this inbox. Your other devices are still signed in.`,
+    advice: 'Then change the password of this inbox.',
   }),
   passkey_added: (account) => ({
     subject: 'A passkey was added to your Splitr account',

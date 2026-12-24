@@ -16,6 +16,7 @@ import {
 } from '@/services/nudges';
 import { getPublicVapidInfo } from '@/utils/webPush';
 import { persistIdempotency } from '@/controllers/helpers';
+import { deviceChoiceOf } from '@/middleware/validate';
 import { computeKid } from '@/utils/crypto';
 import { sendErrorResponse } from '@/utils/errors';
 import { Request, Response } from 'express';
@@ -24,11 +25,12 @@ export const createPersonHandler = async (req: Request, res: Response) => {
   try {
     if (req.body?.emailProofToken && req.body?.publicKeyJwk) {
       // The caller proved control of the inbox: create the account or bind this device to it.
-      const result = await signInWithEmailProof(req.body);
-      if (result.status === 'requires_device_approval') {
-        // Verified account that already has credentials: approve this device from one of them
-        // (POST /users/device-auth/request), or use a passkey / recovery code.
-        return res.status(201).json({ keyRegistered: false, requiresDeviceApproval: true });
+      const result = await signInWithEmailProof(req.body, deviceChoiceOf(req.body));
+      if (result.status === 'one_more_step') {
+        // `requiresDeviceApproval` is all that older apps know: it takes them to their approval screen.
+        return res
+          .status(201)
+          .json({ keyRegistered: false, requiresDeviceApproval: true, oneMoreStep: result.oneMoreStep });
       }
       const acceptedVersion = req.body?.acceptedTermsVersion;
       if (!result.created && typeof acceptedVersion === 'string' && acceptedVersion) {
@@ -44,6 +46,7 @@ export const createPersonHandler = async (req: Request, res: Response) => {
         emailVerified: true,
         created: result.created,
         replacedDevices: result.replacedDevices,
+        removedDevice: result.removedDevice,
         groups: result.groups,
       });
     }

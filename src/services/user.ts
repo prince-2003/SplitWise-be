@@ -8,9 +8,17 @@ import { Nudge } from '@/models/nudge';
 import { Settlement } from '@/models/settlement';
 import { Person, IPerson } from '@/models/user';
 import { cancelAccountLinks } from '@/services/deviceAuth/accountLinks';
-import { clearPendingApprovalsForPerson } from '@/services/deviceAuth/approvals';
+import { announceAccountAccess } from '@/services/accountAlerts';
+import {
+  clearPendingApprovalsForPerson,
+  completeTrustedDeviceRecovery,
+} from '@/services/deviceAuth/approvals';
 import { listAccountDevices } from '@/services/deviceAuth/devices';
-import { authorizeKeyAcrossAllGroups, emitAccountInvalidation } from '@/services/deviceAuth/shared';
+import {
+  assertDeviceChoice,
+  authorizeKeyAcrossAllGroups,
+  emitAccountInvalidation,
+} from '@/services/deviceAuth/shared';
 import {
   consumeEmailProof,
   invalidProofError,
@@ -26,6 +34,7 @@ import { runInTransaction } from '@/utils/db';
 import { newGroupInviteExpiry } from '@/utils/inviteExpiry';
 import { BadRequestError, ConflictError, NotFoundError } from '@/utils/errors';
 import {
+  DeviceLimitOptions,
   DeviceRevocationNotification,
   emitDeviceRevocationNotifications,
   parsePublicKeyJwk,
@@ -42,6 +51,7 @@ import {
 import type { Jwk } from '@/utils/crypto';
 import type { KeyEntry } from '@/utils/deviceKeys';
 import type { BalanceKeyOp } from '@/utils/deviceKeys';
+import type { OneMoreStep } from '@contract/index';
 
 /** A person as `.populate()` returns them: only the selected fields. */
 type PopulatedPerson = { _id: mongoose.Types.ObjectId; name?: string; email?: string; upiId?: string | null };
@@ -192,8 +202,10 @@ export type EmailProofSignInResult =
       groups: { groupId: string; groupSecret: string }[];
       created: boolean;
       replacedDevices: boolean;
+      /** Label of the device that made room for this one on a full account. */
+      removedDevice?: string;
     }
-  | { status: 'requires_device_approval' };
+  | { status: 'one_more_step'; oneMoreStep: OneMoreStep };
 
 const canonicalKidOf = (entry: KeyEntry | null | undefined): string | null => {
   const jwk = entry?.jwk || entry;
@@ -201,7 +213,8 @@ const canonicalKidOf = (entry: KeyEntry | null | undefined): string | null => {
 };
 
 type BindingPlan =
-  | { kind: 'approval' }
+  | { kind: 'one_more_step'; oneMoreStep: OneMoreStep }
+  | { kind: 'add_device'; personId: string }
   | { kind: 'already_bound'; personId: string }
   | {
       kind: 'rebind';
@@ -236,11 +249,25 @@ async function loadBindingPlan(
   }
   const passkeyCount = Array.isArray(person.passkeys) ? person.passkeys.length : 0;
   const hasRecoveryCodes = Array.isArray(person.recoveryCodes) && person.recoveryCodes.length > 0;
-  const hasAccountCredentials = personKeys.length > 0 || passkeyCount > 0 || hasRecoveryCodes;
-  if (person.emailVerifiedAt && hasAccountCredentials) {
-    // The verified owner already holds credentials: an inbox alone is not enough to add a device.
-    return { kind: 'approval' };
+  if (person.emailVerifiedAt) {
+    // The one rule: only something the owner still has after losing every device asks for a second step.
+    // A device, a passkey that lives on one device or a used-up code would lock out who lost it.
+    const backupCode = (person.recoveryCodes ?? []).some((c) => !c.usedAt);
+    const recoveryEmail = Boolean(person.recoveryEmail);
+    if (backupCode || recoveryEmail || person.passkeys?.some((p) => p.backedUp)) {
+      return {
+        kind: 'one_more_step',
+        oneMoreStep: {
+          passkey: passkeyCount > 0,
+          backupCode,
+          recoveryEmail,
+          otherDevice: personKeys.length > 0,
+        },
+      };
+    }
+    return { kind: 'add_device', personId };
   }
+  const hasAccountCredentials = personKeys.length > 0 || passkeyCount > 0 || hasRecoveryCodes;
 
   const balanceQuery = Balance.find({ person: personId }).select('publicKeys');
   if (session) balanceQuery.session(session);
@@ -272,7 +299,7 @@ async function loadBindingPlan(
     balanceOps,
     passkeyCount,
     hasRecoveryCodes,
-    untrustedRecoveryEmail: person.emailVerifiedAt ? null : (person.recoveryEmail ?? null),
+    untrustedRecoveryEmail: person.recoveryEmail ?? null,
     replaced: others.size > 0 || passkeyCount > 0 || hasRecoveryCodes,
   };
 }
@@ -297,7 +324,9 @@ const otherDevicesConflict = (plan: {
  * that inbox. Rules (see docs/EMAIL_VERIFICATION.md):
  *  - no account yet                       -> create it, verified, with this key;
  *  - this key is already an account key   -> just mark the email verified;
- *  - verified account with credentials    -> no change; use device approval / passkey / recovery;
+ *  - verified, with a synced passkey, an unused backup code or a recovery email
+ *                                         -> no change; `oneMoreStep` says what can finish the sign-in;
+ *  - verified without any of those        -> add this device, keep the others, tell the owner;
  *  - otherwise (placeholder, claim-only, or a legacy/squatted unverified account)
  *                                         -> the inbox owner wins: this key becomes the ONLY device,
  *    every other device key, passkey and recovery code is revoked and the UPI ID is cleared. If
@@ -305,7 +334,8 @@ const otherDevicesConflict = (plan: {
  *    the proof is not consumed so the retry can reuse it).
  */
 export const signInWithEmailProof = async (
-  input: EmailProofSignInInput
+  input: EmailProofSignInInput,
+  limit: DeviceLimitOptions = {}
 ): Promise<EmailProofSignInResult> => {
   const email = input.email.trim().toLowerCase();
   const name = input.name.trim();
@@ -324,14 +354,15 @@ export const signInWithEmailProof = async (
     personId: string,
     revocations: DeviceRevocationNotification[],
     created: boolean,
-    replacedDevices: boolean
+    replacedDevices: boolean,
+    added?: Awaited<ReturnType<typeof completeTrustedDeviceRecovery>>
   ): Promise<EmailProofSignInResult> => {
     if (revocations.length > 0) emitDeviceRevocationNotifications(personId, revocations);
     if (replacedDevices) {
       await clearPendingApprovalsForPerson(personId, { personId, kid });
       await cancelAccountLinks(personId);
     }
-    const { secrets } = await authorizeKeyAcrossAllGroups(personId, safeJwk, label);
+    const { secrets } = added ?? (await authorizeKeyAcrossAllGroups(personId, safeJwk, label));
     emitAccountInvalidation(personId, { personId, kid });
     const fresh = await Person.findById(personId).select('name email upiId').lean();
     userLogger.info('user.email_proof_sign_in', {
@@ -353,6 +384,7 @@ export const signInWithEmailProof = async (
       groups: secrets,
       created,
       replacedDevices,
+      removedDevice: added?.removedDevice,
     };
   };
 
@@ -388,14 +420,30 @@ export const signInWithEmailProof = async (
   // Read-only pre-check so the expected "approve instead" / 409 answers never open a transaction
   // (aborted transactions are reported as errors). The transaction re-plans on fresh data.
   const preview = await loadBindingPlan(email, kid);
-  if (preview.kind === 'approval') return { status: 'requires_device_approval' };
+  if (preview.kind === 'one_more_step') {
+    return { status: 'one_more_step', oneMoreStep: preview.oneMoreStep };
+  }
+  if (preview.kind === 'add_device') {
+    const { personId } = preview;
+    await assertDeviceChoice(personId, kid, limit);
+    const added = await completeTrustedDeviceRecovery(personId, safeJwk, label, [], limit, async (session) => {
+      if ((await loadBindingPlan(email, kid, session)).kind !== 'add_device') {
+        throw new ConflictError('This account was just changed. Please try again.');
+      }
+      await consumeEmailProof(input.emailProofToken, email, 'sign_in', session);
+    });
+    announceAccountAccess(personId, 'email_code_sign_in', kid);
+    return finish(personId, [], false, false, added);
+  }
   if (preview.kind === 'rebind' && preview.replaced && !input.replaceExistingDevices) {
     throw otherDevicesConflict(preview);
   }
 
   const outcome = await runInTransaction(async (session) => {
     const plan = await loadBindingPlan(email, kid, session);
-    if (plan.kind === 'approval') return plan;
+    if (plan.kind === 'one_more_step' || plan.kind === 'add_device') {
+      throw new ConflictError('This account was just changed. Please try again.');
+    }
     await consumeEmailProof(input.emailProofToken, email, 'sign_in', session);
     if (plan.kind === 'already_bound') {
       await Person.updateOne(
@@ -456,9 +504,6 @@ export const signInWithEmailProof = async (
     };
   });
 
-  if (outcome.kind === 'approval') {
-    return { status: 'requires_device_approval' };
-  }
   if (outcome.replaced) {
     userLogger.warn('user.email_proof_replaced_devices', {
       personId: outcome.personId,

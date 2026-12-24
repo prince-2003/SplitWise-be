@@ -362,9 +362,9 @@ describe('services/group & controllers/group', () => {
     });
     const scenarios: Array<{ name: string; person: any; code: string }> = [
       { name: 'never signed in', person: { publicKeys: [] }, code: 'CLAIM_REQUIRES_EMAIL_VERIFICATION' },
-      { name: 'account key', person: { publicKeys: [{ kid: 'k' }] }, code: 'CLAIM_REQUIRES_DEVICE_APPROVAL' },
-      { name: 'passkey', person: { passkeys: [{ id: 'p' }] }, code: 'CLAIM_REQUIRES_DEVICE_APPROVAL' },
-      { name: 'recovery codes', person: { recoveryCodes: ['x'] }, code: 'CLAIM_REQUIRES_DEVICE_APPROVAL' },
+      { name: 'account key', person: { publicKeys: [{ kid: 'k' }] }, code: 'CLAIM_REQUIRES_EMAIL_VERIFICATION' },
+      { name: 'passkey', person: { passkeys: [{ id: 'p' }] }, code: 'CLAIM_REQUIRES_EMAIL_VERIFICATION' },
+      { name: 'recovery codes', person: { recoveryCodes: ['x'] }, code: 'CLAIM_REQUIRES_EMAIL_VERIFICATION' },
     ];
     for (const sc of scenarios) {
       t.mock.method(Person, 'findById', () =>

@@ -79,6 +79,7 @@ export const deviceChoiceOf = (body: { canChooseDevice?: boolean; removeKid?: st
 });
 
 export const createUserSchema = z.object({
+  ...deviceChoiceShape,
   name: z.string().trim().min(1, 'Name is required.').max(80),
   email: z.string().trim().toLowerCase().email('Valid email is required.'),
   publicKeyJwk: ecPublicKeyJwkSchema.optional(),
@@ -172,6 +173,7 @@ export const addMemberSchema = z.object({
 });
 
 export const claimTokenSchema = z.object({
+  ...deviceChoiceShape,
   claimToken: z.string().trim().min(16, 'Invalid claimToken.'),
   deviceLabel: z.string().trim().max(80).optional(),
   publicKeyJwk: ecPublicKeyJwkSchema,

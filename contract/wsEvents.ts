@@ -21,6 +21,7 @@ export const SECURITY_ALERT_EVENTS = [
   'passkey_sign_in',
   'backup_code_sign_in',
   'link_sign_in',
+  'email_code_sign_in',
   'passkey_added',
   'backup_codes_created',
 ] as const;

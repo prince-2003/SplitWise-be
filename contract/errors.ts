@@ -17,6 +17,17 @@ export const DEVICE_LIMIT_REACHED_CODE = 'DEVICE_LIMIT_REACHED';
 /** `reason` sent to a device that was signed out to make room for a new one, not by someone's choice to revoke it. */
 export const DEVICE_LIMIT_REVOKE_REASON = 'max_devices_evicted';
 
+/**
+ * Sent with the refusal after a correct code from the main inbox when the account is protected: what it
+ * really has to finish signing in with. Never sent before that code, so it reveals nothing to a stranger.
+ */
+export interface OneMoreStep {
+  passkey: boolean;
+  backupCode: boolean;
+  recoveryEmail: boolean;
+  otherDevice: boolean;
+}
+
 /** 403 for account-wide actions attempted from a device that is not account-trusted. */
 export const TRUSTED_DEVICE_REQUIRED_MESSAGE =
   'Verify this device from an existing trusted device before managing account-wide access.';

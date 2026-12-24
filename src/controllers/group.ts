@@ -150,6 +150,7 @@ export const claimMemberTokenHandler = async (req: Request, res: Response) => {
       signer: signerOf(res),
       emailProofToken,
       replaceExistingDevices,
+      limit: deviceChoiceOf(req.body),
     });
     return res.status(200).json(result);
   } catch (error) {

@@ -519,20 +519,21 @@ describe('account creation and squatting', () => {
     }
   });
 
-  it('a verified account with devices is never taken over by an inbox alone: the new device must be approved', async (t) => {
+  it('an inbox alone can add a device to a verified account but never sign its devices out', async (t) => {
     const h = await boot(t);
     try {
       const owner = await signUp(h, 'Hal', 'hal@example.com');
-      const intruderKp = generateTestKeyPair();
+      const newKp = generateTestKeyPair();
       const proof = await proveEmail(h, 'hal@example.com');
       const r = await post(h.baseUrl, '/users', {
-        name: 'Hal', email: 'hal@example.com', publicKeyJwk: intruderKp.publicKeyJwk,
+        name: 'Hal', email: 'hal@example.com', publicKeyJwk: newKp.publicKeyJwk,
         emailProofToken: proof, replaceExistingDevices: true,
       });
       assert.equal(r.status, 201);
-      assert.deepEqual(r.json, { keyRegistered: false, requiresDeviceApproval: true });
+      assert.equal(r.json.keyRegistered, true);
+      assert.equal(r.json.replacedDevices, false);
       const p = h.db.collections.persons.find((x) => x._id === owner.personId);
-      assert.deepEqual(p.publicKeys.map((k: any) => k.kid), [owner.keyPair.kid]);
+      assert.deepEqual(p.publicKeys.map((k: any) => k.kid), [owner.keyPair.kid, newKp.kid]);
     } finally {
       await h.close();
     }
@@ -731,7 +732,7 @@ describe('owner recovery links', () => {
 });
 
 describe('claim links', () => {
-  it('a claim link alone proves nothing: a placeholder needs an email code, an existing account needs its own device', async (t) => {
+  it('a claim link alone proves nothing: a placeholder needs an email code (scenario 14), a protected account more than that', async (t) => {
     const h = await boot(t);
     try {
       const lea = await signUp(h, 'Lea', 'lea@example.com');
@@ -790,13 +791,14 @@ describe('claim links', () => {
       const reuse = await post(h.baseUrl, claimPath, { claimToken: maxToken, publicKeyJwk: maxKp.publicKeyJwk }, secret);
       assert.equal(reuse.status, 403);
 
-      // (c) existing account with credentials: a new device needs approval even with an inbox proof.
+      // (c) protected account: the inbox proof is not enough, and before it the answer is the same as in (b).
       assert.equal(g.json.group.members[2], kai.personId);
+      h.db.collections.persons.find((p) => p._id === kai.personId).recoveryEmail = 'kai.backup@example.org';
       const kaiToken = openSeat(h.db, groupId, kai.personId);
       const strangerKp = generateTestKeyPair();
       const kaiBare = await post(h.baseUrl, claimPath, { claimToken: kaiToken, publicKeyJwk: strangerKp.publicKeyJwk }, secret);
       assert.equal(kaiBare.status, 409);
-      assert.equal(kaiBare.json.code, 'CLAIM_REQUIRES_DEVICE_APPROVAL');
+      assert.equal(kaiBare.json.code, 'CLAIM_REQUIRES_EMAIL_VERIFICATION');
       assert.equal(kaiBare.json.maskedEmail, 'ka***@example.com');
       const kaiProof = await post(h.baseUrl, claimPath, {
         claimToken: kaiToken, publicKeyJwk: strangerKp.publicKeyJwk, emailProofToken: await proveEmail(h, 'kai@example.com'),

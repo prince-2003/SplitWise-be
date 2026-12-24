@@ -551,6 +551,7 @@ const SECURITY_ALERT_PUSH: Record<SecurityAlertEvent, (device: string) => [title
   passkey_sign_in: (device) => ['New device signed in', `A passkey was used to sign in on ${device}.`],
   backup_code_sign_in: (device) => ['New device signed in', `A backup code was used to sign in on ${device}.`],
   link_sign_in: (device) => ['New device signed in', `A sign-in link was used on ${device}.`],
+  email_code_sign_in: (device) => ['New device signed in', `An emailed code was used to sign in on ${device}.`],
   passkey_added: () => ['Passkey added', 'A passkey was added to your account.'],
   backup_codes_created: () => ['New backup codes', 'New backup codes were created for your account.'],
 };

@@ -13,7 +13,7 @@ import {
   newClaimTokenExpiry,
   newGroupInviteExpiry,
 } from "@/utils/inviteExpiry";
-import { capGroupKeys, parsePublicKeyJwk } from "@/utils/deviceKeys";
+import { capGroupKeys, DeviceLimitOptions, parsePublicKeyJwk } from "@/utils/deviceKeys";
 import {
   BadRequestError,
   ConflictError,
@@ -39,7 +39,6 @@ import {
   groupLogger,
   issueOneTimeClaimTokenWithExpiry,
   maskEmail,
-  personHasAccountCredentials,
 } from "./shared";
 import { signInWithEmailProof } from "@/services/user";
 import type { Jwk } from "@/utils/crypto";
@@ -490,7 +489,7 @@ const loadClaimSeat = async (groupId: string, claimToken: string) => {
     throw new ForbiddenError(CLAIM_TOKEN_EXPIRED_MESSAGE);
   }
   const person = await Person.findById(seat.person)
-    .select("name email publicKeys passkeys recoveryCodes")
+    .select("name email")
     .lean();
   if (!person || isDeletedAccountEmail(person.email)) {
     throw new ForbiddenError(INVALID_CLAIM_MESSAGE);
@@ -535,10 +534,10 @@ export type ClaimResult = {
  *  (b) an `emailProofToken` (purpose sign_in) for the invitee's email: same rules as
  *      POST /users + proof (signInWithEmailProof): a placeholder becomes a verified account with this
  *      key; an unverified account with other devices needs `replaceExistingDevices` (409 otherwise);
- *      a verified account with credentials needs device approval.
+ *      a verified account gets this device too, unless it is protected (then one more step).
  * Otherwise nothing is written and the client is told what to do next (409 with a `code`):
- *  - invitee already has an account            -> CLAIM_REQUIRES_DEVICE_APPROVAL (sign in, then retry signed);
- *  - invitee never signed in                    -> CLAIM_REQUIRES_EMAIL_VERIFICATION (email code, retry with proof);
+ *  - no proof yet, whoever it is for            -> CLAIM_REQUIRES_EMAIL_VERIFICATION (email code, retry with proof);
+ *  - the proof alone does not sign in           -> CLAIM_REQUIRES_DEVICE_APPROVAL (sign in, then retry signed);
  *  - signed by a different account              -> CLAIM_ACCOUNT_MISMATCH (switch account).
  * The token stays valid in those cases so the retry can use it.
  */
@@ -551,6 +550,7 @@ export const claimMemberToken = async (
     signer?: { personId: string; kid: string };
     emailProofToken?: string;
     replaceExistingDevices?: boolean;
+    limit?: DeviceLimitOptions;
   } = {}
 ): Promise<ClaimResult> => {
   const { safeJwk, kid } = parsePublicKeyJwk(publicKeyJwk);
@@ -620,11 +620,11 @@ export const claimMemberToken = async (
       deviceLabel: label,
       emailProofToken: opts.emailProofToken,
       replaceExistingDevices: opts.replaceExistingDevices,
-    });
-    if (result.status === "requires_device_approval") {
+    }, opts.limit);
+    if (result.status === "one_more_step") {
       throw new ConflictError(
-        `This invite is for an existing Splitr account (${maskedEmail}). Approve this device from one of its signed-in devices, then open the invite again.`,
-        { code: CLAIM_REQUIRES_DEVICE_APPROVAL, maskedEmail }
+        `This invite is for an existing Splitr account (${maskedEmail}). Sign in to it on this device, then open the invite again.`,
+        { code: CLAIM_REQUIRES_DEVICE_APPROVAL, maskedEmail, oneMoreStep: result.oneMoreStep }
       );
     }
     // The key is now an account key and was authorized in every group (this seat included).
@@ -644,12 +644,6 @@ export const claimMemberToken = async (
     };
   }
 
-  if (personHasAccountCredentials(person)) {
-    throw new ConflictError(
-      `This invite is for an existing Splitr account (${maskedEmail}). Sign in to it on this device, then open the invite again.`,
-      { code: CLAIM_REQUIRES_DEVICE_APPROVAL, maskedEmail }
-    );
-  }
   throw new ConflictError(
     `Confirm that ${maskedEmail} is your email to accept this invite.`,
     { code: CLAIM_REQUIRES_EMAIL_VERIFICATION, maskedEmail }
