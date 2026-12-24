@@ -666,9 +666,18 @@ export const clearExpenseDispute = async (
     groupId,
     expenseId,
     verifiedPersonId,
-    (expense) => {
+    async (expense, members, session) => {
       const existingDisputes = Array.isArray(expense.disputes) ? expense.disputes : [];
-      const others = existingDisputes.filter((d) => idOf(d.person) !== verifiedPersonId);
+      let others = existingDisputes.filter((d) => idOf(d.person) !== verifiedPersonId);
+      if (idOf(expense.created_by ?? expense.paid_by) === verifiedPersonId) {
+        // Nobody else can clear a flag whose raiser left or deleted their account.
+        const current = new Set(members.map(String));
+        const deleted = await findDeletedPersonIds(others.map((d) => d.person), session);
+        others = others.filter((d) => {
+          const raiser = idOf(d.person)!;
+          return current.has(raiser) && !deleted.has(raiser);
+        });
+      }
       if (others.length > 0 && others.length === existingDisputes.length) {
         throw new BadRequestError("Only the person who raised a flag can clear it.");
       }

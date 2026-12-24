@@ -14,6 +14,7 @@ import {
   updateExpenseInGroup,
   voidSettlement,
 } from '@/services/expenses';
+import { buildDeletedEmail } from '@/utils/accountConstants';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { newObjectId } from './helpers/testUtils';
 
@@ -169,6 +170,26 @@ describe('flags', () => {
     assert.equal(c.row(id).disputes.length, 2);
     await clearExpenseDispute(c.groupId, id, c.bob);
     assert.deepEqual(c.row(id).disputes.map((d: any) => String(d.person)), [c.carol]);
+  });
+
+  it('whoever added the expense can clear flags from people who left or deleted their account, only those', async (t) => {
+    const c = setup(t);
+    const id = await c.add(c.dan, c.dan, { [c.alice]: 10, [c.bob]: 10, [c.carol]: 10 });
+    for (const who of [c.alice, c.bob, c.carol]) await disputeExpense(c.groupId, id, who, 'No');
+    const flaggers = () => c.row(id).disputes.map((d: any) => String(d.person));
+
+    await assert.rejects(() => clearExpenseDispute(c.groupId, id, c.dan), /Only the person who raised/);
+
+    c.db.collections.groups[0].members = [c.dan, c.alice, c.bob];
+    c.db.collections.persons.find((p) => p._id === c.bob)!.email = buildDeletedEmail(c.bob);
+    // Clearing your own flag leaves the others alone, whoever raised them.
+    await clearExpenseDispute(c.groupId, id, c.alice);
+    assert.deepEqual(flaggers(), [c.bob, c.carol]);
+    await assert.rejects(() => clearExpenseDispute(c.groupId, id, c.alice), /Only the person who raised/);
+
+    c.row(id).disputes.push({ person: c.alice, createdAt: new Date() });
+    await clearExpenseDispute(c.groupId, id, c.dan);
+    assert.deepEqual(flaggers(), [c.alice]);
   });
 });
 
