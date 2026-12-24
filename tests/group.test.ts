@@ -37,6 +37,7 @@ import * as wsMod from '@/ws/deviceAuthWs';
 import { Group } from '@/models/group';
 import { Balance } from '@/models/balance';
 import { DeviceAuthRequest } from '@/models/deviceAuth';
+import { EmailVerification } from '@/models/emailVerification';
 import { Person } from '@/models/user';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { Settlement } from '@/models/settlement';
@@ -596,7 +597,10 @@ describe('services/group & controllers/group', () => {
     assert.ok(recRes.linkToken);
     assert.equal(updatedLinkFields.deviceLinkTrusted, false);
 
-    // Complete recovery link -> trustedForAccount: false, claimToken cleared
+    // Complete recovery link with the member's email proof -> trustedForAccount: false, claimToken cleared
+    t.mock.method(Balance, 'findOne', () => createQueryMock({ person: memberId, deviceLinkTrusted: false }));
+    t.mock.method(EmailVerification, 'exists', async () => ({ _id: newObjectId() }));
+    t.mock.method(EmailVerification, 'findOneAndUpdate', () => createQueryMock({ _id: newObjectId() }));
     const kpNew = generateTestKeyPair();
     const existing4 = Array.from({ length: 4 }, () => generateTestKeyPair()).map((k, idx) => ({
       kid: k.kid,
@@ -622,13 +626,14 @@ describe('services/group & controllers/group', () => {
       return {};
     });
 
-    const completedRec = await completeDeviceLink(groupId, recRes.linkToken, kpNew.publicKeyJwk, 'Recovered Phone');
+    const completedRec = await completeDeviceLink(groupId, recRes.linkToken, kpNew.publicKeyJwk, 'Recovered Phone', {}, 'proof');
     assert.equal(completedRec.personId, memberId);
     assert.equal(consumeUpdate.$set.claimToken, null);
     assert.equal(savedKeys.length, 5);
     assert.equal(savedKeys[4].trustedForAccount, false);
     assert.equal(savedKeys[4].kid, kpNew.kid);
 
+    t.mock.method(Balance, 'findOne', () => createQueryMock({ person: memberId, deviceLinkTrusted: true }));
     // 6th key in the group, trusted: the account still has room, so the group-only key gives way (not an
     // account device), trust propagates to Person.publicKeys, and the dropped key gets a revocation
     const groupOnly = savedKeys[4];
@@ -684,6 +689,7 @@ describe('services/group & controllers/group', () => {
     assert.equal(upgraded.trustedForAccount, true);
 
     // Expired/invalid token -> 403 in handler
+    t.mock.method(Balance, 'findOne', () => createQueryMock(null));
     t.mock.method(Balance, 'findOneAndUpdate', () => createQueryMock(null));
     const reqBad = createMockReq({
       params: { groupId },

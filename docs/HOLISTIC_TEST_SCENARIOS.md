@@ -46,7 +46,7 @@ Frontend tests (`../Splitr`): `npm test` (vitest) under `src/core/__tests__`, `s
    - Revoking an offline device (`DELETE /users/device-auth/devices/:kid`) delivers `device:revoked` on its next WS `auth_device` reconnect until `device:revoked_ack` completes it.
 
 4. **Scenario 4 — Trust Boundary Isolation (`trustedForAccount: false`) & Upgrade**
-   - Secondary-group claim and owner recovery (`POST /groups/:id/members/:personId/recover` -> `POST /groups/:id/devices/complete`) mark keys `trustedForAccount: false`.
+   - Secondary-group claim and owner recovery (`POST /groups/:id/members/:personId/recover` -> `POST /groups/:id/devices/complete` with the member's `group_recovery` email proof) mark keys `trustedForAccount: false`.
    - Untrusted keys work inside their authorized group, return `403` on `/users/me/groups` and `/users/device-auth/*`, and do not receive `device_auth:pending` over WS until upgraded via a trusted `account-link`.
 
 5. **Scenario 5 — Invite Secret Rotation, Unsettled Kick Block, Kick + Re-Add Recovery & Cross-Group Self-Rename**
@@ -74,7 +74,7 @@ Run this checklist with MongoDB `--replSet rs0` (`docker compose up` or local `m
    - Enter the code shown on Profile C and approve in Profile A -> Profile C automatically unlocks all of Alice's groups.
    - Open **Manage Account Devices** in Profile A and revoke Profile C. Verify Profile C receives `device:revoked`, clears its local auth state, and stops reconnecting.
 4. **Group-Only / Owner Recovery Isolation:**
-   - On a clean browser (Profile D), have Alice issue an Owner Recovery link for Bob (`Group Members -> Recover`). Open the recovery link in Profile D.
+   - On a clean browser (Profile D), have Alice issue an Owner Recovery link for Bob (`Group Members -> Recover`). Open the recovery link in Profile D and enter the code sent to Bob's email.
    - Verify Bob can view and add expenses in that group, while **Link Another Device** and **Account Approvals** are hidden and no `403` network polling occurs in DevTools.
 5. **Invite Link Rotation & Kick:**
    - In Profile A (Owner), open **Share Group** -> **Reset Invite Link**. Verify Profile B stays operational and Profile B's **Share Group** modal fetches the newly rotated link when opened.

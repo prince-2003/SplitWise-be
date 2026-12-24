@@ -128,7 +128,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
   - **Departure cleanup:** when a member leaves, is kicked or deleted, their pending settlements become `cancelled` and pending expenses that reference them become `rejected` (section 5).
   - **Kick / Leave (`DELETE /groups/:groupId/members/:personId`, `POST /groups/:groupId/leave`):** Only **settled** members (zero paise balance) can leave or be kicked; kicking rotates `groupSecret`, clears the member's `Balance.publicKeys[]`, and emits `group:kicked` over WS.
   - **Ownership Transfer (`PATCH /groups/:groupId/owner`):** Owner transfers ownership to another active member who has already claimed at least one device key. When an owner's **account is deleted**, ownership passes automatically to the longest-standing remaining member (earliest in `members`; `pickLongestStandingSuccessorOwner` in `src/services/user.ts`).
-  - **Owner Lost-Device Recovery (`POST /groups/:groupId/members/:personId/recover`):** Owner issues a 5-minute single-use `?link=` token for a member who lost group access (`trustedForAccount: false`).
+  - **Owner Lost-Device Recovery (`POST /groups/:groupId/members/:personId/recover`):** Owner issues a 5-minute single-use `?link=` token for a member who lost group access (`trustedForAccount: false`). Opening it needs a code sent to the member's own email, so the owner cannot use it (`docs/EMAIL_VERIFICATION.md` 3.5a).
 
 ### Feature: Recurring Flatmate Templates
 - **Why it was created:** Shared apartments repeatedly log the same monthly split (rent, Wi-Fi, utilities, maid/cook) with the same participant shares.

@@ -847,6 +847,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
             linkToken: cafeLink.json.linkToken,
             publicKeyJwk: cafeKp.publicKeyJwk,
             deviceLabel: 'Cafe Browser',
+            emailProofToken: await seedEmailProof('alice4@splitr.app', 'group_recovery'),
           }),
         })
       ).json() as any;
@@ -890,6 +891,7 @@ describe('Holistic Platform End-to-End Scenarios (Real Express + WS + Stateful I
           linkToken: recLink.json.linkToken,
           publicKeyJwk: bobRecoveredKp.publicKeyJwk,
           deviceLabel: 'Bob Recovered',
+          emailProofToken: await seedEmailProof('bob4@splitr.app', 'group_recovery'),
         }),
       });
       assert.equal(recComp.status, 200);

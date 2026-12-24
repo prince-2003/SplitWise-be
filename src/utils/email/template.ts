@@ -11,7 +11,7 @@
 
 import { SPLITR_LOGO_CID, SPLITR_LOGO_FILENAME, SPLITR_LOGO_PNG_BASE64 } from './logo';
 
-export type CodeEmailPurpose = 'sign_in' | 'verify_email' | 'recovery_add' | 'recovery_sign_in';
+export type CodeEmailPurpose = 'sign_in' | 'verify_email' | 'group_recovery' | 'recovery_add' | 'recovery_sign_in';
 
 /** An image shipped inside the message and referenced from the HTML as `cid:<cid>`. */
 export interface InlineImage {
@@ -193,6 +193,12 @@ const CODE_COPY: Record<
     heading: 'Confirm your email',
     intro: 'Enter this code in Splitr to confirm this is your email address.',
     advice: IGNORE_LINE,
+  }),
+  group_recovery: () => ({
+    heading: 'Restore your group access',
+    intro: 'Enter this code in Splitr to open your group again on a new device.',
+    advice:
+      "Don't share this code with anyone, not even the group owner. If you didn't ask for it, ignore this email.",
   }),
   recovery_add: (account) => ({
     heading: 'Confirm your recovery email',

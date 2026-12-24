@@ -109,7 +109,7 @@ async function signedFetch(
 }
 
 /** request + verify over HTTP; returns the emailProofToken. */
-async function proveEmail(h: Harness, email: string, purpose: 'sign_in' | 'verify_email' = 'sign_in') {
+async function proveEmail(h: Harness, email: string, purpose = 'sign_in') {
   await resetCoordinationAdapter(); // fresh send limits: these flows are not about rate limiting
   const req = await post(h.baseUrl, '/users/email-code/request', { email, purpose });
   assert.equal(req.status, 202, JSON.stringify(req.json));
@@ -622,6 +622,104 @@ describe('verified-email gating of invites', () => {
       // unlockInvitedGroups (service) reports the lock too.
       const res = await unlockInvitedGroups(personId, legacyKp.publicKeyJwk);
       assert.equal(res.lockedGroupCount, 0);
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+describe('owner recovery links', () => {
+  it("need a code from the member's own inbox, so the owner cannot use one to act as the member", async (t) => {
+    const h = await boot(t);
+    try {
+      const olga = await signUp(h, 'Olga', 'olga@example.com');
+      const kai = await signUp(h, 'Kai', 'kai@example.com');
+      const g = await signedFetch(h.baseUrl, 'POST', '/groups', olga, {
+        name: 'Flat', category: 'apartment',
+        members: [
+          { name: 'Olga', email: 'olga@example.com' },
+          { name: 'Kai', email: 'kai@example.com' },
+        ],
+      });
+      const groupId = g.json.group._id;
+      const secret = { 'x-group-secret': g.json.groupSecret };
+      const seat = () =>
+        h.db.collections.balances.find((b) => String(b.person) === kai.personId && String(b.group) === groupId);
+      const issue = async () => {
+        const res = await signedFetch(h.baseUrl, 'POST', `/groups/${groupId}/members/${kai.personId}/recover`, olga);
+        assert.equal(res.status, 200, JSON.stringify(res.json));
+        return res.json.linkToken as string;
+      };
+      const complete = (linkToken: string, kp: TestKeyPair, extra: object = {}) =>
+        post(h.baseUrl, `/groups/${groupId}/devices/complete`, { linkToken, publicKeyJwk: kp.publicKeyJwk, ...extra }, secret);
+
+      // The attack: the owner opens the link herself with her own key.
+      const link = await issue();
+      const kp = generateTestKeyPair();
+      const bare = await complete(link, kp, { canChooseDevice: true });
+      assert.equal(bare.status, 409, JSON.stringify(bare.json));
+      assert.equal(bare.json.code, 'LINK_REQUIRES_EMAIL_VERIFICATION');
+      assert.equal(bare.json.maskedEmail, 'ka***@example.com');
+      assert.equal(JSON.stringify(bare.json).includes('kai@example.com'), false);
+      const asKai = { personId: kai.personId, keyPair: kp };
+      assert.equal((await signedFetch(h.baseUrl, 'GET', `/groups/${groupId}/expenses`, asKai)).status, 403);
+
+      // Not her own inbox, not Kai's proof for another purpose; the link survives every refusal.
+      for (const proof of [
+        'x'.repeat(43),
+        await proveEmail(h, 'olga@example.com', 'group_recovery'),
+        await proveEmail(h, 'kai@example.com', 'sign_in'),
+        await proveEmail(h, 'kai@example.com', 'verify_email'),
+      ]) {
+        const refused = await complete(link, kp, { emailProofToken: proof });
+        assert.equal(refused.status, 400, JSON.stringify(refused.json));
+        assert.equal(refused.json.code, 'EMAIL_PROOF_INVALID');
+      }
+      assert.equal(seat().deviceLinkToken, link);
+      assert.equal(seat().publicKeys?.length ?? 0, 0);
+
+      // Kai's inbox gets the code and it opens this one group only.
+      const proof = await proveEmail(h, 'kai@example.com', 'group_recovery');
+      assert.deepEqual(h.sent.at(-1)!.to, 'kai@example.com');
+      const signIn = await post(h.baseUrl, '/users', {
+        name: 'Kai', email: 'kai@example.com', publicKeyJwk: kp.publicKeyJwk, emailProofToken: proof,
+      });
+      assert.equal(signIn.json.code, 'EMAIL_PROOF_INVALID', 'a recovery code is not a sign-in code');
+      const done = await complete(link, kp, { emailProofToken: proof });
+      assert.equal(done.status, 200, JSON.stringify(done.json));
+      assert.equal(done.json.trustedForAccount, false);
+      assert.equal((await signedFetch(h.baseUrl, 'GET', `/groups/${groupId}/expenses`, asKai)).status, 200);
+      assert.equal((await signedFetch(h.baseUrl, 'GET', '/users/me/groups', asKai)).status, 403);
+
+      // Link and proof both work once.
+      assert.equal((await complete(link, kp, { emailProofToken: proof })).status, 403);
+      const second = await issue();
+      const replay = await complete(second, generateTestKeyPair(), { emailProofToken: proof });
+      assert.equal(replay.json.code, 'EMAIL_PROOF_INVALID');
+      assert.equal(seat().deviceLinkToken, second);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a link made by the member still opens without a code, also from a group-only device', async (t) => {
+    const h = await boot(t);
+    try {
+      const kai = await signUp(h, 'Kai', 'kai@example.com');
+      const g = await signedFetch(h.baseUrl, 'POST', '/groups', kai, {
+        name: 'Flat', category: 'apartment', members: [{ name: 'Kai', email: 'kai@example.com' }],
+      });
+      const groupId = g.json.group._id;
+      const groupOnly = generateTestKeyPair();
+      h.db.collections.balances.find((b) => String(b.group) === groupId).publicKeys.push(balanceKey(groupOnly, false));
+      for (const [keyPair, trusted] of [[kai.keyPair, true], [groupOnly, false]] as const) {
+        const link = await signedFetch(h.baseUrl, 'POST', `/groups/${groupId}/devices/link`, { ...kai, keyPair });
+        const done = await post(h.baseUrl, `/groups/${groupId}/devices/complete`, {
+          linkToken: link.json.linkToken, publicKeyJwk: generateTestKeyPair().publicKeyJwk,
+        }, { 'x-group-secret': g.json.groupSecret });
+        assert.equal(done.status, 200, JSON.stringify(done.json));
+        assert.equal(done.json.trustedForAccount, trusted);
+      }
     } finally {
       await h.close();
     }

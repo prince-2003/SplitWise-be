@@ -6,6 +6,11 @@ import { computeKid, generateToken } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
 import { assertDeviceChoice } from "@/services/deviceAuth/shared";
 import {
+  consumeEmailProof,
+  invalidProofError,
+  isEmailProofValid,
+} from "@/services/emailVerification";
+import {
   capGroupKeys,
   DeviceLimitOptions,
   DeviceRevocationNotification,
@@ -16,7 +21,7 @@ import {
   upsertPersonPublicKey,
 } from "@/utils/deviceKeys";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
-import { BadRequestError, ForbiddenError, NotFoundError } from "@/utils/errors";
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "@/utils/errors";
 import { serializeError } from "@/utils/logger";
 import { sendPushToPerson } from "@/utils/webPush";
 import {
@@ -24,7 +29,7 @@ import {
   notifyQueryInvalidation,
   QueryInvalidationActor,
 } from "@/ws/deviceAuthWs";
-import { groupLogger } from "./shared";
+import { groupLogger, maskEmail } from "./shared";
 import { UNTRUSTED_REVOKE_TRUSTED_MESSAGE } from '@contract/index';
 import type { Jwk } from "@/utils/crypto";
 import type { KeyEntry } from "@/utils/deviceKeys";
@@ -80,13 +85,24 @@ export const createDeviceLinkToken = async (
   return { linkToken, expiresAt };
 };
 
-/** Consumes a deviceLinkToken and registers the new device's ECDSA public key (deduplicated). */
+export const LINK_REQUIRES_EMAIL_VERIFICATION = "LINK_REQUIRES_EMAIL_VERIFICATION";
+
+/** Members always make a link with a signed request, so theirs carries a kid; the owner's never does. */
+const isOwnerIssuedLink = (link: { deviceLinkTrusted?: boolean; deviceLinkKid?: string | null }) =>
+  !link.deviceLinkTrusted && !link.deviceLinkKid;
+
+/**
+ * Consumes a deviceLinkToken and registers the new device's ECDSA public key (deduplicated).
+ * The owner sees the token of a recovery link, so such a link also needs an `emailProofToken`
+ * (purpose group_recovery) for the member's own inbox. A missing or wrong one does not use up the link.
+ */
 export const completeDeviceLink = async (
   groupId: string,
   linkToken: string,
   publicKeyJwk: Jwk,
   deviceLabel?: string,
-  choice: DeviceLimitOptions = {}
+  choice: DeviceLimitOptions = {},
+  emailProofToken?: string
 ): Promise<{
   personId: string;
   person: { _id: string; name: string; email: string };
@@ -102,17 +118,28 @@ export const completeDeviceLink = async (
     deviceLinkExpiresAt: { $gt: new Date() },
   });
 
-  if (choice.mustChoose) {
-    const link = await Balance.findOne(usableLink())
-      .select("person deviceLinkTrusted deviceLinkKid")
-      .lean();
-    // Other links only reach this group and never push out an account device.
-    if (link?.deviceLinkTrusted) {
-      await assertDeviceChoice(String(link.person), kid, {
-        ...choice,
-        keepKid: link.deviceLinkKid ?? undefined,
-      });
+  const link = await Balance.findOne(usableLink())
+    .select("person deviceLinkTrusted deviceLinkKid")
+    .lean();
+  if (link && isOwnerIssuedLink(link)) {
+    const email = (await Person.findById(link.person).select("email").lean())?.email ?? "";
+    if (!emailProofToken) {
+      // Older apps show this message as it is; newer ones ask for the code.
+      throw new ConflictError(
+        "This link now needs a code sent to the member's email. Reload Splitr to update it, then open the link again.",
+        { code: LINK_REQUIRES_EMAIL_VERIFICATION, maskedEmail: maskEmail(email) }
+      );
     }
+    if (!(await isEmailProofValid(emailProofToken, email, "group_recovery"))) {
+      throw invalidProofError();
+    }
+  }
+  // Other links only reach this group and never push out an account device.
+  if (choice.mustChoose && link?.deviceLinkTrusted) {
+    await assertDeviceChoice(String(link.person), kid, {
+      ...choice,
+      keepKid: link.deviceLinkKid ?? undefined,
+    });
   }
 
   const { personIdStr, personDoc, trustedForAccount, notifications, removedDevice } =
@@ -138,6 +165,9 @@ export const completeDeviceLink = async (
       const trusted = Boolean(balance.deviceLinkTrusted);
       const pDoc = balance.person;
       const pIdStr = pDoc._id.toString();
+      if (isOwnerIssuedLink(balance)) {
+        await consumeEmailProof(emailProofToken, pDoc.email, "group_recovery", session);
+      }
 
       // The account list first: it decides who is removed, and this group's list follows it.
       const account = trusted

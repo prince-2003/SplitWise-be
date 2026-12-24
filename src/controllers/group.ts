@@ -219,13 +219,14 @@ export const createDeviceLinkHandler = async (req: Request, res: Response) => {
 export const completeDeviceLinkHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
-    const { linkToken, publicKeyJwk, deviceLabel } = req.body;
+    const { linkToken, publicKeyJwk, deviceLabel, emailProofToken } = req.body;
     const result = await completeDeviceLink(
       groupId,
       linkToken,
       publicKeyJwk,
       deviceLabel,
-      deviceChoiceOf(req.body)
+      deviceChoiceOf(req.body),
+      emailProofToken
     );
     return res.status(200).json(result);
   } catch (error) {

@@ -12,7 +12,7 @@ import {
  */
 export async function seedEmailProof(
   email: string,
-  purpose: 'sign_in' | 'verify_email' = 'sign_in'
+  purpose: 'sign_in' | 'verify_email' | 'group_recovery' = 'sign_in'
 ): Promise<string> {
   const token = randomBytes(32).toString('base64url');
   const expiresAt = new Date(Date.now() + EMAIL_PROOF_TTL_MS);

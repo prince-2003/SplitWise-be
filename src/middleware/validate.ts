@@ -93,7 +93,7 @@ export const createUserSchema = z.object({
   replaceExistingDevices: z.boolean().optional(),
 });
 
-const emailCodePurposeSchema = z.enum(['sign_in', 'verify_email']).default('sign_in');
+const emailCodePurposeSchema = z.enum(['sign_in', 'verify_email', 'group_recovery']).default('sign_in');
 
 export const emailCodeRequestSchema = z.object({
   email: z.string().trim().toLowerCase().email('Valid email is required.').max(254),
@@ -303,6 +303,8 @@ export const completeDeviceLinkSchema = z.object({
   linkToken: z.string().trim().min(16, 'Invalid linkToken.'),
   deviceLabel: z.string().trim().max(80).optional(),
   publicKeyJwk: ecPublicKeyJwkSchema,
+  /** Proof of the member's inbox (purpose group_recovery); only for links the group owner made. */
+  emailProofToken: emailProofTokenSchema.optional(),
 });
 
 export const deviceAuthRequestSchema = z.object({

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
 import type { z } from 'zod';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
+import { seedEmailProof } from './helpers/emailProof';
 import { createMockReq, createMockRes, generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
 import { respondToDeviceApprovalHandler } from '@/controllers/deviceAuth';
 import { authenticateAccountDevice, authenticateGroupDevice } from '@/middleware/auth/deviceSignature';
@@ -462,7 +463,10 @@ describe('group lists follow the account list', () => {
     const link = async () => {
       const { linkToken } = await createDeviceLinkToken(ctx.groupId, ctx.personId, false);
       const kp = generateTestKeyPair();
-      const res = await completeDeviceLink(ctx.groupId, linkToken, kp.publicKeyJwk as any, 'Recovered');
+      const res = await completeDeviceLink(
+        ctx.groupId, linkToken, kp.publicKeyJwk as any, 'Recovered', {},
+        await seedEmailProof(ctx.person().email, 'group_recovery')
+      );
       assert.equal(res.removedDevice, undefined);
       return kp.kid;
     };

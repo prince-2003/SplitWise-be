@@ -38,7 +38,7 @@ up, a code sent to that second inbox adds a device, without one from the main in
 | Lifetime | 10 min (`codeExpiresAt`), TTL index on `expiresAt` purges docs | |
 | Attempts | Max 5 per code. The attempt is reserved atomically (`$inc` with `attempts < 5` in the filter) **before** comparing, so parallel guesses can't exceed 5. The 5th wrong guess kills the code. | |
 | Daily guess cap | 30 guesses per address per 24 h, counted only for guesses against a **live** code | Bounds online guessing across many codes (<= 30 / 10^6 per day per address). Calls for an address with no live code are not counted, so anyone can't burn the owner's budget for free. |
-| Purposes | `sign_in` (create account / bind a device), `verify_email` (existing signed-in account), `recovery_add` and `recovery_sign_in` (3.8, own endpoints) | A proof is only accepted for the purpose it was issued for. The two recovery purposes are also bound to one account and one address. |
+| Purposes | `sign_in` (create account / bind a device), `verify_email` (existing signed-in account), `group_recovery` (open an owner recovery link, 3.5a), `recovery_add` and `recovery_sign_in` (3.8, own endpoints) | A proof is only accepted for the purpose it was issued for. The two recovery purposes are also bound to one account and one address. |
 
 ### 2.2 Send rate limits (coordination adapter = Redis in prod, in-memory otherwise)
 
@@ -208,6 +208,21 @@ group + invitee per hour -> `429 INVITE_REISSUE_RATE_LIMITED` with `retryAfterSe
 * Unsigned, anything else -> **409 `EMAIL_IN_USE`** ("sign in on this device first, then join"). This now
   includes a guest device re-using its guest email for a second group.
 
+### 3.5a Owner recovery links
+
+`POST /groups/:groupId/members/:personId/recover` gives the group owner a 5-minute link for a member who
+lost their devices. The owner sees that link, so it proves nothing about who opens it.
+`POST /groups/:groupId/devices/complete` therefore needs an `emailProofToken` (purpose `group_recovery`)
+for the **member's stored email**:
+
+* No proof -> `409 { code: "LINK_REQUIRES_EMAIL_VERIFICATION", maskedEmail }`. Wrong inbox, wrong purpose,
+  expired or used proof -> `400 EMAIL_PROOF_INVALID`. Neither uses up the link.
+* With the proof -> a group-only key (`trustedForAccount: false`). Link and proof are used up in the same transaction.
+* `group_recovery` codes do nothing else: they cannot sign in or verify an account, and sign-in codes do not
+  open a recovery link.
+* Links a member makes for their own device (`POST /devices/link`) need no code. The server tells them apart
+  by `Balance.deviceLinkKid`: the signing device for a member's own link, `null` for an owner's.
+
 ### 3.6 Signing out / switching accounts on a device
 
 `DELETE /users/device-auth/devices/:kid` (signed, trusted account device, idempotent via `x-nonce`)
@@ -256,6 +271,7 @@ back up several accounts.
 | **Squatter, new** (types someone's email on `POST /users`) | No proof -> nothing bound, nothing created. |
 | **Squatter, legacy** (account created before this change by someone else's device) | Can't verify (no inbox) -> no new email invites unlock for them. The inbox owner proves the email, confirms "sign out other devices", and gets the account; squatter's keys, passkeys, recovery codes are revoked and the squatter-set UPI ID is cleared. |
 | **Claim-link hijack** (member re-issues/claims an invitee's link) | Any member can re-issue, but the link alone claims nothing: it needs the invitee's own verified signed-in device or a code from the invitee's inbox. |
+| **Owner opens a member's recovery link** to act as them (e.g. confirm a settlement that clears the owner's debt) | Refused without a code from the member's inbox. The email says not to share it with the group owner. |
 | **Approval-push phishing** (attacker requests sign-in with a crafted device label) | Push text is fixed; the label is letters-only (no digits/URLs), so it cannot carry a code or link; the code is only shown on the requesting device and must be typed on the approver. At most 3 pushes / 10 min per account. |
 | **Genuine user, new device** | Approval first (push + WS to trusted devices); passkey / recovery code as before. Email code as fallback: verified account -> still `requiresDeviceApproval`; unverified legacy account -> 409 warns that other devices exist; they can approve from an old device instead, or consent to replace them. |
 | **Genuine user without the inbox** (lost access to email) | Keeps everything; can still add devices via approval / passkey / recovery codes; can't verify, so email invites (claim links and `unlock-invited`) stay locked. They can still join via an invite **link** signed from their device. |
@@ -272,7 +288,7 @@ Error bodies are `{ message, ...details }`; `details.code` is a stable string to
 "Signed" = the usual `x-person-id` / `x-nonce` / `x-timestamp` / `x-signature` (+ optional `x-key-id`) device signature.
 
 ### `POST /users/email-code/request` (unsigned)
-Request `{ "email": string, "purpose"?: "sign_in" | "verify_email" }` (default `sign_in`).
+Request `{ "email": string, "purpose"?: "sign_in" | "verify_email" | "group_recovery" }` (default `sign_in`).
 * `202 { "sent": true, "expiresInSeconds": 600, "resendAfterSeconds": 60 }` for every valid address.
 * `429 { code: "EMAIL_CODE_COOLDOWN" | "EMAIL_CODE_RATE_LIMITED", retryAfterSeconds }` + `Retry-After`.
 * `503 { code: "EMAIL_UNAVAILABLE" }` (not configured) or `{ code: "EMAIL_SEND_FAILED" }` (Gmail error; retry later).
@@ -412,8 +428,9 @@ supports it.** Recommended: ship a frontend that feature-detects (`POST /users/e
 * The approval push's device label is chosen by the requester. It is reduced to letters, but words
   remain possible ("on Splitr Support"); the fixed sentence around it and the code-on-the-new-device
   rule limit the damage. No location is stored or shown.
-* Owner recovery links (`POST /groups/:id/members/:personId/recover` -> `/devices/complete`) still give a
-  group-only key for that one group, by design (owner-vouched, no account access).
+* A member who also lost their inbox cannot use an owner recovery link (3.5a). They need a passkey, backup
+  code or recovery email.
+* Group-only keys bound through owner recovery links before 3.5a existed stay valid until revoked.
 * Unsigned joins whose key is already an account key still get account trust (legacy clients that do
   not sign joins). Signing proves the same thing; this path can be removed once clients sign.
 * `POST /groups/:id/join` returning 409 `EMAIL_IN_USE` reveals to a holder of that group's invite link

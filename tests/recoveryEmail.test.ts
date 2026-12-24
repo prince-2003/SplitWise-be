@@ -432,6 +432,7 @@ describe('emails share one safe layout', () => {
   const all = [
     renderCodeEmail('123456', 'sign_in'),
     renderCodeEmail('123456', 'verify_email'),
+    renderCodeEmail('123456', 'group_recovery'),
     renderCodeEmail('123456', 'recovery_add', account),
     renderCodeEmail('123456', 'recovery_sign_in', account),
     ...(['main', 'recovery'] as const).flatMap((to) => [
