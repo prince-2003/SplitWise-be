@@ -62,7 +62,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 ### Feature: Credential Hashing & Secret Hygiene
 - Group claim/invite/link tokens, poll tokens and account-link tokens are stored only as `sha256Hex` hashes.
 - **Recovery codes** are hashed with HMAC-SHA256 keyed by `RECOVERY_CODE_PEPPER` (`h2:` prefix, `src/services/recoveryCodes.ts`); a database leak alone cannot be brute-forced. The pepper (>= 32 chars) is mandatory in production and must stay stable (rotating it invalidates outstanding codes). Dev/test fall back to an insecure fixed pepper with a warning.
-- Real client IPs for HTTP and WS rate limits come from `TRUST_PROXY_HOPS` (0..10, default 1), applied identically by Express (`req.ip`) and `extractWsClientIp`.
+- Real client IPs for HTTP and WS rate limits come from `TRUST_PROXY_HOPS` (0..10, default 1), applied identically by Express (`req.ip`) and `extractWsClientIp`. On Render (`RENDER` set by the platform) both use `CF-Connecting-IP` instead when it is a valid address (`platformClientIp`), because the proxy addresses in `X-Forwarded-For` change between requests; the header is ignored everywhere else.
 
 ### Feature: Bounded Device Keys & Automatic Eviction (`MAX_DEVICES = 5`)
 - **Why it was created:** Without a per-member device cap, stale public keys accumulate indefinitely on `Balance` and `Person` documents and old browsers never learn they were replaced.

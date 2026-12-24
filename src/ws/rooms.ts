@@ -1,6 +1,6 @@
 import http from "http";
 import { WebSocket } from "ws";
-import { getTrustProxyHops } from "@/utils/env";
+import { getTrustProxyHops, platformClientIp } from "@/utils/env";
 
 export type AuthedSocket = WebSocket & {
   connectionId?: string;
@@ -112,11 +112,14 @@ function parseXffRightToLeft(header: string): string[] {
  * addresses = [socket peer, ...XFF right-to-left]; the result is addresses[hops], clamped to
  * the furthest available entry. hops = 0 ignores X-Forwarded-For entirely. Addresses are
  * returned verbatim (no ::ffff: stripping), matching how Express reports req.ip.
+ * On Render the platform's own client address wins, as it does for req.ip (see app.ts).
  */
 export function extractWsClientIp(
   req: http.IncomingMessage,
   hops: number = getTrustProxyHops()
 ): string {
+  const platformIp = platformClientIp(req.headers);
+  if (platformIp) return platformIp;
   const socketAddr = req.socket?.remoteAddress;
   const trusted = Number.isInteger(hops) && hops > 0 ? hops : 0;
   if (trusted === 0) return socketAddr || "unknown";

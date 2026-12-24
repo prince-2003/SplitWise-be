@@ -1,3 +1,6 @@
+import type { IncomingHttpHeaders } from "http";
+import { isIP } from "net";
+
 /**
  * Parses and normalizes comma-separated origins from `process.env.CORS_ORIGINS`.
  * Evaluated dynamically so environment updates take effect without hardcoded fallbacks.
@@ -20,6 +23,17 @@ export function getTrustProxyHops(): number {
   if (raw === "") return 1;
   const n = Number(raw);
   return Number.isInteger(n) && n >= 0 && n <= 10 ? n : 1;
+}
+
+/**
+ * The client address reported by the platform, for HTTP and WebSockets alike; undefined means
+ * "use the proxy hops". Render puts Cloudflare in front of every service and its proxy addresses
+ * change between requests, so a hop count cannot find the client there, while Cloudflare sets
+ * CF-Connecting-IP itself. Anywhere else the caller could have written that header, so it is ignored.
+ */
+export function platformClientIp(headers: IncomingHttpHeaders): string | undefined {
+  const ip = process.env.RENDER ? headers["cf-connecting-ip"] : undefined;
+  return typeof ip === "string" && isIP(ip) ? ip : undefined;
 }
 
 /** Checks whether a browser `Origin` header is permitted by `CORS_ORIGINS`. */

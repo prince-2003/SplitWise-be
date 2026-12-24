@@ -234,7 +234,7 @@ function collectWarnings(env: ParsedEnv): string[] {
     );
   }
   if (isProd && env.TRUST_PROXY_HOPS === undefined) {
-    warnings.push("TRUST_PROXY_HOPS is unset; defaulting to 1 (one reverse proxy in front of the app)");
+    warnings.push("TRUST_PROXY_HOPS is unset; defaulting to 1 (one reverse proxy in front of the app). On Render the client address comes from CF-Connecting-IP instead");
   }
   if (env.SENTRY_DSN && !/^https:\/\//.test(env.SENTRY_DSN)) {
     warnings.push("SENTRY_DSN should be an https:// URL: error reporting may not work");

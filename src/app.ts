@@ -8,7 +8,7 @@ import groupRouter from "@routers/group";
 import passkeyRouter from "@routers/passkey";
 import recoveryCodesRouter from "@routers/recoveryCodes";
 import userRouter from "@routers/user";
-import { getTrustProxyHops, isOriginAllowed } from "@/utils/env";
+import { getTrustProxyHops, isOriginAllowed, platformClientIp } from "@/utils/env";
 import { logger, serializeError } from "@/utils/logger";
 import { createCoordinationRateLimitStore } from "@/utils/rateLimitStore";
 import { errorHandlerMiddleware, requestContextMiddleware } from "@/middleware/requestContext";
@@ -56,6 +56,13 @@ export function createApp(): Express {
 
   // Trust reverse proxy (Nginx / Render / Vercel) for accurate rate-limit IP detection
   app.set("trust proxy", getTrustProxyHops());
+
+  // Before anything reads req.ip (rate limits, sign-in limits, logs)
+  app.use((req, _res, next) => {
+    const ip = platformClientIp(req.headers);
+    if (ip) Object.defineProperty(req, "ip", { value: ip });
+    next();
+  });
 
   app.use(helmet());
 

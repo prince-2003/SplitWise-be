@@ -78,7 +78,8 @@ values), when something is missing or malformed.
   `REDIS_URL` (unless `ALLOW_SINGLE_INSTANCE=true` is set deliberately), and either both
   `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY` or neither (unset = push disabled, logged as a warning).
 - **`TRUST_PROXY_HOPS`** (0..10, default 1): `0` = directly exposed, `1` = one reverse proxy
-  (nginx, Render), `2` = CDN + load balancer. It decides which client IP rate limits use.
+  (nginx), `2` = CDN + load balancer. It decides which client IP rate limits use. On Render it is
+  only the fallback: the client address comes from `CF-Connecting-IP`, trusted only when `RENDER` is set.
 
 **Health probes:** `GET /livez` (process up, no DB; use for liveness), `GET /readyz`
 (Mongo connected + ping; use for readiness/load balancers), `GET /health` (legacy, unchanged).
@@ -106,7 +107,7 @@ Set these before `NODE_ENV=production` (startup aborts with the offending variab
 - [ ] `RECOVERY_CODE_PEPPER` (>= 32 random chars, e.g. `openssl rand -base64 48`). Keep it stable: rotating it invalidates every outstanding recovery code.
 - [ ] `WEBAUTHN_RP_ID` (registrable domain) and `WEBAUTHN_ORIGINS` (exact https origin(s) of the frontend).
 - [ ] `REDIS_URL` for shared nonces/rate limits/WS fan-out, or `ALLOW_SINGLE_INSTANCE=true` to deliberately run a single instance without it.
-- [ ] `TRUST_PROXY_HOPS` matching your real proxy chain (default 1; 0 if directly exposed, 2 for CDN + LB).
+- [ ] `TRUST_PROXY_HOPS` matching your real proxy chain (default 1; 0 if directly exposed, 2 for CDN + LB). Not needed on Render.
 - [ ] `CLAIM_TOKEN_TTL_DAYS` (default 14) and `GROUP_INVITE_TTL_DAYS` (default 30), if the defaults do not suit.
 - [ ] Optional push: both `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` (or neither).
 - [ ] Deploy the backend before, or together with, the frontend: the client depends on newer endpoints and on the shared contract (`npm run contract:check`).
