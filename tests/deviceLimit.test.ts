@@ -568,6 +568,13 @@ describe('a removed device is told why', () => {
     await revokeAccountDevice(ctx.personId, ctx.devices[3].kid);
     const manual = await signed(ctx.devices[3], ctx.personId);
     assert.equal(manual.res.body.reason, 'account_device_revoked');
+
+    // Without a reason a client treats the key as lost, not removed: so every removal has one, for a year.
+    const record = ctx.revocations().find((r) => r.kid === ctx.devices[3].kid)!;
+    assert.ok(new Date(record.expiresAt).getTime() > Date.now() + 360 * 24 * 60 * 60 * 1000);
+    delete record.reason;
+    assert.equal((await signed(ctx.devices[3], ctx.personId)).res.body.reason, 'revoked');
+    assert.equal((await signed(generateTestKeyPair(), ctx.personId)).res.body.reason, undefined);
   });
 
   it('gives no reason to a device that is registered again', async (t) => {

@@ -14,9 +14,8 @@ const deviceKeyLogger = logger.child({ component: 'deviceKeys' });
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** How stale `lastUsedAt` may get, so a device in constant use never looks like the one to remove. */
 const LAST_USED_STEP_MS = 60 * 60 * 1000;
-const REVOCATION_TTL_MS = 30 * DAY_MS;
-/** Longer: a device removed by the limit keeps its unsynced changes, so it must still learn why after months offline. */
-const LIMIT_REVOCATION_TTL_MS = 365 * DAY_MS;
+/** Long: a removed device must still learn that it was removed (and is not just missing its key) after months offline. */
+const REVOCATION_TTL_MS = 365 * DAY_MS;
 
 export const MAX_DEVICES = 5;
 
@@ -447,7 +446,7 @@ export async function findRevocationReason(
     .sort({ createdAt: -1 })
     .select('reason')
     .lean();
-  return revocation?.reason;
+  return revocation ? (revocation.reason ?? 'revoked') : undefined;
 }
 
 /**
@@ -527,10 +526,7 @@ export async function recordDeviceRevocations(
         reason: target.reason,
         publicKeyJwk: revJwk,
         status: 'pending' as const,
-        expiresAt: new Date(
-          Date.now() +
-            (target.reason === DEVICE_LIMIT_REVOKE_REASON ? LIMIT_REVOCATION_TTL_MS : REVOCATION_TTL_MS)
-        ),
+        expiresAt: new Date(Date.now() + REVOCATION_TTL_MS),
       };
       const [revDoc] = await DeviceAuthRequest.create(
         [revData],
