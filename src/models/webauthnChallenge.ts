@@ -2,7 +2,7 @@ import mongoose, { Schema, model, Document, Types } from 'mongoose';
 
 export const WEBAUTHN_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
-export type WebAuthnChallengePurpose = 'register' | 'login';
+export type WebAuthnChallengePurpose = 'register' | 'login' | 'confirm';
 
 export interface IWebAuthnChallenge extends Document {
   challengeId: string;
@@ -27,7 +27,7 @@ const webauthnChallengeSchema = new Schema<IWebAuthnChallenge>(
     },
     purpose: {
       type: String,
-      enum: ['register', 'login'],
+      enum: ['register', 'login', 'confirm'],
       required: true,
     },
     person: {

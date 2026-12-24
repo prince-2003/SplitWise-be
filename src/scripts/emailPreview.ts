@@ -25,7 +25,7 @@ if (!outArg) {
 const account = 'a•••a@example.com';
 const recovery = 'r•••i@example.com';
 const emails: [title: string, email: RenderedEmail][] = (
-  ['sign_in', 'verify_email', 'group_recovery', 'recovery_add', 'recovery_sign_in', 'change_recovery', 'delete_account'] as CodeEmailPurpose[]
+  ['sign_in', 'verify_email', 'group_recovery', 'recovery_add', 'recovery_sign_in', 'change_recovery', 'delete_account', 'add_passkey', 'new_backup_codes'] as CodeEmailPurpose[]
 ).map((purpose) => [`Code: ${purpose}`, renderCodeEmail('123456', purpose, account)]);
 for (const to of ['main', 'recovery'] as const) {
   const base = { to, account, recovery };

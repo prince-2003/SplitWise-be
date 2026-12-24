@@ -12,7 +12,10 @@ import {
   verifyPasskeyRegistration,
 } from './passkey/registration';
 import {
+  createPasskeyConfirmOptions,
   createPasskeyLoginOptions,
+  type PasskeyProof,
+  verifyPasskeyConfirm,
   verifyPasskeyLogin,
 } from './passkey/authentication';
 
@@ -25,8 +28,10 @@ export {
   createPasskeyRegistrationOptions,
   verifyPasskeyRegistration,
   removePasskey,
+  createPasskeyConfirmOptions,
   createPasskeyLoginOptions,
+  verifyPasskeyConfirm,
   verifyPasskeyLogin,
 };
 
-export type { PasskeySummary };
+export type { PasskeyProof, PasskeySummary };

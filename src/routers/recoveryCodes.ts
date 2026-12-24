@@ -6,7 +6,13 @@ import {
   enforceIdempotency,
   requireTrustedDevice,
 } from '@/middleware/auth';
-import { deviceChoiceOf, deviceChoiceShape, validateBody } from '@/middleware/validate';
+import {
+  deviceChoiceOf,
+  deviceChoiceShape,
+  ownerProofSchema,
+  validateBody,
+} from '@/middleware/validate';
+import { approveNewWayIn } from '@/services/newWayIn';
 import {
   generateRecoveryCodesForPerson,
   getRecoveryCodesStatus,
@@ -57,10 +63,14 @@ recoveryCodesRouter.post(
   '/generate',
   authenticateAccountDevice,
   requireTrustedDevice,
+  validateBody(ownerProofSchema),
   enforceIdempotency,
-  async (_req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     try {
       const personId = getAuthenticatedPersonId(res);
+      const originHeader =
+        typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      await approveNewWayIn(personId, 'new_backup_codes', req.body, originHeader);
       const result = await generateRecoveryCodesForPerson(
         personId,
         getAuthenticatedActor(res)

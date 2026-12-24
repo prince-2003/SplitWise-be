@@ -19,7 +19,9 @@ export type CodeEmailPurpose =
   | 'recovery_add'
   | 'recovery_sign_in'
   | 'change_recovery'
-  | 'delete_account';
+  | 'delete_account'
+  | 'add_passkey'
+  | 'new_backup_codes';
 
 /** An image shipped inside the message and referenced from the HTML as `cid:<cid>`. */
 export interface InlineImage {
@@ -229,6 +231,16 @@ const CODE_COPY: Record<
   delete_account: (account) => ({
     heading: 'Delete your Splitr account?',
     intro: `Enter this code in Splitr to delete ${account} for good.`,
+    advice: NOT_YOU_SIGNED_IN,
+  }),
+  add_passkey: (account) => ({
+    heading: 'Add another passkey?',
+    intro: `Enter this code in Splitr to add a passkey that can sign in to ${account}.`,
+    advice: NOT_YOU_SIGNED_IN,
+  }),
+  new_backup_codes: (account) => ({
+    heading: 'Create new backup codes?',
+    intro: `Enter this code in Splitr to replace the backup codes of ${account}.`,
     advice: NOT_YOU_SIGNED_IN,
   }),
 };

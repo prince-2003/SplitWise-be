@@ -126,10 +126,35 @@ export const removeRecoveryEmailSchema = z
   .optional();
 
 export const changeCodeSchema = z.object({
-  action: z.enum(['change_recovery', 'delete_account']),
+  action: z.enum(['change_recovery', 'delete_account', 'add_passkey', 'new_backup_codes']),
   inbox: z.enum(['main', 'recovery']),
 });
 export const changeCodeVerifySchema = changeCodeSchema.extend({ code: emailCodeSchema });
+
+export const passkeyAssertionSchema = z
+  .object({
+    id: z.string().min(1),
+    rawId: z.string().min(1),
+    response: z
+      .object({
+        clientDataJSON: z.string().min(1),
+        authenticatorData: z.string().min(1),
+        signature: z.string().min(1),
+      })
+      .passthrough(),
+    type: z.string().min(1),
+  })
+  .passthrough();
+
+/** One of the two is needed for another passkey or new backup codes; older clients send no body. */
+export const ownerProofSchema = z
+  .object({
+    emailProofToken: emailProofTokenSchema.optional(),
+    passkeyProof: z
+      .object({ challengeId: z.string().trim().min(1), assertion: passkeyAssertionSchema })
+      .optional(),
+  })
+  .optional();
 
 /** Signing in with the recovery email; `email` is the main one and only names the account. */
 export const recoverySignInRequestSchema = z.object({

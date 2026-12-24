@@ -112,7 +112,7 @@ export const RECOVERY_EMAIL_TOO_NEW = 'RECOVERY_EMAIL_TOO_NEW';
 /** Adding the first recovery email needs no code, so a new one must not be able to approve changes at once. */
 const RECOVERY_APPROVES_AFTER_MS = 7 * DAY_MS;
 
-type ChangeAction = 'change_recovery' | 'delete_account';
+export type ChangeAction = 'change_recovery' | 'delete_account' | 'add_passkey' | 'new_backup_codes';
 interface ChangeCode {
   action: ChangeAction;
   inbox: 'main' | 'recovery';
@@ -169,8 +169,8 @@ export const verifyChangeCode = async (
 };
 
 /**
- * A signed-in device is not enough to change the recovery email or delete the account: a code from
- * the main inbox or the current recovery inbox is needed too. Checks the proof without using it up
+ * A signed-in device is not enough to change the recovery email, add another way in or delete the
+ * account: a code from the main inbox or the current recovery inbox is needed too. Checks the proof without using it up
  * and returns what does so, for the transaction that makes the change.
  */
 export const approveChange = async (
