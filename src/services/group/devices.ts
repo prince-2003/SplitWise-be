@@ -95,6 +95,22 @@ export const LINK_REQUIRES_EMAIL_VERIFICATION = "LINK_REQUIRES_EMAIL_VERIFICATIO
 const isOwnerIssuedLink = (link: { deviceLinkTrusted?: boolean; deviceLinkKid?: string | null }) =>
   !link.deviceLinkTrusted && !link.deviceLinkKid;
 
+type DeviceLink = {
+  deviceLinkTrusted?: boolean;
+  deviceLinkKid?: string | null;
+  publicKeys?: KeyEntry[] | null;
+};
+
+/** A member's link works only while the device that made it still holds the group with the same trust. */
+const isCreatorGone = (link: DeviceLink) =>
+  !isOwnerIssuedLink(link) &&
+  !(link.publicKeys ?? []).some(
+    (k) =>
+      Boolean(link.deviceLinkKid) &&
+      matchesKid(link.deviceLinkKid!, k?.jwk ?? k, k?.kid) &&
+      (!link.deviceLinkTrusted || k.trustedForAccount !== false)
+  );
+
 /**
  * Consumes a deviceLinkToken and registers the new device's ECDSA public key (deduplicated).
  * The owner sees the token of a recovery link, so such a link also needs an `emailProofToken`
@@ -123,8 +139,10 @@ export const completeDeviceLink = async (
   });
 
   const link = await Balance.findOne(usableLink())
-    .select("person deviceLinkTrusted deviceLinkKid")
+    .select("person deviceLinkTrusted deviceLinkKid publicKeys")
     .lean();
+  const invalidLink = () => new ForbiddenError("Invalid or expired device link token.");
+  if (link && isCreatorGone(link)) throw invalidLink();
   if (link && isOwnerIssuedLink(link)) {
     const email = (await Person.findById(link.person).select("email").lean())?.email ?? "";
     if (!emailProofToken) {
@@ -162,9 +180,7 @@ export const completeDeviceLink = async (
         { new: false, session }
       ).populate<{ person: MemberDoc & { name: string; email: string } }>("person", "name email");
 
-      if (!balance) {
-        throw new ForbiddenError("Invalid or expired device link token.");
-      }
+      if (!balance || isCreatorGone(balance)) throw invalidLink();
 
       const trusted = Boolean(balance.deviceLinkTrusted);
       const pDoc = balance.person;

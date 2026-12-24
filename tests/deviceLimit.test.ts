@@ -18,7 +18,7 @@ import { recoverWithCodeSchema } from '@/routers/recoveryCodes';
 import { completeAccountLink, createAccountLink } from '@/services/deviceAuth/accountLinks';
 import { completeTrustedDeviceRecovery } from '@/services/deviceAuth/approvals';
 import { revokeAccountDevice } from '@/services/deviceAuth/devices';
-import { completeDeviceLink, createDeviceLinkToken } from '@/services/group/devices';
+import { completeDeviceLink, createDeviceLinkToken, revokeMyDevice } from '@/services/group/devices';
 import { mergeBalanceDeviceEntries } from '@/services/group/directGroup';
 import { webauthnAdapter } from '@/services/passkey/config';
 import { verifyPasskeyLogin } from '@/services/passkey';
@@ -454,6 +454,64 @@ describe('signing in on a full account from a client that can show the list', ()
       assert.deepEqual(old.success && deviceChoiceOf(old.data as any), { mustChoose: false, removeKid: undefined });
       assert.equal(schema.safeParse({ ...base, removeKid: 'nope' }).success, false);
     }
+  });
+});
+
+describe('links stop working when the device that made them is removed', () => {
+  const links = {
+    account: async (ctx: Ctx) => {
+      const { accountLinkToken } = await createAccountLink(ctx.personId, ctx.devices[2].kid);
+      return (kp: TestKeyPair, choice = {}) => completeAccountLink(accountLinkToken, kp.publicKeyJwk as any, 'Laptop', choice);
+    },
+    group: async (ctx: Ctx) => {
+      const { linkToken } = await createDeviceLinkToken(ctx.groupId, ctx.personId, true, ctx.devices[2].kid);
+      return (kp: TestKeyPair, choice = {}) => completeDeviceLink(ctx.groupId, linkToken, kp.publicKeyJwk as any, 'Laptop', choice);
+    },
+  };
+
+  for (const [name, start] of Object.entries(links)) {
+    it(`${name} link: refused after the device is removed, without showing the device list`, async (t) => {
+      const ctx = setup(t);
+      const present = await start(ctx);
+      await revokeAccountDevice(ctx.personId, ctx.devices[2].kid);
+      // Full again, so a usable link would answer with the list.
+      const extra = generateTestKeyPair();
+      ctx.person().publicKeys.push({ kid: extra.kid, jwk: extra.publicKeyJwk, label: 'Extra' });
+      const before = ctx.personKids();
+      for (const choice of [{ mustChoose: true }, {}]) {
+        await assert.rejects(present(generateTestKeyPair(), choice), (err: any) => {
+          assert.ok([400, 403].includes(err.statusCode), String(err.statusCode));
+          return true;
+        });
+      }
+      assert.deepEqual(ctx.personKids(), before);
+    });
+  }
+
+  it('account link: a device known only through a group can still make one', async (t) => {
+    const ctx = setup(t, 3);
+    ctx.person().publicKeys = ctx.person().publicKeys.slice(0, 2);
+    const present = await links.account(ctx);
+    const kp = generateTestKeyPair();
+    await present(kp);
+    assert.ok(ctx.personKids().includes(kp.kid));
+  });
+
+  it('group-only link: refused once its creator lost the group', async (t) => {
+    const ctx = setup(t, 2);
+    const guest = generateTestKeyPair();
+    ctx.balance().publicKeys.push({ kid: guest.kid, jwk: guest.publicKeyJwk, label: 'Guest', trustedForAccount: false });
+    const make = () => createDeviceLinkToken(ctx.groupId, ctx.personId, false, guest.kid);
+    const first = generateTestKeyPair();
+    await completeDeviceLink(ctx.groupId, (await make()).linkToken, first.publicKeyJwk as any, 'Laptop');
+    assert.ok(ctx.groupKids().includes(first.kid));
+
+    const { linkToken } = await make();
+    await revokeMyDevice(ctx.groupId, ctx.personId, guest.kid);
+    await assert.rejects(
+      completeDeviceLink(ctx.groupId, linkToken, generateTestKeyPair().publicKeyJwk as any, 'Laptop'),
+      { statusCode: 403 }
+    );
   });
 });
 

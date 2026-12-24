@@ -1,7 +1,8 @@
+import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Person } from "@/models/user";
 import { generateToken, sha256Hex } from "@/utils/crypto";
-import { DeviceLimitOptions, parsePublicKeyJwk } from "@/utils/deviceKeys";
+import { DeviceLimitOptions, matchesKid, parsePublicKeyJwk } from "@/utils/deviceKeys";
 import { BadRequestError, NotFoundError } from "@/utils/errors";
 import { QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import { clearPendingApprovalsForPerson } from "./approvals";
@@ -12,7 +13,9 @@ import {
   emitAccountInvalidation,
   TTL_MS,
 } from "./shared";
+import type { ClientSession } from "mongoose";
 import type { Jwk } from '@/utils/crypto';
+import type { KeyEntry } from '@/utils/deviceKeys';
 
 /**
  * Cancels every still-usable account pairing link for this person. A pairing
@@ -55,6 +58,21 @@ export const createAccountLink = async (personId: string, creatorKid?: string) =
   return { accountLinkToken: token };
 };
 
+/** Removing a device clears its key from the account and every group, so its links stop working too. */
+async function isAccountDevice(
+  personId: string,
+  kid: string | undefined,
+  session: ClientSession | null = null
+): Promise<boolean> {
+  if (!kid) return false;
+  const holds = (keys?: KeyEntry[]) =>
+    (keys ?? []).some((k) => k.trustedForAccount !== false && matchesKid(kid, k.jwk ?? k, k.kid));
+  const person = await Person.findById(personId).select("publicKeys").session(session).lean();
+  if (holds(person?.publicKeys as KeyEntry[])) return true;
+  const balances = await Balance.find({ person: personId }).select("publicKeys").session(session).lean();
+  return balances.some((b) => holds(b.publicKeys as KeyEntry[]));
+}
+
 export const completeAccountLink = async (
   accountLinkToken: string,
   publicKeyJwk: Jwk,
@@ -82,6 +100,7 @@ export const completeAccountLink = async (
   if (!person) {
     throw new NotFoundError("Account not found.");
   }
+  if (!(await isAccountDevice(personId, doc.kid))) throw invalidLink();
 
   const limit = { ...choice, keepKid: doc.kid };
   await assertDeviceChoice(personId, newKid, limit);
@@ -96,7 +115,7 @@ export const completeAccountLink = async (
         { $set: { status: "completed" } },
         { returnDocument: "after", session }
       );
-      if (!used) throw invalidLink();
+      if (!used || !(await isAccountDevice(personId, doc.kid, session))) throw invalidLink();
     }
   );
   await clearPendingApprovalsForPerson(personId, { personId, kid });

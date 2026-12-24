@@ -633,7 +633,10 @@ describe('services/group & controllers/group', () => {
     assert.equal(savedKeys[4].trustedForAccount, false);
     assert.equal(savedKeys[4].kid, kpNew.kid);
 
-    t.mock.method(Balance, 'findOne', () => createQueryMock({ person: memberId, deviceLinkTrusted: true }));
+    const ownLink = { deviceLinkTrusted: true, deviceLinkKid: existing4[0].kid };
+    t.mock.method(Balance, 'findOne', () =>
+      createQueryMock({ person: memberId, ...ownLink, publicKeys: [...existing4] })
+    );
     // 6th key in the group, trusted: the account still has room, so the group-only key gives way (not an
     // account device), trust propagates to Person.publicKeys, and the dropped key gets a revocation
     const groupOnly = savedKeys[4];
@@ -650,7 +653,7 @@ describe('services/group & controllers/group', () => {
       createQueryMock({
         _id: newObjectId(),
         person: { _id: memberId, name: 'Member', email: 'm@example.com' },
-        deviceLinkTrusted: true,
+        ...ownLink,
         publicKeys: [...savedKeys],
       })
     );
@@ -678,7 +681,7 @@ describe('services/group & controllers/group', () => {
       createQueryMock({
         _id: newObjectId(),
         person: { _id: memberId, name: 'Member', email: 'm@example.com' },
-        deviceLinkTrusted: true,
+        ...ownLink,
         publicKeys: [...savedKeys],
       })
     );
@@ -1431,6 +1434,7 @@ describe('services/group & controllers/group', () => {
     const ownerId = newObjectId();
     const linkMemberId = newObjectId();
     const kpOwner = generateTestKeyPair();
+    const kpMaker = generateTestKeyPair();
     const kpLink = generateTestKeyPair();
     const kpJoin = generateTestKeyPair();
 
@@ -1463,7 +1467,8 @@ describe('services/group & controllers/group', () => {
         deviceLinkToken: 'link-tok-rb-123456',
         deviceLinkExpiresAt: new Date(Date.now() + 60_000),
         deviceLinkTrusted: true,
-        publicKeys: [],
+        deviceLinkKid: kpMaker.kid,
+        publicKeys: [{ kid: kpMaker.kid, jwk: kpMaker.publicKeyJwk, label: 'Maker', trustedForAccount: true }],
       }
     );
 
@@ -1514,7 +1519,7 @@ describe('services/group & controllers/group', () => {
     );
     const linkBal = db.collections.balances.find((b) => b.person === linkMemberId);
     assert.equal(linkBal.deviceLinkToken, 'link-tok-rb-123456');
-    assert.equal(linkBal.publicKeys.length, 0);
+    assert.equal(linkBal.publicKeys.length, 1);
     assert.equal(invEvents.length, 0);
 
     // 4. revokeMyDevice fails at Person.updateOne -> Balance.publicKeys rolled back & zero WS events
