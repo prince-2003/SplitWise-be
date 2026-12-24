@@ -373,8 +373,12 @@ describe('email codes: request / verify', () => {
           const capped = await post(h.baseUrl, '/users/email-code/verify', { email: 'gus@example.com', code });
           assert.equal(capped.status, 429);
           assert.equal(capped.json.code, EMAIL_CODE_ERRORS.RATE_LIMITED);
-          // Tripping the cap must not destroy the stored code.
+          // Tripping the cap must not destroy the stored code, nor use up one of its tries.
+          for (let i = 0; i < 5; i++) {
+            await post(h.baseUrl, '/users/email-code/verify', { email: 'gus@example.com', code: wrong });
+          }
           assert.ok(h.db.collections.emailVerifications[0].codeHash);
+          assert.equal(h.db.collections.emailVerifications[0].attempts, 0);
         }
       }
     } finally {

@@ -293,24 +293,20 @@ export async function verifyEmailCode(input: {
   const emailHash = hashEmailForVerification(input.email);
   const candidate = String(input.code || '').trim();
 
-  const reserved = await EmailVerification.findOneAndUpdate(
-    {
-      emailHash,
-      purpose,
-      codeHash: { $ne: null },
-      codeExpiresAt: { $gt: new Date() },
-      attempts: { $lt: MAX_EMAIL_CODE_ATTEMPTS },
-    },
-    { $inc: { attempts: 1 } },
-    { returnDocument: 'after' }
-  ).lean();
-  if (!reserved || !reserved.codeHash) {
+  const liveCode = {
+    emailHash,
+    purpose,
+    codeHash: { $ne: null },
+    codeExpiresAt: { $gt: new Date() },
+    attempts: { $lt: MAX_EMAIL_CODE_ATTEMPTS },
+  };
+  if (!(await EmailVerification.findOne(liveCode).select('_id').lean())) {
     throw expiredCodeError();
   }
 
   // Daily cap on guesses per address + IP. Counted only for attempts against a live code, so calls
-  // for an address with no code cannot burn the owner's budget. A correct guess is terminal, so
-  // counting it too only matters once the cap is hit; then it is refused but the code survives.
+  // for an address with no code cannot burn the owner's budget, and checked before a try is
+  // reserved, so refused guesses never use up the code.
   const verifyCount = await getCoordinationAdapter().incrementWindow(
     `email-code-verify:${emailHash}:${hashIp(input.ip)}`,
     EMAIL_CODE_VERIFY_WINDOW_MS
@@ -325,6 +321,15 @@ export async function verifyEmailCode(input: {
       'Too many attempts for this email today. Please try again later.',
       EMAIL_CODE_VERIFY_WINDOW_MS
     );
+  }
+
+  const reserved = await EmailVerification.findOneAndUpdate(
+    liveCode,
+    { $inc: { attempts: 1 } },
+    { returnDocument: 'after' }
+  ).lean();
+  if (!reserved || !reserved.codeHash) {
+    throw expiredCodeError();
   }
 
   const matches =
