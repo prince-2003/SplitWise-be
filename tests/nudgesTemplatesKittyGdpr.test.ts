@@ -23,7 +23,7 @@ import { getBalances, getSettlements } from '@/services/expenses';
 import { webPushTransport } from '@/utils/webPush';
 import * as wsMod from '@/ws/deviceAuthWs';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
-import { seedEmailProof } from './helpers/emailProof';
+import { seedDeletionProof, seedEmailProof } from './helpers/emailProof';
 import {
   generateTestKeyPair,
   newObjectId,
@@ -1156,7 +1156,11 @@ describe('Nudges, recurring templates, kitty pool and GDPR', () => {
           'DELETE',
           '/users/me',
           { personId: aliceId, keyPair: aliceKp },
-          { confirmEmail: 'alice@example.com', confirmUnsettled: true }
+          {
+            confirmEmail: 'alice@example.com',
+            confirmUnsettled: true,
+            emailProofToken: await seedDeletionProof('alice@example.com'),
+          }
         );
         assert.equal(confirmedDel.status, 200);
         assert.deepEqual(confirmedDel.json, { deleted: true });

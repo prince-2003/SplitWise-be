@@ -12,7 +12,7 @@ import {
  */
 export async function seedEmailProof(
   email: string,
-  purpose: 'sign_in' | 'verify_email' | 'group_recovery' = 'sign_in'
+  purpose: 'sign_in' | 'verify_email' | 'group_recovery' | 'delete_account' = 'sign_in'
 ): Promise<string> {
   const token = randomBytes(32).toString('base64url');
   const expiresAt = new Date(Date.now() + EMAIL_PROOF_TTL_MS);
@@ -32,3 +32,6 @@ export async function seedEmailProof(
   );
   return token;
 }
+
+/** A proof from the account's main inbox that allows deleting it. */
+export const seedDeletionProof = (email: string) => seedEmailProof(`${email} ${email}`, 'delete_account');

@@ -138,10 +138,12 @@ export const runSupport = async (argv: string[]): Promise<string[]> => {
     const p = await findPerson(a);
     out.push(`Delete ${p.name} <${p.email}>. This cannot be undone.`);
     if (apply) {
-      await deleteMyAccount(String(p._id), {
-        confirmEmail: p.email,
-        confirmUnsettled: argv.includes('--unsettled'),
-      });
+      await deleteMyAccount(
+        String(p._id),
+        { confirmEmail: p.email, confirmUnsettled: argv.includes('--unsettled') },
+        undefined,
+        { skipEmailCode: true }
+      );
     }
     done();
     return out;

@@ -7,9 +7,11 @@ import {
   confirmRecoveryEmail,
   getRecoveryEmail,
   removeRecoveryEmail,
+  requestChangeCode,
   requestRecoveryEmailChange,
   requestRecoverySignIn,
   signInWithRecoveryEmail,
+  verifyChangeCode,
   verifyRecoverySignIn,
 } from '@/services/recoveryEmail';
 
@@ -26,7 +28,12 @@ export const getRecoveryEmailHandler = async (_req: Request, res: Response) => {
 export const requestRecoveryEmailHandler = async (req: Request, res: Response) => {
   try {
     const personId = getAuthenticatedPersonId(res);
-    const result = await requestRecoveryEmailChange(personId, req.body.email, req.ip);
+    const result = await requestRecoveryEmailChange(
+      personId,
+      req.body.email,
+      req.ip,
+      req.body.emailProofToken
+    );
     await persistIdempotency(null, personId, res, 202, result);
     return res.status(202).json(result);
   } catch (error) {
@@ -38,8 +45,7 @@ export const requestRecoveryEmailHandler = async (req: Request, res: Response) =
 export const confirmRecoveryEmailHandler = async (req: Request, res: Response) => {
   try {
     const personId = getAuthenticatedPersonId(res);
-    const { email, code } = req.body;
-    const result = await confirmRecoveryEmail(personId, email, code, getAuthenticatedActor(res), req.ip);
+    const result = await confirmRecoveryEmail(personId, req.body, getAuthenticatedActor(res), req.ip);
     await persistIdempotency(null, personId, res, 200, result);
     return res.status(200).json(result);
   } catch (error) {
@@ -48,10 +54,34 @@ export const confirmRecoveryEmailHandler = async (req: Request, res: Response) =
 };
 
 /** DELETE /users/me/recovery-email (signed, trusted device). */
-export const removeRecoveryEmailHandler = async (_req: Request, res: Response) => {
+export const removeRecoveryEmailHandler = async (req: Request, res: Response) => {
   try {
     const personId = getAuthenticatedPersonId(res);
-    const result = await removeRecoveryEmail(personId, getAuthenticatedActor(res));
+    const result = await removeRecoveryEmail(personId, req.body?.emailProofToken, getAuthenticatedActor(res));
+    await persistIdempotency(null, personId, res, 200, result);
+    return res.status(200).json(result);
+  } catch (error) {
+    return sendCodeErrorResponse(res, error);
+  }
+};
+
+/** POST /users/me/change-code (signed, trusted device): code to the account's main or recovery inbox. */
+export const requestChangeCodeHandler = async (req: Request, res: Response) => {
+  try {
+    const personId = getAuthenticatedPersonId(res);
+    const result = await requestChangeCode(personId, req.body, req.ip);
+    await persistIdempotency(null, personId, res, 202, result);
+    return res.status(202).json(result);
+  } catch (error) {
+    return sendCodeErrorResponse(res, error);
+  }
+};
+
+/** POST /users/me/change-code/verify (signed, trusted device): code -> single-use emailProofToken. */
+export const verifyChangeCodeHandler = async (req: Request, res: Response) => {
+  try {
+    const personId = getAuthenticatedPersonId(res);
+    const result = await verifyChangeCode(personId, req.body, req.ip);
     await persistIdempotency(null, personId, res, 200, result);
     return res.status(200).json(result);
   } catch (error) {

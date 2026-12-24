@@ -73,6 +73,15 @@ describe('support script', () => {
     assert.equal(person().email, 'alice@s.test');
   });
 
+  it('deletes a confirmed account without the emailed code the app asks for', async (t) => {
+    const { db, alice } = setup(t);
+    const person = () => db.collections.persons.find((p) => String(p._id) === alice)!;
+    person().emailVerifiedAt = new Date();
+    await assert.rejects(() => deleteMyAccount(alice, { confirmEmail: 'alice@s.test' }), { statusCode: 403 });
+    await runSupport(['delete-account', 'alice@s.test', '--apply']);
+    assert.notEqual(person().email, 'alice@s.test');
+  });
+
   it('check-ledger reports only real mismatches', async (t) => {
     const { db, groupId, alice, bob } = setup(t);
     await settledDebt(groupId, alice, bob);

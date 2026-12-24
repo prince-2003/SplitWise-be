@@ -33,9 +33,11 @@ import {
   confirmRecoveryEmailHandler,
   getRecoveryEmailHandler,
   removeRecoveryEmailHandler,
+  requestChangeCodeHandler,
   requestRecoveryEmailHandler,
   requestRecoverySignInHandler,
   signInWithRecoveryEmailHandler,
+  verifyChangeCodeHandler,
   verifyRecoverySignInHandler,
 } from '@/controllers/recoveryEmail';
 import {
@@ -46,6 +48,8 @@ import {
 } from '@/middleware/auth';
 import {
   accountLinkCompleteSchema,
+  changeCodeSchema,
+  changeCodeVerifySchema,
   confirmRecoveryEmailSchema,
   createUserSchema,
   deleteAccountSchema,
@@ -55,6 +59,7 @@ import {
   pushSubscribeSchema,
   pushUnsubscribeSchema,
   recoveryEmailSchema,
+  removeRecoveryEmailSchema,
   recoverySignInRequestSchema,
   recoverySignInSchema,
   recoverySignInVerifySchema,
@@ -118,8 +123,26 @@ userRouter.delete(
   '/me/recovery-email',
   authenticateAccountDevice,
   requireTrustedDevice,
+  validateBody(removeRecoveryEmailSchema),
   enforceIdempotency,
   removeRecoveryEmailHandler
+);
+// A code from one of the account's own inboxes, needed to change that email or delete the account.
+userRouter.post(
+  '/me/change-code',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(changeCodeSchema),
+  enforceIdempotency,
+  requestChangeCodeHandler
+);
+userRouter.post(
+  '/me/change-code/verify',
+  authenticateAccountDevice,
+  requireTrustedDevice,
+  validateBody(changeCodeVerifySchema),
+  enforceIdempotency,
+  verifyChangeCodeHandler
 );
 // ...and used, with a code sent to it, by a device that is not signed in.
 // No proof of the main inbox: limits are in app.ts (per IP) and services/recoveryEmail.ts.

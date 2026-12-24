@@ -1,6 +1,6 @@
 import { Schema, model, Document } from 'mongoose';
 
-export const EMAIL_VERIFICATION_PURPOSES = ['sign_in', 'verify_email', 'group_recovery', 'recovery_add', 'recovery_sign_in'] as const;
+export const EMAIL_VERIFICATION_PURPOSES = ['sign_in', 'verify_email', 'group_recovery', 'recovery_add', 'recovery_sign_in', 'change_recovery', 'delete_account'] as const;
 export type EmailVerificationPurpose = (typeof EMAIL_VERIFICATION_PURPOSES)[number];
 
 /**

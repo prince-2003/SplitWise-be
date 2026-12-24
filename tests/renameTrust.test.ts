@@ -4,7 +4,7 @@ import http from 'http';
 import mongoose from 'mongoose';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
-import { seedEmailProof } from './helpers/emailProof';
+import { seedDeletionProof, seedEmailProof } from './helpers/emailProof';
 import { Person } from '@/models/user';
 import { IdempotencyRecord } from '@/models/idempotency';
 import { buildDeletedEmail, isDeletedAccountEmail } from '@/utils/accountConstants';
@@ -197,7 +197,10 @@ describe('PATCH /groups/:groupId/me requires an account-trusted device and retur
 
     try {
       const erin = await signup(baseUrl, 'Erin', 'erin-rt@splitr.app');
-      const del = await signedFetch(baseUrl, 'DELETE', '/users/me', erin, { confirmEmail: 'erin-rt@splitr.app' });
+      const del = await signedFetch(baseUrl, 'DELETE', '/users/me', erin, {
+        confirmEmail: 'erin-rt@splitr.app',
+        emailProofToken: await seedDeletionProof('erin-rt@splitr.app'),
+      });
       assert.equal(del.status, 200);
       assert.deepEqual(del.json, { deleted: true });
 

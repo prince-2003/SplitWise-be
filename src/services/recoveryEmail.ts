@@ -19,7 +19,8 @@ import { isDeletedAccountEmail } from '@/utils/accountConstants';
 import { getCoordinationAdapter } from '@/utils/coordination';
 import { DeviceLimitOptions, parsePublicKeyJwk } from '@/utils/deviceKeys';
 import { emailDelivery, NoticeEmail } from '@/utils/email';
-import { BadRequestError, NotFoundError } from '@/utils/errors';
+import { runInTransaction } from '@/utils/db';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '@/utils/errors';
 import { logger, serializeError } from '@/utils/logger';
 import { sendRecoverySignInPush } from '@/utils/webPush';
 import {
@@ -27,6 +28,7 @@ import {
   notifyTrustedQueryInvalidation,
   QueryInvalidationActor,
 } from '@/ws/deviceAuthWs';
+import type { ClientSession, Types } from 'mongoose';
 import type { Jwk } from '@/utils/crypto';
 
 const recoveryLogger = logger.child({ component: 'recoveryEmail' });
@@ -76,7 +78,7 @@ export function sendNotice(to: string, notice: NoticeEmail): void {
 
 const loadPerson = async (personId: string) => {
   const person = await Person.findById(personId)
-    .select('email recoveryEmailAddedAt recoveryEmail')
+    .select('email emailVerifiedAt recoveryEmailAddedAt recoveryEmail')
     .lean();
   if (!person || isDeletedAccountEmail(person.email)) throw new NotFoundError('Account not found.');
   return person;
@@ -105,9 +107,129 @@ const assertUsable = (
   if (isDeletedAccountEmail(address)) throw new BadRequestError('Valid email is required.');
 };
 
-/** Sends a code to the address the signed-in account wants to use as its recovery email. */
-export const requestRecoveryEmailChange = async (personId: string, email: string, ip?: string) => {
+export const ACCOUNT_CHANGE_NEEDS_CODE = 'ACCOUNT_CHANGE_NEEDS_CODE';
+export const RECOVERY_EMAIL_TOO_NEW = 'RECOVERY_EMAIL_TOO_NEW';
+/** Adding the first recovery email needs no code, so a new one must not be able to approve changes at once. */
+const RECOVERY_APPROVES_AFTER_MS = 7 * DAY_MS;
+
+type ChangeAction = 'change_recovery' | 'delete_account';
+interface ChangeCode {
+  action: ChangeAction;
+  inbox: 'main' | 'recovery';
+}
+interface AccountInboxes {
+  email: string;
+  emailVerifiedAt?: Date | null;
+  recoveryEmail?: string | null;
+  recoveryEmailAddedAt?: Date | null;
+}
+
+const recoveryApprovesFrom = (person: AccountInboxes) =>
+  new Date((person.recoveryEmailAddedAt?.getTime() ?? 0) + RECOVERY_APPROVES_AFTER_MS);
+
+const changeInbox = (person: AccountInboxes, inbox: ChangeCode['inbox']): string => {
+  if (inbox === 'main') return person.email;
+  if (!person.recoveryEmail) throw new BadRequestError('This account has no recovery email.');
+  const from = recoveryApprovesFrom(person);
+  if (from.getTime() > Date.now()) {
+    const date = from.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' });
+    throw new ForbiddenError(
+      `This recovery email is new and can only confirm changes from ${date}. Use your main email until then.`,
+      { code: RECOVERY_EMAIL_TOO_NEW }
+    );
+  }
+  return person.recoveryEmail;
+};
+
+/** Emails a code to one of the account's own inboxes; it approves exactly one `action`. */
+export const requestChangeCode = async (personId: string, { action, inbox }: ChangeCode, ip?: string) => {
   const person = await loadPerson(personId);
+  const address = changeInbox(person, inbox);
+  return requestEmailCode({
+    email: address,
+    purpose: action,
+    ip,
+    subject: recoverySubject(person.email, address),
+    account: maskRecoveryEmail(person.email),
+  });
+};
+
+export const verifyChangeCode = async (
+  personId: string,
+  { action, inbox, code }: ChangeCode & { code: string },
+  ip?: string
+) => {
+  const person = await loadPerson(personId);
+  return verifyEmailCode({
+    email: recoverySubject(person.email, changeInbox(person, inbox)),
+    purpose: action,
+    code,
+    ip,
+  });
+};
+
+/**
+ * A signed-in device is not enough to change the recovery email or delete the account: a code from
+ * the main inbox or the current recovery inbox is needed too. Checks the proof without using it up
+ * and returns what does so, for the transaction that makes the change.
+ */
+export const approveChange = async (
+  person: AccountInboxes,
+  action: ChangeAction,
+  emailProofToken: string | undefined
+): Promise<(session: ClientSession) => Promise<void>> => {
+  // Nobody ever confirmed an inbox of this account (it may be a typo), so a code could lock the owner out.
+  if (!person.emailVerifiedAt && !person.recoveryEmail) return async () => undefined;
+  if (!emailProofToken) {
+    // Older apps show this message as it is; newer ones ask for the code. Not a 409: older apps read
+    // any 409 on deletion as unsettled balances.
+    throw new ForbiddenError(
+      'This now needs a code sent to your email. Reload Splitr to update it, then try again.',
+      { code: ACCOUNT_CHANGE_NEEDS_CODE }
+    );
+  }
+  const inboxes = [person.email];
+  if (person.recoveryEmail && recoveryApprovesFrom(person).getTime() <= Date.now()) {
+    inboxes.push(person.recoveryEmail);
+  }
+  for (const address of inboxes) {
+    const subject = recoverySubject(person.email, address);
+    if (await isEmailProofValid(emailProofToken, subject, action)) {
+      return (session) => consumeEmailProof(emailProofToken, subject, action, session);
+    }
+  }
+  throw invalidProofError();
+};
+
+/** Uses up the approval and stores the change, only while the address it was given for is still current. */
+const replaceRecoveryEmail = (
+  person: { _id: Types.ObjectId; email: string; recoveryEmail?: string | null },
+  next: { recoveryEmail: string | null; recoveryEmailAddedAt: Date | null },
+  useProof?: (session: ClientSession) => Promise<void>
+) =>
+  runInTransaction(async (session) => {
+    await useProof?.(session);
+    const changed = await Person.findOneAndUpdate(
+      { _id: person._id, email: person.email, recoveryEmail: person.recoveryEmail ?? null },
+      { $set: next },
+      { session }
+    )
+      .select('_id')
+      .lean();
+    if (!changed) {
+      throw new ConflictError('Your recovery email was changed on another device. Please try again.');
+    }
+  });
+
+/** Sends a code to the address the signed-in account wants to use as its recovery email. */
+export const requestRecoveryEmailChange = async (
+  personId: string,
+  email: string,
+  ip?: string,
+  emailProofToken?: string
+) => {
+  const person = await loadPerson(personId);
+  if (person.recoveryEmail) await approveChange(person, 'change_recovery', emailProofToken);
   const address = normalizeEmail(email);
   assertUsable(person, address);
   const sends = await getCoordinationAdapter().incrementWindow(
@@ -133,12 +255,13 @@ export const requestRecoveryEmailChange = async (personId: string, email: string
 /** Stores the address once its code is entered, replacing any earlier one, and tells everyone concerned. */
 export const confirmRecoveryEmail = async (
   personId: string,
-  email: string,
-  code: string,
+  { email, code, emailProofToken }: { email: string; code: string; emailProofToken?: string },
   actor?: QueryInvalidationActor,
   ip?: string
 ) => {
   const person = await loadPerson(personId);
+  const old = person.recoveryEmail ?? null;
+  const useProof = old ? await approveChange(person, 'change_recovery', emailProofToken) : undefined;
   const address = normalizeEmail(email);
   assertUsable(person, address);
   await verifyEmailCode({
@@ -149,19 +272,10 @@ export const confirmRecoveryEmail = async (
   });
 
   const addedAt = new Date();
-  // Returns the document as it was, so exactly the address that was replaced is told about it.
-  const before = await Person.findOneAndUpdate(
-    { _id: personId, email: person.email },
-    { $set: { recoveryEmail: address, recoveryEmailAddedAt: addedAt } },
-    { new: false }
-  )
-    .select('recoveryEmail')
-    .lean();
-  if (!before) throw new NotFoundError('Account not found.');
+  await replaceRecoveryEmail(person, { recoveryEmail: address, recoveryEmailAddedAt: addedAt }, useProof);
 
   const account = maskRecoveryEmail(person.email);
   const recovery = maskRecoveryEmail(address);
-  const old = before.recoveryEmail;
   sendNotice(address, { kind: 'recovery_added', to: 'recovery', account, recovery });
   if (old) {
     const changed = { kind: 'recovery_changed', account, recovery: maskRecoveryEmail(old), newRecovery: recovery } as const;
@@ -175,15 +289,15 @@ export const confirmRecoveryEmail = async (
   return { maskedEmail: recovery, addedAt };
 };
 
-export const removeRecoveryEmail = async (personId: string, actor?: QueryInvalidationActor) => {
-  const before = await Person.findOneAndUpdate(
-    { _id: personId, recoveryEmail: { $ne: null } },
-    { $set: { recoveryEmail: null, recoveryEmailAddedAt: null } },
-    { new: false }
-  )
-    .select('email recoveryEmail')
-    .lean();
-  if (before?.recoveryEmail) {
+export const removeRecoveryEmail = async (
+  personId: string,
+  emailProofToken?: string,
+  actor?: QueryInvalidationActor
+) => {
+  const before = await loadPerson(personId);
+  if (before.recoveryEmail) {
+    const useProof = await approveChange(before, 'change_recovery', emailProofToken);
+    await replaceRecoveryEmail(before, { recoveryEmail: null, recoveryEmailAddedAt: null }, useProof);
     const removed = {
       kind: 'recovery_removed',
       account: maskRecoveryEmail(before.email),

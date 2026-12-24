@@ -11,7 +11,14 @@
 
 import { SPLITR_LOGO_CID, SPLITR_LOGO_FILENAME, SPLITR_LOGO_PNG_BASE64 } from './logo';
 
-export type CodeEmailPurpose = 'sign_in' | 'verify_email' | 'group_recovery' | 'recovery_add' | 'recovery_sign_in';
+export type CodeEmailPurpose =
+  | 'sign_in'
+  | 'verify_email'
+  | 'group_recovery'
+  | 'recovery_add'
+  | 'recovery_sign_in'
+  | 'change_recovery'
+  | 'delete_account';
 
 /** An image shipped inside the message and referenced from the HTML as `cid:<cid>`. */
 export interface InlineImage {
@@ -179,7 +186,10 @@ export const CODE_TTL_MINUTES = 10;
 const IGNORE_LINE =
   "If you didn't request this, you can ignore this email. Someone may have typed your address by mistake.";
 
-/** `account` is the masked main address of the account a recovery code belongs to. */
+const NOT_YOU_SIGNED_IN =
+  "If this wasn't you, don't share the code: someone is using a device that is signed in to your account. Open Splitr on a device you trust, go to Devices and sign out every device you don't recognise.";
+
+/** `account` is the masked main address of the account the code belongs to. */
 const CODE_COPY: Record<
   CodeEmailPurpose,
   (account: string) => { heading: string; intro: string; advice: string }
@@ -209,6 +219,16 @@ const CODE_COPY: Record<
     heading: 'Your recovery code',
     intro: `Enter this code in Splitr to sign in to ${account} on a new device.`,
     advice: "If this wasn't you, don't share the code. It is all that's needed to sign in to that account.",
+  }),
+  change_recovery: (account) => ({
+    heading: 'Change your recovery email?',
+    intro: `Enter this code in Splitr to change or remove the recovery email of ${account}.`,
+    advice: NOT_YOU_SIGNED_IN,
+  }),
+  delete_account: (account) => ({
+    heading: 'Delete your Splitr account?',
+    intro: `Enter this code in Splitr to delete ${account} for good.`,
+    advice: NOT_YOU_SIGNED_IN,
   }),
 };
 

@@ -16,7 +16,7 @@ import {
   invalidProofError,
   isEmailProofValid,
 } from '@/services/emailVerification';
-import { maskRecoveryEmail, sendNotice } from '@/services/recoveryEmail';
+import { approveChange, maskRecoveryEmail, sendNotice } from '@/services/recoveryEmail';
 import { sanitizePasskeySummary } from '@/services/passkey/config';
 import { buildDeletedEmail, isDeletedAccountEmail } from '@/utils/accountConstants';
 import { formatSafeMember, isDuplicateKeyError } from '@/services/group/shared';
@@ -838,11 +838,13 @@ export const exportMyData = async (personId: string) => {
 
 export const deleteMyAccount = async (
   personId: string,
-  input: { confirmEmail: string; confirmUnsettled?: boolean },
-  actor?: QueryInvalidationActor
+  input: { confirmEmail: string; confirmUnsettled?: boolean; emailProofToken?: string },
+  actor?: QueryInvalidationActor,
+  /** Support verifies the person another way (docs/SUPPORT.md). Never set it from a request. */
+  { skipEmailCode = false } = {}
 ) => {
   const person = await Person.findById(personId)
-    .select('email name publicKeys')
+    .select('email emailVerifiedAt recoveryEmail recoveryEmailAddedAt name publicKeys')
     .lean();
   if (!person) {
     throw new NotFoundError('Account not found.');
@@ -888,11 +890,16 @@ export const deleteMyAccount = async (
     });
   }
 
+  const useProof = skipEmailCode
+    ? undefined
+    : await approveChange(person, 'delete_account', input.emailProofToken);
+
   const personKids = Array.isArray(person.publicKeys)
     ? person.publicKeys.map((k) => k?.kid).filter((k): k is string => Boolean(k))
     : [];
 
   const groupInvalidations = await runInTransaction(async (session) => {
+    await useProof?.(session);
     await Person.updateOne(
       { _id: personId },
       {

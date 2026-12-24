@@ -37,8 +37,8 @@ up, a code sent to that second inbox adds a device, without one from the main in
 | Compare | `crypto.timingSafeEqual` on the hex HMACs | Constant time. |
 | Lifetime | 10 min (`codeExpiresAt`), TTL index on `expiresAt` purges docs | |
 | Attempts | Max 5 per code. The attempt is reserved atomically (`$inc` with `attempts < 5` in the filter) **before** comparing, so parallel guesses can't exceed 5. The 5th wrong guess kills the code. | |
-| Daily guess cap | 30 guesses per address per 24 h, counted only for guesses against a **live** code | Bounds online guessing across many codes (<= 30 / 10^6 per day per address). Calls for an address with no live code are not counted, so anyone can't burn the owner's budget for free. |
-| Purposes | `sign_in` (create account / bind a device), `verify_email` (existing signed-in account), `group_recovery` (open an owner recovery link, 3.5a), `recovery_add` and `recovery_sign_in` (3.8, own endpoints) | A proof is only accepted for the purpose it was issued for. The two recovery purposes are also bound to one account and one address. |
+| Daily guess cap | 30 guesses per address and IP per 24 h, counted only for guesses against a **live** code and checked before a try is reserved | Bounds online guessing across many codes. A refused guess does not use up one of the code's 5 tries. Calls for an address with no live code are not counted, so anyone can't burn the owner's budget for free. |
+| Purposes | `sign_in` (create account / bind a device), `verify_email` (existing signed-in account), `group_recovery` (open an owner recovery link, 3.5a), `recovery_add` and `recovery_sign_in` (3.8, own endpoints), `change_recovery` and `delete_account` (3.9, own endpoints) | A proof is only accepted for the purpose it was issued for. The last four are also bound to one account and one address. |
 
 ### 2.2 Send rate limits (coordination adapter = Redis in prod, in-memory otherwise)
 
@@ -236,16 +236,17 @@ recovery to passkeys / recovery codes / email (unverified accounts) as usual.
 
 `createGroup`, `addMember`, `join`, `inviteMember` (re-issue), `claim` and `signInWithEmailProof` all
 reject deleted-account placeholder emails, so a deleted account's seat cannot be revived by re-invite +
-claim. `deleteMyAccount` also clears `emailVerifiedAt`.
+claim. `deleteMyAccount` also clears `emailVerifiedAt`. Deleting needs an emailed code (3.9).
 
 ### 3.8 Recovery email (`src/services/recoveryEmail.ts`)
 
 An optional second address on `Person.recoveryEmail` (`select: false`). It is not unique: one inbox may
 back up several accounts.
 
-* **Set, change, remove**: only a signed, trusted account device. A `recovery_add` code sent to the new
-  address confirms it. It must be a different inbox from the main email: case, `+suffix` and, for Gmail,
-  dots and `googlemail.com` are ignored when comparing (`mailboxOf`).
+* **Set, change, remove**: only a signed, trusted account device; changing and removing also need a code
+  from an inbox of the account (3.9). A `recovery_add` code sent to the new address confirms it. It must be a
+  different inbox from the main email: case, `+suffix` and, for Gmail, dots and `googlemail.com` are ignored
+  when comparing (`mailboxOf`).
 * **Never returned in full.** The API and the data export give `r•••i@gmail.com` and the date it was added.
 * **Emails**: added -> both addresses. Changed or removed -> the old recovery address and the main one
   (the new one gets "added"). Sign-in with it -> both, plus a push and a WS event
@@ -263,6 +264,20 @@ back up several accounts.
   per hour; and the per-IP limits of 2.2. No limit is per account alone: the endpoints are open, so anyone
   who knows the main email could then lock its owner out.
 * Cleared by account deletion, by `suspend`, and when the inbox owner reclaims an unverified account.
+
+### 3.9 Changes that need a code as well as a signed-in device
+
+Changing or removing the recovery email and deleting the account need a code from the **main inbox or the
+current recovery inbox** (`approveChange` in `src/services/recoveryEmail.ts`), so a device left signed in is
+not enough. Each code approves one action, and the proof is used up in the transaction that makes the change.
+
+* Adding a first recovery email needs only the code sent to it: someone who can no longer read the main inbox
+  must still be able to add one. In return, a recovery email approves changes only once it is 7 days old. The
+  main inbox always can.
+* An account that never confirmed any inbox (`emailVerifiedAt` null and no recovery email) can be deleted
+  without a code: its address may be a typo nobody can read.
+* Support can delete an account without the code after checking the person (`docs/SUPPORT.md`).
+* The app cached on a phone from before this shows the server's message, which asks to reload.
 
 ## 4. Threat cases
 
@@ -323,6 +338,18 @@ Request `{ emailProofToken }` from a `verify_email` code for the account's own e
   for the main inbox or the current recovery email; `429` / `503` as in `/users/email-code/request`.
 * `PUT { email, code }` -> `200 { maskedEmail, addedAt }`; code errors as in `/users/email-code/verify`.
 * `DELETE` -> `200 { maskedEmail: null, addedAt: null }`.
+* When there already is a recovery email all three also need `emailProofToken` (action `change_recovery`, below).
+  `409` means it was changed on another device meanwhile.
+
+### `/users/me/change-code` (signed, **trusted** account device)
+* `POST { action: "change_recovery" | "delete_account", inbox: "main" | "recovery" }`
+  -> `202 { sent, expiresInSeconds, resendAfterSeconds }`. `403 { code: "RECOVERY_EMAIL_TOO_NEW" }` for a
+  recovery email added less than 7 days ago, `400` when there is none.
+* `POST /verify { action, inbox, code }` -> `200 { emailProofToken, expiresInSeconds }`; code errors as above.
+* Send that token as `emailProofToken` with the change or with `DELETE /users/me { confirmEmail, confirmUnsettled? }`.
+  Without one: `403 { code: "ACCOUNT_CHANGE_NEEDS_CODE" }`, with a message older apps can show as it is. Expired,
+  used or for something else: `400 { code: "EMAIL_PROOF_INVALID" }`. `DELETE /users/me` answers
+  `409 UNSETTLED_BALANCES` first, so the code is asked for last.
 
 ### `/users/recovery-email/*` (unsigned)
 Every body has `email` (the main one, to name the account) and `recoveryEmail`. Any problem with the proof is

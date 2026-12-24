@@ -113,8 +113,22 @@ export const verifyMyEmailSchema = z.object({
 const emailSchema = z.string().trim().toLowerCase().email('Valid email is required.').max(254);
 const emailCodeSchema = z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code from the email.');
 
-export const recoveryEmailSchema = z.object({ email: emailSchema });
+export const recoveryEmailSchema = z.object({
+  email: emailSchema,
+  /** Needed when it replaces a recovery email; older clients do not send it and are told to reload. */
+  emailProofToken: emailProofTokenSchema.optional(),
+});
 export const confirmRecoveryEmailSchema = recoveryEmailSchema.extend({ code: emailCodeSchema });
+
+export const removeRecoveryEmailSchema = z
+  .object({ emailProofToken: emailProofTokenSchema.optional() })
+  .optional();
+
+export const changeCodeSchema = z.object({
+  action: z.enum(['change_recovery', 'delete_account']),
+  inbox: z.enum(['main', 'recovery']),
+});
+export const changeCodeVerifySchema = changeCodeSchema.extend({ code: emailCodeSchema });
 
 /** Signing in with the recovery email; `email` is the main one and only names the account. */
 export const recoverySignInRequestSchema = z.object({
@@ -414,4 +428,5 @@ export const deleteAccountSchema = z.object({
     .trim()
     .min(1, 'Please enter your exact account email to confirm deletion.'),
   confirmUnsettled: z.boolean().optional(),
+  emailProofToken: emailProofTokenSchema.optional(),
 });

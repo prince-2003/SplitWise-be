@@ -93,9 +93,9 @@ async function boot(t: any, deviceCount = 1) {
     return { status: res.status, json: text ? JSON.parse(text) : null, text };
   };
   const person = () => db.collections.persons[0];
-  const withRecovery = (address = RECOVERY) => {
+  const withRecovery = (address = RECOVERY, daysOld = 30) => {
     person().recoveryEmail = address;
-    person().recoveryEmailAddedAt = new Date();
+    person().recoveryEmailAddedAt = new Date(Date.now() - daysOld * 86_400_000);
   };
   /** Runs request + verify for a correct recovery address; returns everything sign-in needs. */
   const proveRecovery = async (recoveryEmail = RECOVERY) => {
@@ -114,13 +114,29 @@ async function boot(t: any, deviceCount = 1) {
 
 type Ctx = Awaited<ReturnType<typeof boot>>;
 
-const addRecovery = async (ctx: Ctx, email: string) => {
+const addRecovery = async (ctx: Ctx, email: string, emailProofToken?: string) => {
   await resetCoordinationAdapter();
-  const req = await ctx.call('POST', '/users/me/recovery-email/code', { email }, ctx.devices[0]);
+  const req = await ctx.call('POST', '/users/me/recovery-email/code', { email, emailProofToken }, ctx.devices[0]);
   assert.equal(req.status, 202, req.text);
-  const res = await ctx.call('PUT', '/users/me/recovery-email', { email, code: ctx.codes.at(-1)!.code }, ctx.devices[0]);
+  const res = await ctx.call('PUT', '/users/me/recovery-email', { email, code: ctx.codes.at(-1)!.code, emailProofToken }, ctx.devices[0]);
   await waitFor(5);
   return res;
+};
+
+type Action = 'change_recovery' | 'delete_account';
+const askChangeCode = (ctx: Ctx, action: Action, inbox: 'main' | 'recovery') =>
+  ctx.call('POST', '/users/me/change-code', { action, inbox }, ctx.devices[0]);
+
+/** Enters the code emailed to one of the account's own inboxes; returns the proof. */
+const proveChange = async (ctx: Ctx, action: Action, inbox: 'main' | 'recovery' = 'main'): Promise<string> => {
+  await resetCoordinationAdapter();
+  const req = await askChangeCode(ctx, action, inbox);
+  assert.equal(req.status, 202, req.text);
+  const ver = await ctx.call(
+    'POST', '/users/me/change-code/verify', { action, inbox, code: ctx.codes.at(-1)!.code }, ctx.devices[0]
+  );
+  assert.equal(ver.status, 200, ver.text);
+  return ver.json.emailProofToken;
 };
 
 describe('recovery email address helpers', () => {
@@ -191,8 +207,9 @@ describe('managing the recovery email', () => {
       assert.equal(res.json.code, 'RECOVERY_EMAIL_SAME');
     }
     ctx.withRecovery();
-    assert.equal((await ctx.call('POST', '/users/me/recovery-email/code', { email: RECOVERY }, ctx.devices[0])).status, 400);
-    assert.equal(ctx.codes.length, 0);
+    const emailProofToken = await proveChange(ctx, 'change_recovery');
+    assert.equal((await ctx.call('POST', '/users/me/recovery-email/code', { email: RECOVERY, emailProofToken }, ctx.devices[0])).status, 400);
+    assert.deepEqual(ctx.codes.map((c) => c.purpose), ['change_recovery']);
   });
 
   it('two accounts can use the same recovery address', async (t) => {
@@ -204,7 +221,7 @@ describe('managing the recovery email', () => {
   it('changing or removing tells the old address and the main one', async (t) => {
     const ctx = await boot(t);
     ctx.withRecovery();
-    assert.equal((await addRecovery(ctx, 'new.box@example.com')).status, 200);
+    assert.equal((await addRecovery(ctx, 'new.box@example.com', await proveChange(ctx, 'change_recovery'))).status, 200);
     const summary = () => ctx.notices.map((n) => [n.to, n.notice.kind, n.notice.to]);
     assert.deepEqual(summary(), [
       ['new.box@example.com', 'recovery_added', 'recovery'],
@@ -213,7 +230,8 @@ describe('managing the recovery email', () => {
     ]);
 
     ctx.notices.length = 0;
-    const removed = await ctx.call('DELETE', '/users/me/recovery-email', undefined, ctx.devices[0]);
+    const emailProofToken = await proveChange(ctx, 'change_recovery');
+    const removed = await ctx.call('DELETE', '/users/me/recovery-email', { emailProofToken }, ctx.devices[0]);
     assert.equal(removed.status, 200);
     assert.deepEqual(removed.json, { maskedEmail: null, addedAt: null });
     await waitFor(5);
@@ -245,9 +263,112 @@ describe('managing the recovery email', () => {
     assert.equal(data.profile.recoveryEmail, 'r•••p@outlook.com');
     assert.ok(data.profile.recoveryEmailAddedAt);
     assert.equal(JSON.stringify(data).includes(RECOVERY), false);
-    await deleteMyAccount(ctx.personId, { confirmEmail: MAIN });
+    await deleteMyAccount(ctx.personId, { confirmEmail: MAIN, emailProofToken: await proveChange(ctx, 'delete_account') });
     assert.equal(ctx.person().recoveryEmail, null);
     assert.equal(ctx.person().recoveryEmailAddedAt, null);
+  });
+});
+
+describe('changing the recovery email or deleting the account needs a code from an inbox of the account', () => {
+  const NEW_BOX = 'new.box@example.com';
+  const deleteWith = (ctx: Ctx, extra: object = {}) =>
+    ctx.call('DELETE', '/users/me', { confirmEmail: MAIN, ...extra }, ctx.devices[0]);
+
+  it('refuses without a proof, in words an older app can show, and changes nothing', async (t) => {
+    const ctx = await boot(t);
+    ctx.withRecovery();
+    const [device] = ctx.devices;
+    for (const [method, path, body] of [
+      ['POST', '/users/me/recovery-email/code', { email: NEW_BOX }],
+      ['PUT', '/users/me/recovery-email', { email: NEW_BOX, code: '123456' }],
+      ['DELETE', '/users/me/recovery-email', undefined],
+      ['DELETE', '/users/me', { confirmEmail: MAIN }],
+    ] as const) {
+      const res = await ctx.call(method, path, body, device);
+      // Not a 409: older apps read any 409 on deletion as "unsettled balances".
+      assert.equal(res.status, 403, `${method} ${path}`);
+      assert.equal(res.json.code, 'ACCOUNT_CHANGE_NEEDS_CODE');
+      assert.match(res.json.message, /code sent to your email\. Reload Splitr/);
+      const bad = await ctx.call(method, path, { ...body, emailProofToken: 'x'.repeat(43) }, device);
+      assert.deepEqual([bad.status, bad.json.code], [400, EMAIL_CODE_ERRORS.PROOF_INVALID], `${method} ${path}`);
+    }
+    assert.equal(ctx.person().recoveryEmail, RECOVERY);
+    assert.equal(ctx.person().email, MAIN);
+    assert.equal(ctx.codes.length, 0);
+  });
+
+  for (const inbox of ['main', 'recovery'] as const) {
+    it(`a code from the ${inbox} inbox is enough, once and only for what it was sent for`, async (t) => {
+      const ctx = await boot(t);
+      ctx.withRecovery();
+      const [device] = ctx.devices;
+      const change = await proveChange(ctx, 'change_recovery', inbox);
+      assert.deepEqual([ctx.codes[0].to, ctx.codes[0].purpose], [inbox === 'main' ? MAIN : RECOVERY, 'change_recovery']);
+      assert.equal((await deleteWith(ctx, { emailProofToken: change })).status, 400);
+
+      // A wrong code for the new address does not use up the proof.
+      await resetCoordinationAdapter();
+      await ctx.call('POST', '/users/me/recovery-email/code', { email: NEW_BOX, emailProofToken: change }, device);
+      const { code } = ctx.codes.at(-1)!;
+      const put = (typed: string) =>
+        ctx.call('PUT', '/users/me/recovery-email', { email: NEW_BOX, code: typed, emailProofToken: change }, device);
+      assert.equal((await put(code === '000000' ? '111111' : '000000')).status, 400);
+      assert.equal((await put(code)).status, 200);
+      assert.equal(ctx.person().recoveryEmail, NEW_BOX);
+      const again = await ctx.call('DELETE', '/users/me/recovery-email', { emailProofToken: change }, device);
+      assert.equal(again.status, 400);
+
+      ctx.withRecovery();
+      const emailProofToken = await proveChange(ctx, 'delete_account', inbox);
+      assert.equal((await ctx.call('DELETE', '/users/me/recovery-email', { emailProofToken }, device)).status, 400);
+      assert.equal((await deleteWith(ctx, { emailProofToken })).status, 200);
+      assert.notEqual(ctx.person().email, MAIN);
+    });
+  }
+
+  it('a recovery email added in the last week cannot confirm anything yet; the main inbox can', async (t) => {
+    const ctx = await boot(t);
+    ctx.withRecovery(RECOVERY, 6);
+    for (const action of ['change_recovery', 'delete_account'] as const) {
+      const res = await askChangeCode(ctx, action, 'recovery');
+      assert.deepEqual([res.status, res.json.code], [403, 'RECOVERY_EMAIL_TOO_NEW']);
+    }
+    assert.equal(ctx.codes.length, 0);
+    // A proof from before the address was replaced is no use either.
+    ctx.withRecovery();
+    const old = await proveChange(ctx, 'delete_account', 'recovery');
+    ctx.withRecovery(NEW_BOX, 0);
+    assert.equal((await deleteWith(ctx, { emailProofToken: old })).status, 400);
+    assert.equal((await deleteWith(ctx, { emailProofToken: await proveChange(ctx, 'delete_account') })).status, 200);
+  });
+
+  it('works without a recovery email, and asks about unsettled balances before the code', async (t) => {
+    const ctx = await boot(t);
+    assert.equal((await askChangeCode(ctx, 'delete_account', 'recovery')).status, 400);
+    const groupId = newObjectId();
+    ctx.db.collections.groups.push({ _id: groupId, name: 'Trip', members: [ctx.personId], groupSecret: 's' });
+    ctx.db.collections.balances.push({ _id: newObjectId(), person: ctx.personId, group: groupId, amount: 5, amountPaise: 500, publicKeys: [] });
+    assert.equal((await deleteWith(ctx)).json.code, 'UNSETTLED_BALANCES');
+    assert.equal((await deleteWith(ctx, { confirmUnsettled: true })).status, 403);
+    const emailProofToken = await proveChange(ctx, 'delete_account');
+    assert.equal((await deleteWith(ctx, { emailProofToken })).status, 409);
+    assert.equal((await deleteWith(ctx, { emailProofToken, confirmUnsettled: true })).status, 200);
+  });
+
+  it('nobody is stuck: an account that never confirmed any inbox can still be deleted', async (t) => {
+    const ctx = await boot(t);
+    ctx.person().emailVerifiedAt = null;
+    assert.equal((await deleteWith(ctx)).status, 200);
+  });
+
+  it('these codes cannot be asked for or used without a signed-in trusted device', async (t) => {
+    const ctx = await boot(t);
+    for (const path of ['/users/me/change-code', '/users/me/change-code/verify']) {
+      assert.equal((await ctx.call('POST', path, { action: 'delete_account', inbox: 'main', code: '123456' })).status, 401);
+    }
+    for (const purpose of ['change_recovery', 'delete_account']) {
+      assert.equal((await ctx.call('POST', '/users/email-code/request', { email: MAIN, purpose })).status, 400);
+    }
   });
 });
 
@@ -435,6 +556,8 @@ describe('emails share one safe layout', () => {
     renderCodeEmail('123456', 'group_recovery'),
     renderCodeEmail('123456', 'recovery_add', account),
     renderCodeEmail('123456', 'recovery_sign_in', account),
+    renderCodeEmail('123456', 'change_recovery', account),
+    renderCodeEmail('123456', 'delete_account', account),
     ...(['main', 'recovery'] as const).flatMap((to) => [
       renderNoticeEmail({ kind: 'recovery_added', to, account, recovery }),
       renderNoticeEmail({ kind: 'recovery_changed', to, account, recovery, newRecovery: 'n•••w@example.com' }),
