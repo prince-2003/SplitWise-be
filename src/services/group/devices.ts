@@ -53,7 +53,10 @@ async function isKidActiveInOtherGroups(
   });
 }
 
-/** Generates a 5-minute single-use token so an existing device can authorize a second device. */
+/**
+ * Generates a single-use link token: 5 minutes for a member's own link, 15 for an owner's recovery
+ * link, whose receiver also has to wait for an emailed code.
+ */
 export const createDeviceLinkToken = async (
   groupId: string,
   personId: string,
@@ -61,7 +64,8 @@ export const createDeviceLinkToken = async (
   creatorKid?: string
 ): Promise<{ linkToken: string; expiresAt: Date }> => {
   const linkToken = generateToken();
-  const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+  const minutes = !trusted && !creatorKid ? 15 : 5;
+  const expiresAt = new Date(Date.now() + minutes * 60 * 1000);
   const updated = await Balance.findOneAndUpdate(
     { group: groupId, person: personId },
     {

@@ -118,7 +118,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
   - `POST /groups/:groupId/claim` atomically consumes a single-use hashed `claimToken` bound to a specific member slot. Claim tokens expire after `CLAIM_TOKEN_TTL_DAYS` (default 14); an expired token returns a distinct error message from `contract/errors.ts`. `POST /groups/:groupId/members/:personId/invite` (any member) re-issues a fresh claim token for a member who has not claimed yet.
   - `POST /groups/:groupId/join` lets new people self-join using the shared `groupSecret`, which expires after `GROUP_INVITE_TTL_DAYS` (default 30).
   - `GET /groups/:groupId/invite` returns the current `groupSecret` and **auto-rotates it once expired**; `POST /groups/:groupId/invite/rotate` (owner-only) rotates immediately (members are notified via WS `query:invalidate`). Rotating `groupSecret` does **not** break already-verified members' ECDSA HTTP/WS sessions.
-  - Account links and device links (`?accountLink=`, `?link=`) are valid for 5 minutes.
+  - Account links and device links (`?accountLink=`, `?link=`) are valid for 5 minutes (an owner's recovery link for 15).
 
 ### Feature: Group Governance (Kick, Leave, Edit, Archive, Ownership Transfer)
 - **Why it was created:** Groups evolve over time — owners leave, typos happen, settled trips finish, or inactive/removed members need cleanup without corrupting unsettled ledgers or stalling a group when the creator disappears.
@@ -128,7 +128,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
   - **Departure cleanup:** when a member leaves, is kicked or deleted, their pending settlements become `cancelled` and pending expenses that reference them become `rejected` (section 5).
   - **Kick / Leave (`DELETE /groups/:groupId/members/:personId`, `POST /groups/:groupId/leave`):** Only **settled** members (zero paise balance) can leave or be kicked; kicking rotates `groupSecret`, clears the member's `Balance.publicKeys[]`, and emits `group:kicked` over WS.
   - **Ownership Transfer (`PATCH /groups/:groupId/owner`):** Owner transfers ownership to another active member who has already claimed at least one device key. When an owner's **account is deleted**, ownership passes automatically to the longest-standing remaining member (earliest in `members`; `pickLongestStandingSuccessorOwner` in `src/services/user.ts`).
-  - **Owner Lost-Device Recovery (`POST /groups/:groupId/members/:personId/recover`):** Owner issues a 5-minute single-use `?link=` token for a member who lost group access (`trustedForAccount: false`). Opening it needs a code sent to the member's own email, so the owner cannot use it (`docs/EMAIL_VERIFICATION.md` 3.5a).
+  - **Owner Lost-Device Recovery (`POST /groups/:groupId/members/:personId/recover`):** Owner issues a 15-minute single-use `?link=` token for a member who lost group access (`trustedForAccount: false`). Opening it needs a code sent to the member's own email, so the owner cannot use it (`docs/EMAIL_VERIFICATION.md` 3.5a).
 
 ### Feature: Recurring Flatmate Templates
 - **Why it was created:** Shared apartments repeatedly log the same monthly split (rent, Wi-Fi, utilities, maid/cook) with the same participant shares.

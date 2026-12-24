@@ -210,7 +210,7 @@ group + invitee per hour -> `429 INVITE_REISSUE_RATE_LIMITED` with `retryAfterSe
 
 ### 3.5a Owner recovery links
 
-`POST /groups/:groupId/members/:personId/recover` gives the group owner a 5-minute link for a member who
+`POST /groups/:groupId/members/:personId/recover` gives the group owner a 15-minute link for a member who
 lost their devices. The owner sees that link, so it proves nothing about who opens it.
 `POST /groups/:groupId/devices/complete` therefore needs an `emailProofToken` (purpose `group_recovery`)
 for the **member's stored email**:
