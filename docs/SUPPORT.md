@@ -18,7 +18,7 @@ check that nothing else is blocking it.
 | Lost the device and the email | If they set a recovery email: "I already use Splitr", then "I don't have my devices". It needs only that inbox. Otherwise refuse. Identity cannot be proven. |
 | A wrong expense its creator won't fix | Ask other members to flag it first. Then `delete-expense <groupId> <expenseId>`. |
 | Group owner vanished | `show <member email>` to get ids, then `transfer-owner <groupId> <personId>`. The new owner needs a device. |
-| Delete my account and I can't sign in | Verify the address, then `delete-account <email>` (add `--unsettled` only if they accept it). |
+| Delete my account and I can't sign in, or can't read either inbox for the code | Verify the address, then `delete-account <email>` (add `--unsettled` only if they accept it). |
 | Someone is abusing the app | `suspend <email>`. Reverse with `unsuspend <email>`. It cuts off access; their name and past expenses stay visible to their groups. |
 | Balances look wrong | `check-ledger`. A mismatch is a bug: investigate, don't patch the number. |
 
