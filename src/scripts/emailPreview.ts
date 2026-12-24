@@ -14,6 +14,7 @@ import {
   type NoticeEmail,
   type RenderedEmail,
 } from '@/utils/email/template';
+import { SECURITY_ALERT_EVENTS } from '@contract/index';
 
 const [outArg] = process.argv.slice(2);
 if (!outArg) {
@@ -43,6 +44,12 @@ for (const to of ['main', 'recovery'] as const) {
   for (const notice of notices) {
     emails.push([`Notice: ${notice.kind}, to the ${to} address`, renderNoticeEmail(notice)]);
   }
+}
+
+for (const event of SECURITY_ALERT_EVENTS) {
+  const at = new Date('2026-12-23T09:30:00Z');
+  const notice: NoticeEmail = { kind: 'security_alert', to: 'main', account, event, deviceLabel: 'Chrome on Android', at };
+  emails.push([`Notice: ${event}`, renderNoticeEmail(notice)]);
 }
 
 // Browsers can't resolve cid: references, so the attached logo becomes a data: URI.

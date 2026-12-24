@@ -6,6 +6,7 @@ import {
   WEBAUTHN_CHALLENGE_TTL_MS,
   WebAuthnChallenge,
 } from '@/models/webauthnChallenge';
+import { announceAccountAccess } from '@/services/accountAlerts';
 import { completeTrustedDeviceRecovery } from '@/services/deviceAuth';
 import { assertDeviceChoice } from '@/services/deviceAuth/shared';
 import { DeviceLimitOptions, parsePublicKeyJwk } from '@/utils/deviceKeys';
@@ -218,6 +219,8 @@ export async function verifyPasskeyLogin(
       },
     }
   );
+
+  announceAccountAccess(personId, 'passkey_sign_in', kid);
 
   passkeyLogger.info('passkey.login_verified', {
     personId,

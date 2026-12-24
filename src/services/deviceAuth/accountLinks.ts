@@ -1,6 +1,7 @@
 import { Balance } from "@/models/balance";
 import { DeviceAuthRequest } from "@/models/deviceAuth";
 import { Person } from "@/models/user";
+import { announceAccountAccess } from "@/services/accountAlerts";
 import { generateToken, sha256Hex } from "@/utils/crypto";
 import { DeviceLimitOptions, matchesKid, parsePublicKeyJwk } from "@/utils/deviceKeys";
 import { BadRequestError, NotFoundError } from "@/utils/errors";
@@ -120,6 +121,7 @@ export const completeAccountLink = async (
   );
   await clearPendingApprovalsForPerson(personId, { personId, kid });
   emitAccountInvalidation(personId, { personId, kid });
+  announceAccountAccess(personId, "link_sign_in", kid);
 
   deviceAuthLogger.info("device_auth.account_link_completed", {
     personId,

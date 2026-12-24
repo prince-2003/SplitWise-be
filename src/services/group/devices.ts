@@ -4,6 +4,7 @@ import { Group } from "@/models/group";
 import { Person } from "@/models/user";
 import { computeKid, generateToken } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
+import { announceAccountAccess } from "@/services/accountAlerts";
 import { assertDeviceChoice } from "@/services/deviceAuth/shared";
 import {
   consumeEmailProof,
@@ -271,6 +272,9 @@ export const completeDeviceLink = async (
     ],
     { personId: personIdStr, kid }
   );
+
+  // A group-only device cannot reach the account.
+  if (trustedForAccount) announceAccountAccess(personIdStr, "link_sign_in", kid);
 
   groupLogger.info("group.device_link_completed", {
     groupId,

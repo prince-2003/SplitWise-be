@@ -101,6 +101,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **What it does:**
   - **Passkeys (`src/routers/passkey.ts`, `src/services/passkey/*`):** Powered by `@simplewebauthn/server` (`MAX_PASSKEYS = 10`). Relying party and origins come from `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGINS` (required in production). Authenticated trusted devices register/list/delete passkeys; unauthenticated browsers recover via `/users/passkeys/login/options` + `/login/verify`, which binds the browser's fresh ECDSA public key across all groups via `completeTrustedDeviceRecovery`.
   - **Recovery Codes (`src/routers/recoveryCodes.ts`, `src/services/recoveryCodes.ts`):** Generates `RECOVERY_CODE_COUNT = 8` codes formatted `XXXX-XXXX-XXXX` using unambiguous 32-char Crockford Base32 (`RECOVERY_CODE_ALPHABET`, `RECOVERY_CODE_LENGTH = 12`). Only peppered HMAC hashes are stored; plaintext codes are returned once and redacted in logs. Recovery via `POST /users/recovery-codes/recover` enforces per-IP (`10 / 15 min`), per-email-and-network (`8 / 15 min`) and per-email (`100 / 15 min`) rate limits.
+  - **Alerts (`src/services/accountAlerts.ts`):** a sign-in with a passkey, backup code, account link or account-wide group link, a new passkey and new backup codes are announced: email to the main inbox, push and a WS `account:security_alert` to the other trusted devices. Sent after the change is stored; a failed one is logged and undoes nothing. Recovery email sign-ins have their own (`docs/EMAIL_VERIFICATION.md` 3.8).
 
 ---
 

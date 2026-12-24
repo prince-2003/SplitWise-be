@@ -8,6 +8,7 @@ import {
   notifyNewApprovalRequest as _notifyNewApprovalRequest,
   notifyQueryInvalidation as _notifyQueryInvalidation,
   notifyRecoverySignIn as _notifyRecoverySignIn,
+  notifySecurityAlert as _notifySecurityAlert,
   notifyTrustedQueryInvalidation as _notifyTrustedQueryInvalidation,
   type QueryInvalidationActor,
 } from "./broadcast";
@@ -24,6 +25,7 @@ const notifyDeviceRevoked = _notifyDeviceRevoked;
 const notifyGroupKicked = _notifyGroupKicked;
 const notifyMemberRecoveryIssued = _notifyMemberRecoveryIssued;
 const notifyRecoverySignIn = _notifyRecoverySignIn;
+const notifySecurityAlert = _notifySecurityAlert;
 const notifyAccountDeleted = _notifyAccountDeleted;
 const notifyQueryInvalidation = _notifyQueryInvalidation;
 const notifyTrustedQueryInvalidation = _notifyTrustedQueryInvalidation;
@@ -38,6 +40,7 @@ export {
   notifyGroupKicked,
   notifyMemberRecoveryIssued,
   notifyRecoverySignIn,
+  notifySecurityAlert,
   notifyAccountDeleted,
   notifyQueryInvalidation,
   notifyTrustedQueryInvalidation,

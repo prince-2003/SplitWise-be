@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from 'crypto';
 import mongoose from 'mongoose';
 import { Person } from '@/models/user';
+import { announceAccountAccess } from '@/services/accountAlerts';
 import { completeTrustedDeviceRecovery } from '@/services/deviceAuth';
 import { assertDeviceChoice } from '@/services/deviceAuth/shared';
 import { sha256Hex } from '@/utils/crypto';
@@ -144,6 +145,8 @@ export async function generateRecoveryCodesForPerson(
     actor
   );
 
+  announceAccountAccess(personId, 'backup_codes_created', actor?.kid);
+
   recoveryLogger.info('recovery_codes.generated', {
     personId,
     count: RECOVERY_CODE_COUNT,
@@ -243,6 +246,8 @@ export async function recoverWithCode(input: {
     }
     throw err;
   }
+
+  announceAccountAccess(personId, 'backup_code_sign_in', kid);
 
   recoveryLogger.info('recovery_codes.recovered', {
     personId,

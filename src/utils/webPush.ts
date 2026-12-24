@@ -8,6 +8,7 @@ import type { NoticeKind } from '@/models/nudge';
 import { Person } from '@/models/user';
 import { getCoordinationAdapter } from '@/utils/coordination';
 import { logger, serializeError } from '@/utils/logger';
+import type { SecurityAlertEvent } from '@contract/index';
 import type { LookupFunction } from 'net';
 
 /** `dns.lookup` callback; Node calls it in either shape. */
@@ -538,6 +539,49 @@ export function sendRecoverySignInPush(personId: string, deviceLabel?: string | 
   });
 }
 
+export interface SecurityAlertPushPayload {
+  kind: 'security_alert';
+  title: string;
+  body: string;
+  tag: 'splitr-security-alert';
+  url: '/';
+}
+
+const SECURITY_ALERT_PUSH: Record<SecurityAlertEvent, (device: string) => [title: string, what: string]> = {
+  passkey_sign_in: (device) => ['New device signed in', `A passkey was used to sign in on ${device}.`],
+  backup_code_sign_in: (device) => ['New device signed in', `A backup code was used to sign in on ${device}.`],
+  link_sign_in: (device) => ['New device signed in', `A sign-in link was used on ${device}.`],
+  passkey_added: () => ['Passkey added', 'A passkey was added to your account.'],
+  backup_codes_created: () => ['New backup codes', 'New backup codes were created for your account.'],
+};
+
+export function buildSecurityAlertPushPayload(
+  event: SecurityAlertEvent,
+  deviceLabel?: string | null
+): SecurityAlertPushPayload {
+  const [title, what] = SECURITY_ALERT_PUSH[event](sanitizePushDeviceLabel(deviceLabel));
+  return {
+    kind: 'security_alert',
+    title,
+    body: `${what} If this wasn't you, open Splitr and check your devices, passkeys and backup codes.`,
+    tag: 'splitr-security-alert',
+    url: '/',
+  };
+}
+
+/** To every trusted device except the one that did it. */
+export function sendSecurityAlertPush(
+  personId: string,
+  { event, kid, deviceLabel }: { event: SecurityAlertEvent; kid?: string; deviceLabel?: string }
+) {
+  return deliverPush(personId, buildSecurityAlertPushPayload(event, deviceLabel), {
+    urgency: 'high',
+    topic: pushTopicFor('security_alert', personId),
+    onlyTrustedDevices: true,
+    exceptKid: kid,
+  });
+}
+
 export type PushKind =
   | 'nudge'
   | 'settlement_pending'
@@ -546,7 +590,8 @@ export type PushKind =
   | NoticeKind
   | 'member_recovery_issued'
   | 'device_approval_request'
-  | 'recovery_sign_in';
+  | 'recovery_sign_in'
+  | 'security_alert';
 
 /**
  * Push-service collapse key: an undelivered message for the same kind+group is
@@ -651,7 +696,13 @@ export async function sendDeviceApprovalPush(
 async function deliverPush(
   personId: string,
   safePayload: { kind: PushKind },
-  opts: { urgency: Urgency; topic: string; ttlSeconds?: number; onlyTrustedDevices?: boolean }
+  opts: {
+    urgency: Urgency;
+    topic: string;
+    ttlSeconds?: number;
+    onlyTrustedDevices?: boolean;
+    exceptKid?: string;
+  }
 ): Promise<{ enabled: boolean; sent: number; pruned: number }> {
   const cfg = getVapidConfig();
   if (!cfg.enabled || !cfg.publicKey || !cfg.privateKey) {
@@ -666,6 +717,7 @@ async function deliverPush(
     );
     subs = subs.filter((s) => !s?.kid || trustedKids.has(s.kid));
   }
+  if (opts.exceptKid) subs = subs.filter((s) => s?.kid !== opts.exceptKid);
   if (subs.length === 0) {
     return { enabled: true, sent: 0, pruned: 0 };
   }

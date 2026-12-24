@@ -13,7 +13,18 @@ export const WS_SERVER_EVENTS = {
   GROUP_KICKED: 'group:kicked',
   GROUP_MEMBER_RECOVERY_ISSUED: 'group:member_recovery_issued',
   ACCOUNT_RECOVERY_SIGN_IN: 'account:recovery_sign_in',
+  ACCOUNT_SECURITY_ALERT: 'account:security_alert',
 } as const;
+
+/** `event` values carried by `account:security_alert`: a new way into the account was used or made. */
+export const SECURITY_ALERT_EVENTS = [
+  'passkey_sign_in',
+  'backup_code_sign_in',
+  'link_sign_in',
+  'passkey_added',
+  'backup_codes_created',
+] as const;
+export type SecurityAlertEvent = (typeof SECURITY_ALERT_EVENTS)[number];
 
 export const WS_CLIENT_EVENTS = {
   AUTH_DEVICE: 'auth_device',

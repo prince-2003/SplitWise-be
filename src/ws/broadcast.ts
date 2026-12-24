@@ -8,7 +8,7 @@ import {
   sendJson,
   userSockets,
 } from "./rooms";
-import { WS_SERVER_EVENTS } from "@contract/index";
+import { WS_SERVER_EVENTS, type SecurityAlertEvent } from "@contract/index";
 
 export const WS_BROADCAST_CHANNEL = "splitr:ws:broadcast";
 
@@ -191,6 +191,26 @@ export function deliverRecoverySignInLocal(personId: string, event: RecoverySign
   );
 }
 
+export interface SecurityAlert {
+  event: SecurityAlertEvent;
+  /** The device that did it; it is not alerted about itself. */
+  kid?: string;
+  deviceLabel?: string;
+}
+
+/** Security alert to the account's other devices about a new way in that was used or made. */
+export function deliverSecurityAlertLocal(personId: string, alert: SecurityAlert): boolean {
+  return sendToTrustedSockets(
+    personId,
+    {
+      type: WS_SERVER_EVENTS.ACCOUNT_SECURITY_ALERT,
+      event: alert.event,
+      ...(alert.deviceLabel ? { deviceLabel: alert.deviceLabel } : {}),
+    },
+    alert.kid
+  );
+}
+
 function sendToTrustedSockets(
   personId: string,
   payload: Record<string, unknown>,
@@ -280,6 +300,7 @@ export type BroadcastEvent =
   | { kind: "account_deleted"; personId: string }
   | { kind: "member_recovery_issued"; personId: string; event: Parameters<typeof deliverMemberRecoveryIssuedLocal>[1] }
   | { kind: "recovery_sign_in"; personId: string; event: RecoverySignInEvent }
+  | { kind: "security_alert"; personId: string; event: SecurityAlert }
   | {
       kind: "query_invalidate";
       personIds: string[];
@@ -304,6 +325,8 @@ export function dispatchBroadcastEvent(event: BroadcastEvent): void {
     deliverMemberRecoveryIssuedLocal(event.personId, event.event);
   } else if (event.kind === "recovery_sign_in") {
     deliverRecoverySignInLocal(event.personId, event.event);
+  } else if (event.kind === "security_alert") {
+    deliverSecurityAlertLocal(event.personId, event.event);
   } else if (event.kind === "query_invalidate") {
     deliverQueryInvalidationLocal(
       event.personIds,
@@ -410,6 +433,11 @@ export function notifyRecoverySignIn(personId: string, event: RecoverySignInEven
     personId,
     event,
   });
+  return true;
+}
+
+export function notifySecurityAlert(personId: string, event: SecurityAlert): boolean {
+  void getCoordinationAdapter().publish(WS_BROADCAST_CHANNEL, { kind: "security_alert", personId, event });
   return true;
 }
 

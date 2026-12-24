@@ -1,6 +1,7 @@
 import { randomBytes } from 'crypto';
 import type { RegistrationResponseJSON } from '@simplewebauthn/server';
 import { IPersonPasskey, Person } from '@/models/user';
+import { announceAccountAccess } from '@/services/accountAlerts';
 import {
   WEBAUTHN_CHALLENGE_TTL_MS,
   WebAuthnChallenge,
@@ -204,6 +205,8 @@ export async function verifyPasskeyRegistration(
     [['account', 'passkeys']],
     actor
   );
+
+  announceAccountAccess(personId, 'passkey_added', actor?.kid);
 
   passkeyLogger.info('passkey.registered', {
     personId,

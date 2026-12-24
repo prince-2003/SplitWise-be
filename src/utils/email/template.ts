@@ -9,6 +9,7 @@
  * Every value is HTML-escaped by the layout. Colours are the design system's light and dark tokens.
  */
 
+import type { SecurityAlertEvent } from '@contract/index';
 import { SPLITR_LOGO_CID, SPLITR_LOGO_FILENAME, SPLITR_LOGO_PNG_BASE64 } from './logo';
 
 export type CodeEmailPurpose =
@@ -254,11 +255,12 @@ export function renderCodeEmail(
 }
 
 /** `account` and `recovery` are the masked main and recovery address; `to` is which of them reads it. */
-export type NoticeEmail = { to: 'main' | 'recovery'; account: string; recovery: string } & (
-  | { kind: 'recovery_added' }
-  | { kind: 'recovery_changed'; newRecovery: string }
-  | { kind: 'recovery_removed' }
-  | { kind: 'recovery_sign_in'; deviceLabel?: string; removedDevice?: string; at: Date }
+export type NoticeEmail = { to: 'main' | 'recovery'; account: string } & (
+  | { kind: 'recovery_added'; recovery: string }
+  | { kind: 'recovery_changed'; recovery: string; newRecovery: string }
+  | { kind: 'recovery_removed'; recovery: string }
+  | { kind: 'recovery_sign_in'; recovery: string; deviceLabel?: string; removedDevice?: string; at: Date }
+  | { kind: 'security_alert'; event: SecurityAlertEvent; deviceLabel?: string; at: Date }
 );
 
 /** Typed by whoever signs in: without dots, slashes or colons a mail app cannot turn it into a link. */
@@ -279,10 +281,54 @@ const CHECK_DEVICES =
 const NOT_YOURS =
   "If you don't know this account, you don't need to do anything.";
 
+const SECURITY_ALERT_COPY: Record<
+  SecurityAlertEvent,
+  (account: string) => Pick<EmailContent, 'subject' | 'heading' | 'intro'>
+> = {
+  passkey_sign_in: (account) => ({
+    subject: 'New sign-in to your Splitr account',
+    heading: 'A device signed in',
+    intro: `A device signed in to ${account} with a passkey.`,
+  }),
+  backup_code_sign_in: (account) => ({
+    subject: 'New sign-in to your Splitr account',
+    heading: 'A device signed in',
+    intro: `A device signed in to ${account} with one of its backup codes. That code no longer works.`,
+  }),
+  link_sign_in: (account) => ({
+    subject: 'New sign-in to your Splitr account',
+    heading: 'A device signed in',
+    intro: `A device signed in to ${account} with a link or QR code made on one of its devices.`,
+  }),
+  passkey_added: (account) => ({
+    subject: 'A passkey was added to your Splitr account',
+    heading: 'Passkey added',
+    intro: `A new passkey can now sign in to ${account}.`,
+  }),
+  backup_codes_created: (account) => ({
+    subject: 'New backup codes for your Splitr account',
+    heading: 'New backup codes',
+    intro: `New backup codes were created for ${account}. Older ones no longer work.`,
+  }),
+};
+
 function noticeContent(n: NoticeEmail): EmailContent {
   const forMain = n.to === 'main';
   const accountRow: [string, string] = ['Account', n.account];
   switch (n.kind) {
+    case 'security_alert': {
+      const copy = SECURITY_ALERT_COPY[n.event](n.account);
+      return {
+        ...copy,
+        preheader: copy.intro,
+        details: [
+          ['Device', deviceName(n.deviceLabel)],
+          ['Time', formatUtc(n.at)],
+        ],
+        important:
+          "If this wasn't you, open Splitr on a device you trust and go to Devices. Sign out every device and remove any passkeys you don't recognise, then create new backup codes.",
+      };
+    }
     case 'recovery_added':
       return forMain
         ? {
