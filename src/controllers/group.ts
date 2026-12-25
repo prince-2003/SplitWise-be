@@ -13,8 +13,6 @@ import {
   rotateGroupInviteSecret,
   createDeviceLinkToken,
   completeDeviceLink,
-  listMyDevices,
-  revokeMyDevice,
   createMemberRecoveryToken,
   kickMember,
   leaveGroup,
@@ -200,23 +198,6 @@ export const rotateInviteSecretHandler = async (req: Request, res: Response) => 
   }
 };
 
-export const createDeviceLinkHandler = async (req: Request, res: Response) => {
-  try {
-    const { groupId } = req.params;
-    const verifiedPersonId: string = res.locals.verifiedPersonId;
-    const result = await createDeviceLinkToken(
-      groupId,
-      verifiedPersonId,
-      Boolean(res.locals.verifiedKeyTrusted),
-      res.locals.verifiedKeyKid
-    );
-    await persistIdempotency(groupId, verifiedPersonId, res, 200, result);
-    return res.status(200).json(result);
-  } catch (error) {
-    return sendErrorResponse(res, error);
-  }
-};
-
 export const completeDeviceLinkHandler = async (req: Request, res: Response) => {
   try {
     const { groupId } = req.params;
@@ -230,38 +211,6 @@ export const completeDeviceLinkHandler = async (req: Request, res: Response) => 
       emailProofToken
     );
     return res.status(200).json(result);
-  } catch (error) {
-    return sendErrorResponse(res, error);
-  }
-};
-
-export const listMyDevicesHandler = async (req: Request, res: Response) => {
-  try {
-    const { groupId } = req.params;
-    const verifiedPersonId: string = res.locals.verifiedPersonId;
-    const devices = await listMyDevices(groupId, verifiedPersonId);
-    return res.status(200).json(devices);
-  } catch (error) {
-    return sendErrorResponse(res, error);
-  }
-};
-
-export const revokeMyDeviceHandler = async (req: Request, res: Response) => {
-  try {
-    const { groupId, kid } = req.params;
-    const verifiedPersonId: string = res.locals.verifiedPersonId;
-    const callerTrusted = Boolean(
-      res.locals.auth?.trustedForAccount ?? res.locals.verifiedKeyTrusted
-    );
-    await revokeMyDevice(
-      groupId,
-      verifiedPersonId,
-      kid,
-      { personId: verifiedPersonId, kid: res.locals.verifiedKeyKid },
-      { callerTrusted }
-    );
-    await persistIdempotency(groupId, verifiedPersonId, res, 204, null);
-    return res.status(204).send();
   } catch (error) {
     return sendErrorResponse(res, error);
   }

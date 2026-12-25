@@ -3,7 +3,6 @@ import {
   archiveGroupHandler,
   claimMemberTokenHandler,
   completeDeviceLinkHandler,
-  createDeviceLinkHandler,
   createGroupHandler,
   createNudgeHandler,
   createTemplateHandler,
@@ -15,11 +14,9 @@ import {
   joinGroupHandler,
   kickMemberHandler,
   leaveGroupHandler,
-  listMyDevicesHandler,
   listTemplatesHandler,
   previewClaimHandler,
   recoverMemberDeviceHandler,
-  revokeMyDeviceHandler,
   rotateInviteSecretHandler,
   transferOwnershipHandler,
   updateGroupHandler,
@@ -156,40 +153,13 @@ groupRouter.post(
   rotateInviteSecretHandler
 );
 
-// Multi-device linking: Device A generates a 5-min linkToken; Device B exchanges it for its own publicKey
-groupRouter.post(
-  '/:groupId/devices/link',
-  validateObjectIdParams('groupId'),
-  authenticateGroupDevice,
-  requireGroupMember,
-  enforceIdempotency,
-  createDeviceLinkHandler
-);
-
+// Device B exchanges a link token (from an owner's recovery link) for its own publicKey
 groupRouter.post(
   '/:groupId/devices/complete',
   validateObjectIdParams('groupId'),
   verifyInviteSecret,
   validateBody(completeDeviceLinkSchema),
   completeDeviceLinkHandler
-);
-
-// List & revoke your own linked devices
-groupRouter.get(
-  '/:groupId/devices',
-  validateObjectIdParams('groupId'),
-  authenticateGroupDevice,
-  requireGroupMember,
-  listMyDevicesHandler
-);
-
-groupRouter.delete(
-  '/:groupId/devices/:kid',
-  validateObjectIdParams('groupId'),
-  authenticateGroupDevice,
-  requireGroupMember,
-  enforceIdempotency,
-  revokeMyDeviceHandler
 );
 
 // Group Owner Recovery: issue a 5-min recovery link for a member who lost all devices

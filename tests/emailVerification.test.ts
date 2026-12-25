@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'http';
 import { createECDH, generateKeyPairSync, randomBytes } from 'crypto';
+import { createDeviceLinkToken } from '@/services/group/devices';
 import { createApp } from '@/app';
 import { Person } from '@/models/user';
 import {
@@ -718,9 +719,9 @@ describe('owner recovery links', () => {
       const groupOnly = generateTestKeyPair();
       h.db.collections.balances.find((b) => String(b.group) === groupId).publicKeys.push(balanceKey(groupOnly, false));
       for (const [keyPair, trusted] of [[kai.keyPair, true], [groupOnly, false]] as const) {
-        const link = await signedFetch(h.baseUrl, 'POST', `/groups/${groupId}/devices/link`, { ...kai, keyPair });
+        const link = await createDeviceLinkToken(groupId, kai.personId, trusted, keyPair.kid);
         const done = await post(h.baseUrl, `/groups/${groupId}/devices/complete`, {
-          linkToken: link.json.linkToken, publicKeyJwk: generateTestKeyPair().publicKeyJwk,
+          linkToken: link.linkToken, publicKeyJwk: generateTestKeyPair().publicKeyJwk,
         }, { 'x-group-secret': g.json.groupSecret });
         assert.equal(done.status, 200, JSON.stringify(done.json));
         assert.equal(done.json.trustedForAccount, trusted);

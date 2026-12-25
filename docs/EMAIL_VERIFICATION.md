@@ -244,8 +244,8 @@ for the **member's stored email**:
 * With the proof -> a group-only key (`trustedForAccount: false`). Link and proof are used up in the same transaction.
 * `group_recovery` codes do nothing else: they cannot sign in or verify an account, and sign-in codes do not
   open a recovery link.
-* Links a member makes for their own device (`POST /devices/link`) need no code. The server tells them apart
-  by `Balance.deviceLinkKid`: the signing device for a member's own link, `null` for an owner's.
+* Only the owner's recovery link is issued now (`Balance.deviceLinkKid: null`). `completeDeviceLink` still handles
+  a member's own link (`deviceLinkKid` set to the signing device), though no route creates one.
 
 ### 3.6 Signing out / switching accounts on a device
 

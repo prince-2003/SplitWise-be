@@ -38,7 +38,7 @@ This document describes the complete v2 API contract, ECDSA P-256 authentication
   ```
 
 ### Idempotency (`enforceIdempotency`)
-- Applied to all account-scoped ECDSA endpoints (`/users/me/groups`, `/users/device-auth/*` authenticated routes) and all group-scoped ECDSA mutations (`POST /members`, `PATCH /me`, `GET /invite`, `POST /invite/rotate`, `POST /devices/link`, `GET /devices`, `DELETE /devices/:kid`, `POST /members/:personId/recover`, `DELETE /members/:personId`, `POST/PUT/DELETE /expenses*`, `POST /settlements`).
+- Applied to all account-scoped ECDSA endpoints (`/users/me/groups`, `/users/device-auth/*` authenticated routes) and all group-scoped ECDSA mutations (`POST /members`, `PATCH /me`, `GET /invite`, `POST /invite/rotate`, `POST /members/:personId/recover`, `DELETE /members/:personId`, `POST/PUT/DELETE /expenses*`, `POST /settlements`).
 - Scoped uniquely by `(key: x-nonce, group: groupId | null, person: personId)`.
 - Reusing the same `x-nonce` with identical method, path, and body hash replays the cached `2xx` response (`200`, `201`, or `204`).
 - Reusing the same `x-nonce` while a request is still in flight or with a different method, path, or payload returns **`409 Conflict`**.
@@ -87,10 +87,7 @@ This document describes the complete v2 API contract, ECDSA P-256 authentication
 | `PATCH /groups/:groupId/me` | `authenticateGroupDevice` + `requireGroupMember` + `enforceIdempotency` | `{ name }` | `200` updated `Person`. Enforces cross-group name uniqueness (`409` on conflict). |
 | `GET /groups/:groupId/invite` | `authenticateGroupDevice` + `requireGroupMember` + `enforceIdempotency` | — | `200` `{ groupSecret }`. |
 | `POST /groups/:groupId/invite/rotate` | `authenticateGroupDevice` + `requireGroupMember` + `requireGroupOwner` + `enforceIdempotency` | — | `200` `{ groupSecret }`. |
-| `POST /groups/:groupId/devices/link` | `authenticateGroupDevice` + `requireGroupMember` + `enforceIdempotency` | — | `200` `{ linkToken, expiresAt }` (5-minute single-use). |
 | `POST /groups/:groupId/devices/complete` | `verifyInviteSecret` (`x-group-secret`) | `{ linkToken, publicKeyJwk, deviceLabel?, emailProofToken? }` (proof of the member's email, only for owner recovery links; `409 LINK_REQUIRES_EMAIL_VERIFICATION` without it) | `200` `{ personId, person: { _id, name, email }, trustedForAccount }`. Syncs `Person.publicKeys` if `trustedForAccount`. |
-| `GET /groups/:groupId/devices` | `authenticateGroupDevice` + `requireGroupMember` + `enforceIdempotency` | — | `200` `[{ kid, label, addedAt }]`. |
-| `DELETE /groups/:groupId/devices/:kid` | `authenticateGroupDevice` + `requireGroupMember` + `enforceIdempotency` | Param: `kid` | `204`. Removes from `Person.publicKeys` and closes WS if this was the device's last active group. |
 | `POST /groups/:groupId/members/:personId/recover` | `authenticateGroupDevice` + `requireGroupMember` + `requireGroupOwner` + `enforceIdempotency` | Params: `groupId, personId` | `200` `{ linkToken, expiresAt }` (`trustedForAccount: false`). |
 | `DELETE /groups/:groupId/members/:personId` | `authenticateGroupDevice` + `requireGroupMember` + `requireGroupOwner` + `enforceIdempotency` | Params: `groupId, personId` | `204`. Settled members only (`400` if unsettled); rotates `groupSecret` and clears member keys. |
 

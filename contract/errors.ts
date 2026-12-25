@@ -31,4 +31,3 @@ export interface OneMoreStep {
 /** 403 for account-wide actions attempted from a device that is not account-trusted. */
 export const TRUSTED_DEVICE_REQUIRED_MESSAGE =
   'Verify this device from an existing trusted device before managing account-wide access.';
-export const UNTRUSTED_REVOKE_TRUSTED_MESSAGE = 'Verify this device to remove a trusted device.';

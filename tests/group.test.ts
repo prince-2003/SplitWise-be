@@ -16,8 +16,6 @@ import {
   getGroupById,
   joinGroup,
   leaveGroup,
-  listMyDevices,
-  revokeMyDevice,
   rotateGroupInviteSecret,
   transferOwnership,
   updateGroup,
@@ -703,80 +701,6 @@ describe('services/group & controllers/group', () => {
     assert.equal(resBad.statusCode, 403);
   });
 
-  it('revokeMyDevice removes from Person.publicKeys & emits device:revoked only on last group', async (t) => {
-    const group1 = newObjectId();
-    const group2 = newObjectId();
-    const personId = newObjectId();
-    const kp = generateTestKeyPair();
-    const entry = { kid: kp.kid, label: 'Phone', jwk: kp.publicKeyJwk, trustedForAccount: true };
-
-    const { messages, cleanup } = await connectAuthedWs(t, personId, group1, 'sec-1', kp, [entry]);
-    try {
-      t.mock.method(mongoose, 'startSession', async () => createMockSession() as any);
-      // Case A: Key is still active in group2 -> WS session should NOT receive device:revoked, Person.publicKeys untouched
-      const balDoc1: any = {
-        person: personId,
-        group: group1,
-        publicKeys: [entry],
-        markModified() {},
-        async save() {},
-      };
-      t.mock.method(Balance, 'findOne', () => createQueryMock(balDoc1));
-      t.mock.method(Balance, 'find', () =>
-        createQueryMock([{ group: group2, publicKeys: [entry] }])
-      );
-      let personUpdated = false;
-      t.mock.method(Person, 'updateOne', async () => {
-        personUpdated = true;
-        return {};
-      });
-
-      await revokeMyDevice(group1, personId, kp.kid);
-      await waitFor(40);
-      assert.equal(balDoc1.publicKeys.length, 0);
-      assert.equal(personUpdated, false);
-      assert.equal(messages.some((m) => m.type === 'device:revoked'), false);
-
-      // Case B: Key is NOT active in any other group -> removed from Person.publicKeys & WS receives device:revoked
-      const balDoc2: any = {
-        person: personId,
-        group: group1,
-        publicKeys: [entry],
-        markModified() {},
-        async save() {},
-      };
-      t.mock.method(Balance, 'findOne', () => createQueryMock(balDoc2));
-      t.mock.method(Balance, 'find', () => createQueryMock([]));
-      t.mock.method(Person, 'findById', () => createQueryMock({ _id: personId, publicKeys: [entry] }));
-      let revocationRequestCreated = false;
-      t.mock.method(DeviceAuthRequest, 'create', async (docOrDocs: any) => {
-        const items = Array.isArray(docOrDocs) ? docOrDocs : [docOrDocs];
-        if (items.some((d) => d?.kind === 'revocation')) revocationRequestCreated = true;
-        const created = items.map((d) => ({ _id: newObjectId(), ...d }));
-        return Array.isArray(docOrDocs) ? created : created[0];
-      });
-
-      await revokeMyDevice(group1, personId, kp.kid);
-      await waitFor(40);
-      assert.equal(personUpdated, true);
-      assert.equal(revocationRequestCreated, true);
-      assert.equal(
-        messages.some((m) => m.type === 'device:revoked' && m.kid === kp.kid),
-        true
-      );
-      assert.equal(
-        messages.some(
-          (m) =>
-            m.type === 'query:invalidate' &&
-            m.keys.some((k: string[]) => k[0] === 'group' && k[2] === 'devices')
-        ),
-        true
-      );
-    } finally {
-      await cleanup();
-    }
-  });
-
   it('kickMember enforces owner-only, settled-only check, rotates groupSecret, clears keys, and emits group:kicked', async (t) => {
     const groupId = newObjectId();
     const ownerId = newObjectId();
@@ -867,7 +791,7 @@ describe('services/group & controllers/group', () => {
     }
   });
 
-  it('rotateGroupInviteSecret emits query:invalidate and listMyDevices returns Balance.publicKeys[]', async (t) => {
+  it('rotateGroupInviteSecret emits query:invalidate', async (t) => {
     const groupId = newObjectId();
     const ownerId = newObjectId();
     const memberId = newObjectId();
@@ -897,16 +821,6 @@ describe('services/group & controllers/group', () => {
       ids: [ownerId, memberId],
       keys: [['group', groupId, 'invite']],
     });
-
-    t.mock.method(Balance, 'findOne', () =>
-      createQueryMock({
-        publicKeys: [{ kid: kp.kid, label: 'My Laptop', addedAt: '2026-01-01T00:00:00Z', jwk: kp.publicKeyJwk }],
-      })
-    );
-    const devices = await listMyDevices(groupId, ownerId);
-    assert.equal(devices.length, 1);
-    assert.equal(devices[0].kid, kp.kid);
-    assert.equal(devices[0].label, 'My Laptop');
   });
 
   it('transferOwnership enforces owner-only, member & device checks, updates Group.owner, and invalidates queries', async (t) => {
@@ -1426,7 +1340,7 @@ describe('services/group & controllers/group', () => {
     }
   });
 
-  it('addMember, joinGroup, completeDeviceLink, and revokeMyDevice roll back and suppress WS events on tx abort', async (t) => {
+  it('addMember, joinGroup, and completeDeviceLink roll back and suppress WS events on tx abort', async (t) => {
     const db = new InMemoryMongoStore();
     db.install(t);
 
@@ -1520,18 +1434,6 @@ describe('services/group & controllers/group', () => {
     const linkBal = db.collections.balances.find((b) => b.person === linkMemberId);
     assert.equal(linkBal.deviceLinkToken, 'link-tok-rb-123456');
     assert.equal(linkBal.publicKeys.length, 1);
-    assert.equal(invEvents.length, 0);
-
-    // 4. revokeMyDevice fails at Person.updateOne -> Balance.publicKeys rolled back & zero WS events
-    await assert.rejects(
-      () => revokeMyDevice(groupId, ownerId, kpOwner.kid),
-      /Simulated Person\.updateOne failure/
-    );
-    failPersonUpdateOne = false;
-    const ownerBal = db.collections.balances.find((b) => b.person === ownerId);
-    assert.equal(ownerBal.publicKeys.length, 1);
-    assert.equal(db.collections.deviceAuthRequests.length, 0);
-    assert.equal(revokedEvents.length, 0);
     assert.equal(invEvents.length, 0);
   });
 

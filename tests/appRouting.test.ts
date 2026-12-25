@@ -115,7 +115,6 @@ describe('app routing (fully-assembled app)', () => {
     const groupId = newObjectId();
     for (const [method, path] of [
       ['GET', `/groups/${groupId}/invite`],
-      ['GET', `/groups/${groupId}/devices`],
       ['GET', `/groups/${groupId}/templates`],
       ['POST', `/groups/${groupId}/leave`],
       ['POST', '/groups'],

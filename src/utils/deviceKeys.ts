@@ -562,15 +562,3 @@ export function emitDeviceRevocationNotifications(
     notifyDeviceRevoked(personId, n.kid, n.requestId, n.reason);
   }
 }
-
-/**
- * Records pending device revocation notices (for offline WS reconnect delivery)
- * and emits real-time `device:revoked` notifications via `@/ws/deviceAuthWs`.
- */
-export async function recordDeviceRevocationsAndNotify(
-  personId: string,
-  targets: DeviceRevocationTarget[]
-): Promise<void> {
-  const notifications = await recordDeviceRevocations(personId, targets);
-  emitDeviceRevocationNotifications(personId, notifications);
-}

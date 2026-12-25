@@ -301,42 +301,6 @@ export const buildDirectConversionUpdate = (
 };
 
 /**
- * Picks the next owner for a group whose owner is leaving (e.g. account deletion), in member order:
- *  1. members who have claimed this group (>= 1 device key on their Balance for this group),
- *  2. members with an account-trusted device key on their Person (they can unlock the group from
- *     their own device; mirrors the `transferOwnership` "has claimed device access" rule).
- * Returns null when every remaining member is unclaimed: an unclaimed slot can be bound by whoever
- * holds its one-time claimToken, so ownership must never be handed to it.
- * Queries run sequentially because they may share one transaction session.
- */
-export const pickClaimedSuccessorOwner = async (
-  groupId: string,
-  candidateIds: string[],
-  session?: mongoose.ClientSession
-): Promise<string | null> => {
-  if (candidateIds.length === 0) return null;
-  const balQuery = Balance.find({
-    group: groupId,
-    person: { $in: candidateIds },
-    "publicKeys.0": { $exists: true },
-  }).select("person");
-  if (session) balQuery.session(session);
-  const claimedInGroup = new Set(
-    (await balQuery.lean()).map((b) => b.person.toString())
-  );
-  const inGroup = candidateIds.find((id) => claimedInGroup.has(id));
-  if (inGroup) return inGroup;
-
-  const personQuery = Person.find({
-    _id: { $in: candidateIds },
-    "publicKeys.0": { $exists: true },
-  }).select("_id");
-  if (session) personQuery.session(session);
-  const keyed = new Set((await personQuery.lean()).map((p) => p._id.toString()));
-  return candidateIds.find((id) => keyed.has(id)) ?? null;
-};
-
-/**
  * Batch check (two queries total, no N+1) of which of `personIds` have claimed their slot in the
  * group: a device public key on their Balance for this group, or account-level credentials on the
  * Person. Only booleans leave this function; keys and tokens are never loaded.
@@ -387,34 +351,6 @@ export const buildDeviceEntry = (
     trustedForAccount: opts?.trustedForAccount ?? true,
     jwk: safeJwk,
   };
-};
-
-/**
- * Checks whether a user already has any verified device key on their Person record
- * or on another group's Balance, and determines whether `kid` should be account-trusted.
- */
-export const hasExistingDeviceKey = async (
-  personKeys: KeyEntry[],
-  personId: string | mongoose.Types.ObjectId,
-  excludeGroupId: string,
-  kid: string,
-  session?: mongoose.ClientSession
-): Promise<{ sameKidInPerson: boolean; trustedForAccount: boolean }> => {
-  const sameKidInPerson = personKeys.some((k) => k?.kid === kid);
-  const hasDifferentPersonKey = personKeys.some((k) => k?.kid !== kid);
-  let hasOtherBalanceKey = false;
-  if (!sameKidInPerson && !hasDifferentPersonKey) {
-    const query = Balance.findOne({
-      person: personId,
-      group: { $ne: excludeGroupId },
-      "publicKeys.0": { $exists: true },
-    }).select("_id");
-    if (session) query.session(session);
-    hasOtherBalanceKey = Boolean(await query.lean());
-  }
-  const trustedForAccount =
-    sameKidInPerson || (!hasDifferentPersonKey && !hasOtherBalanceKey);
-  return { sameKidInPerson, trustedForAccount };
 };
 
 /**

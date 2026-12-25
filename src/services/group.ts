@@ -21,8 +21,6 @@ import {
   completeDeviceLink,
   createDeviceLinkToken,
   createMemberRecoveryToken,
-  listMyDevices,
-  revokeMyDevice,
 } from "./group/devices";
 import {
   createGroupTemplate,
@@ -44,8 +42,6 @@ export {
   rotateGroupInviteSecret,
   createDeviceLinkToken,
   completeDeviceLink,
-  listMyDevices,
-  revokeMyDevice,
   kickMember,
   leaveGroup,
   createMemberRecoveryToken,

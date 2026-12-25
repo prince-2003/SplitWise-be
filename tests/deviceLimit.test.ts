@@ -18,7 +18,7 @@ import { recoverWithCodeSchema } from '@/routers/recoveryCodes';
 import { completeAccountLink, createAccountLink } from '@/services/deviceAuth/accountLinks';
 import { completeTrustedDeviceRecovery } from '@/services/deviceAuth/approvals';
 import { revokeAccountDevice } from '@/services/deviceAuth/devices';
-import { completeDeviceLink, createDeviceLinkToken, revokeMyDevice } from '@/services/group/devices';
+import { completeDeviceLink, createDeviceLinkToken } from '@/services/group/devices';
 import { mergeBalanceDeviceEntries } from '@/services/group/directGroup';
 import { webauthnAdapter } from '@/services/passkey/config';
 import { verifyPasskeyLogin } from '@/services/passkey';
@@ -507,7 +507,8 @@ describe('links stop working when the device that made them is removed', () => {
     assert.ok(ctx.groupKids().includes(first.kid));
 
     const { linkToken } = await make();
-    await revokeMyDevice(ctx.groupId, ctx.personId, guest.kid);
+    const keys = ctx.balance().publicKeys;
+    keys.splice(keys.findIndex((k: any) => k.kid === guest.kid), 1);
     await assert.rejects(
       completeDeviceLink(ctx.groupId, linkToken, generateTestKeyPair().publicKeyJwk as any, 'Laptop'),
       { statusCode: 403 }
