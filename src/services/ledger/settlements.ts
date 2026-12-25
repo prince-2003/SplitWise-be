@@ -17,6 +17,7 @@ import { addDeltaPaise, applyBalanceDeltas, readNetPaise } from "./balances";
 /**
  * The single settle-up computation: reads ALL balances, sets aside money still in the trip kitty,
  * then simplifies. Used by both getSettlements and the nudge debt check so they cannot drift.
+ * A pending payment counts as sent, so nobody is asked to send it again; balances are untouched.
  */
 export const computeSimplifiedDebts = async (groupId: string, session?: mongoose.ClientSession) => {
   const balanceQuery = Balance.find({ group: groupId }).populate("person", "name");
@@ -28,6 +29,11 @@ export const computeSimplifiedDebts = async (groupId: string, session?: mongoose
   // Sequential: nudges call this inside a transaction, where parallel ops on one session fail.
   const rawBalances = await balanceQuery.lean();
   const group = await groupQuery.lean();
+  const pendingQuery = Settlement.find({ group: groupId, status: "pending" }).select(
+    "from to amount amountPaise"
+  );
+  if (session) pendingQuery.session(session);
+  const pending = (await pendingQuery.lean()) || [];
 
   const people = new Map<string, { _id?: unknown; name?: string }>();
   const raw = new Map<string, number>();
@@ -36,6 +42,12 @@ export const computeSimplifiedDebts = async (groupId: string, session?: mongoose
     if (!id) continue;
     people.set(id, b.person);
     raw.set(id, (raw.get(id) ?? 0) + readPaise(b));
+  }
+  for (const p of pending) {
+    const from = String(p.from);
+    const to = String(p.to);
+    raw.set(from, (raw.get(from) ?? 0) + readPaise(p));
+    raw.set(to, (raw.get(to) ?? 0) - readPaise(p));
   }
 
   let balances = raw;

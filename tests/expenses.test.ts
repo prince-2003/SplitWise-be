@@ -453,6 +453,7 @@ describe('services/expenses & controllers/expenses', () => {
     const dust = { _id: newObjectId(), name: 'Dust' };
 
     t.mock.method(Group, 'findById', () => createQueryMock({ _id: groupId, members: [] }));
+    t.mock.method(Settlement, 'find', () => createQueryMock([]));
     t.mock.method(Balance, 'find', () => createQueryMock([]));
     assert.deepEqual(await getBalances(groupId), []);
 

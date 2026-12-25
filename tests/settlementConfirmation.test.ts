@@ -14,6 +14,7 @@ import { recordSettlementHandler } from '@/controllers/expenses';
 import { rejectSettlementSchema, settlementSchema } from '@/middleware/validate';
 import { readSettlementStatus } from '@/models/settlement';
 import { IdempotencyRecord } from '@/models/idempotency';
+import { createNudge } from '@/services/nudges';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { createMockReq, createMockRes, newObjectId } from './helpers/testUtils';
 
@@ -85,9 +86,9 @@ describe('creditor-confirmed settlements', () => {
     ]);
     assert.ok(invalidations[invalidations.length - 1].personIds.includes(creditor));
 
-    // Suggestions are still based on confirmed balances only.
+    // Suggestions count the pending payment as sent, so nobody is asked to send it twice.
     const suggestions = await getSettlements(groupId);
-    assert.equal(suggestions[0].amount, 100);
+    assert.equal(suggestions[0].amount, 60);
 
     const confirmed = (await confirmSettlement(groupId, String(stl._id), creditor, { personId: creditor }))!;
     assert.equal(confirmed.status, 'confirmed');
@@ -102,6 +103,14 @@ describe('creditor-confirmed settlements', () => {
       (err: any) => err.statusCode === 409
     );
     assert.equal(paiseOf(debtor), -6000);
+  });
+
+  it('a fully pending debt is neither suggested nor open to a reminder', async (t) => {
+    const { debtor, creditor, groupId } = setup(t);
+    await recordSettlement(groupId, debtor, creditor, 100);
+
+    assert.deepEqual(await getSettlements(groupId), []);
+    await assert.rejects(() => createNudge(groupId, creditor, debtor), /does not owe you/);
   });
 
   it('only the creditor can confirm or reject (403 for the debtor and third parties)', async (t) => {
