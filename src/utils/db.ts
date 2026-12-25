@@ -3,7 +3,7 @@ import { logger, serializeError } from "@/utils/logger";
 
 const dbLogger = logger.child({ component: "db" });
 
-const MAX_TRANSACTION_ATTEMPTS = 4;
+const MAX_TRANSACTION_ATTEMPTS = 6;
 const MAX_COMMIT_ATTEMPTS = 4;
 
 /** The parts of a MongoDB error these checks read. */
@@ -90,7 +90,8 @@ export const runInTransaction = async <T>(
           maxAttempts,
           error: serializeError(error),
         });
-        await backoff(40 * attempt);
+        // Jitter: transactions that collided must not all retry at the same instant and collide again.
+        await backoff(40 * attempt * (0.5 + Math.random()));
         continue;
       }
 

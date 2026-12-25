@@ -103,6 +103,23 @@ describe('utils/db runInTransaction retry semantics', () => {
     assert.equal(m.sessions[0].ended, 1);
   });
 
+  it('spreads retries out, so transactions that collided do not collide again in step', async (t) => {
+    const delays: number[] = [];
+    const realSetTimeout = global.setTimeout;
+    t.mock.method(global, 'setTimeout', ((fn: () => void, ms: number) => {
+      delays.push(ms);
+      return realSetTimeout(fn, 0);
+    }) as any);
+    const firstDelay = async (random: number) => {
+      t.mock.method(Math, 'random', () => random);
+      mockSessions(t, ['transient', 'ok']);
+      delays.length = 0;
+      await runInTransaction(async () => 'ok');
+      return delays[0];
+    };
+    assert.notEqual(await firstDelay(0), await firstDelay(0.9));
+  });
+
   it('does not retry non-transient callback errors', async (t) => {
     const m = mockSessions(t);
     let runs = 0;
