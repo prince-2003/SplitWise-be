@@ -11,7 +11,6 @@ import {
   inviteMember,
   getGroupInviteSecret,
   rotateGroupInviteSecret,
-  createDeviceLinkToken,
   completeDeviceLink,
   createMemberRecoveryToken,
   kickMember,

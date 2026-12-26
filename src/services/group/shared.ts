@@ -8,7 +8,6 @@ import { logger } from "@/utils/logger";
 import { isDeletedAccountEmail } from "@/utils/accountConstants";
 import { notifyQueryInvalidation, QueryInvalidationActor } from "@/ws/deviceAuthWs";
 import type { Jwk } from "@/utils/crypto";
-import type { KeyEntry } from "@/utils/deviceKeys";
 import type { IGroup } from "@/models/group";
 
 export const groupLogger = logger.child({ component: "group" });

@@ -2,7 +2,7 @@ import mongoose from "mongoose";
 import { Balance } from "@/models/balance";
 import { Group } from "@/models/group";
 import { Person } from "@/models/user";
-import { computeKid, generateToken } from "@/utils/crypto";
+import { generateToken } from "@/utils/crypto";
 import { runInTransaction } from "@/utils/db";
 import { announceAccountAccess } from "@/services/accountAlerts";
 import { assertDeviceChoice } from "@/services/deviceAuth/shared";
@@ -28,7 +28,6 @@ import { sendPushToPerson } from "@/utils/webPush";
 import {
   notifyMemberRecoveryIssued,
   notifyQueryInvalidation,
-  QueryInvalidationActor,
 } from "@/ws/deviceAuthWs";
 import { groupLogger, maskEmail } from "./shared";
 import type { Jwk } from "@/utils/crypto";

@@ -795,7 +795,6 @@ describe('services/group & controllers/group', () => {
     const groupId = newObjectId();
     const ownerId = newObjectId();
     const memberId = newObjectId();
-    const kp = generateTestKeyPair();
 
     t.mock.method(Group, 'findById', () =>
       createQueryMock({ _id: groupId, owner: ownerId, members: [ownerId, memberId] })
@@ -1421,7 +1420,7 @@ describe('services/group & controllers/group', () => {
     failBalanceCreate = false;
 
     // 3. completeDeviceLink fails at Person.updateOne -> Balance.deviceLinkToken & publicKeys rolled back
-    let failPersonUpdateOne = true;
+    const failPersonUpdateOne = true;
     const origPersonUpdateOne = Person.updateOne;
     t.mock.method(Person, 'updateOne', async (...args: any[]) => {
       if (failPersonUpdateOne) throw new Error('Simulated Person.updateOne failure');
