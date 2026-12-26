@@ -262,6 +262,11 @@ describe('middleware/validate', () => {
     assert.equal(hashIp(undefined), 'unknown');
   });
 
+  it('hashIp counts one IPv6 /64 as one visitor', () => {
+    assert.equal(hashIp('2001:db8:1:2::1'), hashIp('2001:db8:1:2:aaaa:bbbb:cccc:dddd'));
+    assert.notEqual(hashIp('2001:db8:1:2::1'), hashIp('2001:db8:1:3::1'));
+  });
+
   it('settlementSchema enforces min(0.01), at most 2 decimal places, and valid ObjectId', () => {
     const to = newObjectId();
     const ok = settlementSchema.safeParse({ to, amount: 0.01, note: '  penny  ' });

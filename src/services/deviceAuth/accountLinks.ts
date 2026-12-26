@@ -143,11 +143,24 @@ export const unlockInvitedGroups = async (
   deviceLabel?: string,
   actor?: QueryInvalidationActor
 ) => {
+  // A device unlocks groups for its own key only, so it cannot quietly add another one.
+  const signerKid = actor?.kid;
+  if (signerKid && parsePublicKeyJwk(publicKeyJwk).kid !== signerKid) {
+    throw new BadRequestError("publicKeyJwk must be the key that signed the request.");
+  }
   const { kid, secrets: groups, lockedCount, removedDevice } = await authorizeKeyAcrossAllGroups(
     personId,
     publicKeyJwk,
     deviceLabel,
-    { keepKid: actor?.kid }
+    { keepKid: signerKid },
+    signerKid
+      ? async (session) => {
+          // Removed since the request was authenticated: do not put the key back.
+          if (!(await isAccountDevice(personId, signerKid, session))) {
+            throw new BadRequestError("This device has been removed.");
+          }
+        }
+      : undefined
   );
   emitAccountInvalidation(personId, actor);
   deviceAuthLogger.info("device_auth.invited_groups_unlocked", {

@@ -49,6 +49,7 @@ device, without one from the main inbox (3.8). Accounts that never confirmed the
 
 ### 2.2 Send rate limits (coordination adapter = Redis in prod, in-memory otherwise)
 
+* Every per-IP limit counts one IPv6 /64 as one IP (`hashIp`).
 * 60 s resend cooldown per address (`EMAIL_CODE_COOLDOWN`).
 * 3 sends per address per hour (`EMAIL_CODE_RATE_LIMITED`).
 * 10 requests per IP per hour (`EMAIL_CODE_RATE_LIMITED`); plus the existing `strictCreateLimiter`.
@@ -342,8 +343,8 @@ Every row has a test. Server: `tests/signInScenarios.test.ts` unless named other
 | **Someone else controls the main inbox** (compromised / recycled address) | Account with a synced passkey, unused backup code or recovery email: the inbox alone gets nothing. Account with none of them: they get a device, the owner's devices stay and are told (push, in-app alert) and can remove it. Accepted: the alternative is that losing a phone loses the account. The app therefore asks everyone to add a passkey, and then weekly until there is a way back. |
 | **Attacker controls the recovery inbox** and knows the main email | Gets a device on the account; the main inbox is not needed. Accepted so that losing the main inbox is survivable. Both inboxes and the other devices are told, and any trusted device can remove the recovery email and sign the new device out. |
 | **Attacker knows both addresses, reads neither** | Can mail the recovery inbox up to 3 codes an hour and use up that pair's 10 requests of the day; guessing succeeds with <= 5e-5 per day. Approval, passkeys and backup codes still work. |
-| **Code guessing** | 5 tries per code, 3 codes/hour, 30 counted guesses/day per address -> <= 3e-5 success per day per address. |
-| **DoS** | An attacker can spend an address's 3 sends/hour or (with live codes, which mail the victim) its 30 guesses/day. Accepted: standard OTP trade-off, time-bounded. |
+| **Code guessing** | 5 tries per code, 3 codes/hour, 30 counted guesses/day per address and IP. From many IPs the ceiling is 360 guesses a day (3 x 5 x 24) -> <= 3.6e-4 success per day per address. |
+| **DoS** | An attacker can spend an address's 3 sends/hour or (with live codes, which mail the victim) the 30 guesses/day of their own IP. Accepted: standard OTP trade-off, time-bounded. |
 
 ## 5. API contract for the frontend
 

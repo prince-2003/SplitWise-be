@@ -5,6 +5,7 @@ import mongoose from 'mongoose';
 import { Balance } from '@/models/balance';
 import { Person } from '@/models/user';
 import { issueOneTimeClaimToken } from '@/services/group/shared';
+import { unlockInvitedGroups } from '@/services/deviceAuth/accountLinks';
 import { InMemoryMongoStore } from './helpers/inMemoryDb';
 import { generateTestKeyPair, newObjectId, TestKeyPair, waitFor } from './helpers/testUtils';
 import { seedEmailProof } from './helpers/emailProof';
@@ -335,6 +336,42 @@ describe('claimToken issuance never targets registered users', () => {
       const unlocked = await unlockInvited(baseUrl, bob);
       assert.equal(unlocked.status, 200);
       assert.equal((await signedFetch(baseUrl, 'GET', `/groups/${groupId}/expenses`, bob)).status, 200);
+    } finally {
+      await close();
+    }
+  });
+});
+
+describe('unlock-invited only unlocks for the key that asked', () => {
+  it('rejects a different key and stores nothing', async (t) => {
+    const db = new InMemoryMongoStore();
+    const { baseUrl, close } = await bootRealApp(t, db);
+    try {
+      const dan = await signup(baseUrl, 'Dan', 'dan@ct.test');
+      const planted = generateTestKeyPair();
+      const res = await signedFetch(baseUrl, 'POST', '/users/device-auth/unlock-invited', dan, {
+        publicKeyJwk: planted.publicKeyJwk,
+      });
+      assert.equal(res.status, 400);
+      assert.equal(JSON.stringify(db.collections).includes(planted.publicKeyJwk.x), false);
+    } finally {
+      await close();
+    }
+  });
+
+  it('does not put back a key removed while the request was running', async (t) => {
+    const db = new InMemoryMongoStore();
+    const { baseUrl, close } = await bootRealApp(t, db);
+    try {
+      const dan = await signup(baseUrl, 'Dan', 'dan2@ct.test');
+      const removed = generateTestKeyPair();
+      await assert.rejects(
+        unlockInvitedGroups(dan.personId, removed.publicKeyJwk, undefined, {
+          personId: dan.personId,
+          kid: removed.kid,
+        })
+      );
+      assert.equal(JSON.stringify(db.collections).includes(removed.publicKeyJwk.x), false);
     } finally {
       await close();
     }
