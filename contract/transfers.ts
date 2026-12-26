@@ -29,6 +29,8 @@ function firstPair(open: Open[]): [Open, Open] | null {
     groups[set] = best + (sum[set] === 0 ? 1 : 0);
   }
   const all = size - 1;
+  // One group left: every pair qualifies, so the id-order matching below gives the same rows.
+  if (sum[all] === 0 && groups[all] === 1) return null;
   const usable: number[] = [];
   for (let set = 1; set < size; set++) {
     if (sum[set] === 0 && groups[all ^ set] + 1 === groups[all]) usable.push(set);
@@ -64,8 +66,9 @@ export function planTransfers(balances: Iterable<readonly [string, number]>): Tr
     open = open.filter((p) => p.paise !== 0);
   }
 
-  // shortcut: above EXACT_LIMIT people (or if balances do not sum to zero) match in id order, which
-  // needs at most n - 1 payments but may not be the fewest. Use a heuristic search if big groups care.
+  // Match in id order: the whole answer for a single group.
+  // shortcut: above EXACT_LIMIT people (or if balances do not sum to zero) this needs at most n - 1
+  // payments but may not be the fewest. Use a heuristic search if big groups care.
   const debtors = open.filter((p) => p.paise < 0);
   const creditors = open.filter((p) => p.paise > 0);
   for (let d = 0, c = 0; d < debtors.length && c < creditors.length; ) {
