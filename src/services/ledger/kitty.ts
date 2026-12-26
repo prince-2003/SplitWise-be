@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { Expense } from "@/models/expenses";
 import { fromPaise, MoneyFields, readPaise } from "@/utils/money";
 import { BadRequestError, ConflictError } from "@/utils/errors";
+import { planTransfers } from "@contract/index";
 import { idOf, readExpenseStatus } from "./shared";
 
 /** The expense fields the kitty maths reads. */
@@ -199,26 +200,6 @@ export interface SimplifiedDebtPaise {
   amountPaise: number;
 }
 
-/** Greedy debt simplification: repeatedly match the largest debtor with the largest creditor. */
-export const simplifyBalances = (balancesPaise: Map<string, number>): SimplifiedDebtPaise[] => {
-  const debtors: { id: string; paise: number }[] = [];
-  const creditors: { id: string; paise: number }[] = [];
-  for (const [id, paise] of balancesPaise) {
-    if (paise < 0) debtors.push({ id, paise: -paise });
-    else if (paise > 0) creditors.push({ id, paise });
-  }
-  const edges: SimplifiedDebtPaise[] = [];
-  while (debtors.length > 0 && creditors.length > 0) {
-    let d = 0;
-    for (let i = 1; i < debtors.length; i++) if (debtors[i].paise > debtors[d].paise) d = i;
-    let c = 0;
-    for (let i = 1; i < creditors.length; i++) if (creditors[i].paise > creditors[c].paise) c = i;
-    const amountPaise = Math.min(debtors[d].paise, creditors[c].paise);
-    edges.push({ fromPersonId: debtors[d].id, toPersonId: creditors[c].id, amountPaise });
-    debtors[d].paise -= amountPaise;
-    creditors[c].paise -= amountPaise;
-    if (debtors[d].paise === 0) debtors.splice(d, 1);
-    if (creditors[c].paise === 0) creditors.splice(c, 1);
-  }
-  return edges;
-};
+/** The shared planner, in the shape the ledger services use. */
+export const simplifyBalances = (balancesPaise: Map<string, number>): SimplifiedDebtPaise[] =>
+  planTransfers(balancesPaise).map((t) => ({ fromPersonId: t.from, toPersonId: t.to, amountPaise: t.paise }));

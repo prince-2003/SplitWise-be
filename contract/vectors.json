@@ -152,5 +152,12 @@
         1666
       ]
     }
+  ],
+  "transfers": [
+    {"name": "one debt", "balances": {"a": 5000, "b": -5000}, "transfers": [["b", "a", 5000]]},
+    {"name": "finds the two zero-sum groups", "balances": {"a": 70000, "b": 50000, "c": -50000, "d": -40000, "e": -30000}, "transfers": [["c", "b", 50000], ["d", "a", 40000], ["e", "a", 30000]]},
+    {"name": "input order does not matter", "balances": {"e": -30000, "c": -50000, "b": 50000, "d": -40000, "a": 70000}, "transfers": [["c", "b", 50000], ["d", "a", 40000], ["e", "a", 30000]]},
+    {"name": "nothing to settle", "balances": {"a": 0, "b": 0}, "transfers": []},
+    {"name": "balances that do not sum to zero still finish", "balances": {"a": 10000, "b": -6000}, "transfers": [["b", "a", 6000]]}
   ]
 }
