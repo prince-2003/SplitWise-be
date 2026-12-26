@@ -199,7 +199,7 @@ export function createApp(): Express {
   app.use("/users", userRouter);
 
   app.get("/", (_req: Request, res: Response) => {
-    res.send("Welcome, to SplitWiser!");
+    res.send("Welcome to Splitr!");
   });
 
   app.use(errorHandlerMiddleware);

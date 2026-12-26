@@ -143,6 +143,6 @@ describe('app routing (fully-assembled app)', () => {
 
     const root = await req('GET', '/');
     assert.equal(root.status, 200);
-    assert.equal(await root.text(), 'Welcome, to SplitWiser!');
+    assert.equal(await root.text(), 'Welcome to Splitr!');
   });
 });

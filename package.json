@@ -1,18 +1,18 @@
 {
-  "name": "devdynamics",
+  "name": "splitr-be",
   "version": "1.0.0",
-  "description": "A platform to split ur expenses for efficiently",
+  "description": "Splitr backend: split expenses with friends and groups",
   "keywords": [
     "Splitter",
     "SimplifiedPayments"
   ],
-  "homepage": "https://github.com/prince-2003/devdynamics-be#readme",
+  "homepage": "https://github.com/prince-2003/splitr-be#readme",
   "bugs": {
-    "url": "https://github.com/prince-2003/devdynamics-be/issues"
+    "url": "https://github.com/prince-2003/splitr-be/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/prince-2003/devdynamics-be.git"
+    "url": "git+https://github.com/prince-2003/splitr-be.git"
   },
   "license": "ISC",
   "author": "Prince",

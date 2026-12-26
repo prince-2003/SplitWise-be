@@ -51,7 +51,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/prince-2003/splitwise-be
+      IMAGE: ghcr.io/prince-2003/splitr-be
     steps:
       - uses: actions/checkout@v4
 

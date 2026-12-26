@@ -346,7 +346,7 @@ describe('src/index.ts HTTP app wiring & v2 endpoints', () => {
       // 1. Root & /health
       const rootRes = await fetch(`${baseUrl}/`);
       assert.equal(rootRes.status, 200);
-      assert.equal(await rootRes.text(), 'Welcome, to SplitWiser!');
+      assert.equal(await rootRes.text(), 'Welcome to Splitr!');
 
       const origReadyState = Object.getOwnPropertyDescriptor(mongoose.connection, 'readyState');
       Object.defineProperty(mongoose.connection, 'readyState', { value: 0, configurable: true });

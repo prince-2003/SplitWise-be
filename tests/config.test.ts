@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { formatConfigErrors, validateConfig } from '@/utils/config';
 
-const MONGO = 'mongodb://user:s3cr3t-pass@mongo:27017/splitwise?replicaSet=rs0';
+const MONGO = 'mongodb://user:s3cr3t-pass@mongo:27017/splitr?replicaSet=rs0';
 
 const validProd = {
   NODE_ENV: 'production',

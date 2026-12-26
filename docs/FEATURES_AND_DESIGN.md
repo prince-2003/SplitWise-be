@@ -1,6 +1,6 @@
 # Splitr — Features, Design Rationale & System Behavior Guide
 
-This document explains **why** each subsystem and feature in **Splitr** (backend `DevDynamics`, frontend `../Splitr`) was created, **what** it is supposed to do at runtime, and **where** it lives in the codebase.
+This document explains **why** each subsystem and feature in **Splitr** (backend `splitr-be`, frontend `../Splitr`) was created, **what** it is supposed to do at runtime, and **where** it lives in the codebase.
 
 ---
 
@@ -72,7 +72,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
   - Approving a 6th device: after the correct 6-digit code the server answers `409 DEVICE_LIMIT_REACHED` with the approver's other devices, least recently used first, and the request stays pending. The approver repeats the call with `removeKid`; removing and adding are one transaction. Nothing is removed otherwise, and the new device never sees the list.
   - Passkey, backup code, account link, device link and recovery email work the same way once their proof is accepted, for clients that send `canChooseDevice: true`: the same 409 with the devices (without the one that made the link), then the same request with `removeKid`. The 409 does not use up the code, link or proof; the passkey challenge is handed back tied to the same device key, so nobody else can replay it. Clients that do not send `canChooseDevice` still get the automatic removal of the least recently used device, named in `removedDevice`.
   - Devices removed by the limit are told `reason: "max_devices_evicted"` (WS `device:revoked` and the 403 body), so the client can keep unsynced changes for the same account.
-  - Revoked or evicted keys trigger `recordDeviceRevocationsAndNotify` (creating a pending `DeviceAuthRequest` with `kind: "revocation"`, kept for a year, and broadcasting `device:revoked` over WebSockets) so even offline devices receive a revocation notice upon reconnecting. A 403 for an unknown key carries a `reason` only when the key really was removed; without one the client treats the key as lost and keeps the user's unsynced changes.
+  - Revoked or evicted keys trigger `recordDeviceRevocations` (creating a pending `DeviceAuthRequest` with `kind: "revocation"`, kept for a year, and broadcasting `device:revoked` over WebSockets) so even offline devices receive a revocation notice upon reconnecting. A 403 for an unknown key carries a `reason` only when the key really was removed; without one the client treats the key as lost and keeps the user's unsynced changes.
   - Revoking a device inside one group removes it from `Person.publicKeys[]` and emits account-wide `device:revoked` only if no other group still holds that `kid`.
 
 ---
@@ -94,7 +94,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **Why it was created:** Moving a session from laptop to phone via QR/link or letting an existing user open newly invited groups without re-opening every individual invite link improves multi-device ergonomics.
 - **What it does (`src/services/deviceAuth/accountLinks.ts`):**
   - `POST /users/device-auth/account-link` creates a hashed `accountLinkToken` valid for 5 minutes; `POST /users/device-auth/account-link/complete` verifies the curve, consumes the token atomically, authorizes the key across all groups, clears open OTP approvals, and returns group secrets.
-  - `POST /users/device-auth/unlock-invited` lets a trusted account device claim access to groups where the user is already a member (`useSplitrQueries.ts` invokes this automatically on boot when locked groups exist).
+  - `POST /users/device-auth/unlock-invited` lets a trusted account device claim access to groups where the user is already a member (the web client's `useUnlockInvitedGroups.ts` invokes this automatically on boot when locked groups exist).
 
 ### Feature: WebAuthn Passkeys & Crockford Base32 Backup Recovery Codes
 - **Why it was created:** Trusted devices can still be cleared or lost. Rather than weakening passwordless security with unauthenticated email links, Splitr adds hardware/OS-backed WebAuthn passkeys and one-time offline backup recovery codes. An account that has a synced passkey, an unused backup code or a recovery email needs one of them (or a signed-in device) next to the emailed code; an account with none is signed in by the emailed code alone, and its devices are told. The rule, the order of the steps and the scenarios: `docs/EMAIL_VERIFICATION.md` 1, 3.0 and 3.10. The optional recovery email signs a device in with a code sent to it, even when the main inbox is lost; see `docs/EMAIL_VERIFICATION.md` 3.8.
@@ -235,7 +235,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **Why it was created:** Silent `catch` blocks, sparse `console.log` calls, and missing correlation IDs made intermittent 4xx/5xx, WS disconnect, transaction retry, and offline-sync bugs hard to diagnose.
 - **What it does:**
   - **Frontend (`Splitr/src/core/{logger,deviceAuthWs,queryClient}.ts`, `src/core/api/http.ts`):**
-    - Generates `x-request-id` and `x-trace-id` (`createTraceId()`) on HTTP calls (and `?traceId=` + payload `traceId` on WS connections).
+    - Generates `x-request-id` and `x-trace-id` (one per browser session) on HTTP calls (and `?traceId=` + payload `traceId` on WS connections).
     - Records server-returned correlation IDs onto `ApiError`, logs `QueryCache` / `MutationCache` failures, logs offline queue batches, and keeps a redacted 200-entry ring buffer (`getRecentLogs()`, `exportDiagnosticLogs()`) configurable via `VITE_LOG_LEVEL` or `localStorage.getItem('splitr-log-level')`.
   - **Backend (`src/utils/logger.ts`, `src/middleware/requestContext.ts`, `src/utils/errors.ts`):**
     - `requestContextMiddleware` propagates `requestId` and `traceId` via Node `AsyncLocalStorage<TraceContext>` and echoes `x-request-id` / `x-trace-id` headers (exposed in CORS `exposedHeaders`).
@@ -258,7 +258,7 @@ Expense-splitting apps are typically used on trips, shared flats, and intermitte
 - **Services:** `src/services/ledger/*` (barrel `expenses.ts`), `src/services/group/*` (barrel `group.ts`: `lifecycle`, `membership`, `directGroup`, `devices`, `templates`, `shared`), `src/services/deviceAuth/*`, `src/services/passkey/*`, plus `user.ts`, `nudges.ts`, `recoveryCodes.ts`. Barrels keep imports and `node:test` mocks stable.
 - **Middleware / infra:** `src/middleware/auth/*` (device signature, group access, idempotency), `src/ws/*`, `src/utils/{config,env,logger,db,coordination,rateLimitStore,deviceKeys,inviteExpiry,money,webPush}.ts`.
 - **Shared wire contract:** top-level `contract/` (signing canonical string and headers, money rules, WS event names, shared error messages, `vectors.json`, `hash.ts` with `CONTRACT_HASH`) is the single source of truth. `npm run contract:sync` copies it into `../Splitr/src/contract` and writes the hash on both sides; `npm run contract:check` verifies both copies (also run via `tests/contract.test.ts`). Edit only the backend copy.
-- **Frontend (`../Splitr/src`):** `core/store/*` (one Zustand slice per concern, behind barrel `core/store.ts`), `core/api/*` (per-domain modules behind barrel `core/apiClient.ts`), `core/*` (deviceAuth, deviceAuthWs, ledger, queryClient), `hooks/`, `features/`, `ui/`, `contract/`.
+- **Frontend (`../Splitr/src`):** `app/`, `pages/`, `features/`, `components/`, `domain/`, `lib/` (API client, device keys, query client), `store/` (one Zustand slice per concern), `contract/`; plus the `packages/pdf-writer` workspace. Details: the frontend's `docs/FEATURES-AND-ARCHITECTURE.md`.
 
 ### Build, Runtime & CI
 - Node 22; `npm run build` (`tsc`) then `npm start` (`node -r module-alias/register dist/src/index.js`). The Dockerfile runs this under `tini` as the non-root `node` user with a `/readyz` healthcheck, so SIGTERM triggers graceful shutdown.

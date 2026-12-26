@@ -6,7 +6,7 @@ services:
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-splitr_root}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Set MONGO_ROOT_PASSWORD}
-      MONGO_INITDB_DATABASE: ${MONGO_DB:-splitwise}
+      MONGO_INITDB_DATABASE: ${MONGO_DB:-splitr}
       MONGO_APP_USER: ${MONGO_APP_USER:-splitr_app}
       MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?Set MONGO_APP_PASSWORD}
     # Replica set + auth + keyfile for Mongoose multi-document transactions with least-privilege DB user
@@ -20,7 +20,7 @@ services:
           chown mongodb:mongodb /data/db/.rs-keyfile
         fi
         cat <<'EOF' > /docker-entrypoint-initdb.d/01-init-app-user.js
-        const dbName = process.env.MONGO_INITDB_DATABASE || 'splitwise';
+        const dbName = process.env.MONGO_INITDB_DATABASE || 'splitr';
         const appUser = process.env.MONGO_APP_USER || 'splitr_app';
         const appPwd = process.env.MONGO_APP_PASSWORD;
         if (appPwd) {
@@ -89,7 +89,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      MONGODB_URI: mongodb://${MONGO_APP_USER:-splitr_app}:${MONGO_APP_PASSWORD:?Set MONGO_APP_PASSWORD}@mongo:27017/${MONGO_DB:-splitwise}?replicaSet=rs0&authSource=${MONGO_DB:-splitwise}
+      MONGODB_URI: mongodb://${MONGO_APP_USER:-splitr_app}:${MONGO_APP_PASSWORD:?Set MONGO_APP_PASSWORD}@mongo:27017/${MONGO_DB:-splitr}?replicaSet=rs0&authSource=${MONGO_DB:-splitr}
       REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379
       # nginx in the frontend container is exactly one proxy hop in front of the API.
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}

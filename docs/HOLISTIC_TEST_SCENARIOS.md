@@ -1,6 +1,6 @@
 # Splitr Platform — Holistic End-to-End Test Scenarios
 
-This playbook defines the full-platform scenarios used to validate `DevDynamics` (backend) and `Splitr` (frontend, sibling repo `../Splitr`) end-to-end across REST, ECDSA P-256 device cryptography, WebSocket real-time query invalidation, MongoDB transactions, and offline-first sync.
+This playbook defines the full-platform scenarios used to validate `splitr-be` (backend) and `Splitr` (frontend, sibling repo `../Splitr`) end-to-end across REST, ECDSA P-256 device cryptography, WebSocket real-time query invalidation, MongoDB transactions, and offline-first sync.
 
 ---
 
@@ -20,7 +20,7 @@ The automated holistic suite boots the real server (`src/index.ts`, which mounts
 | --- | --- |
 | Full-stack scenarios (this Part A) | `holisticScenarios.test.ts`, `appRouting.test.ts`, `userAndApp.test.ts` |
 | Contract and crypto | `contract.test.ts` (canonical-string / money vectors shared with the frontend), `cryptoAndValidate.test.ts`, `authMiddleware.test.ts` |
-| Auth, devices, recovery | `deviceAuthAndWs.test.ts`, `approvalCode.test.ts`, `groupDeviceRevoke.test.ts`, `joinTrust.test.ts`, `renameTrust.test.ts`, `claimTokenIssuance.test.ts`, `recoveryAddons.test.ts` (recovery codes, passkeys), `signInScenarios.test.ts` (the sign-in table in `EMAIL_VERIFICATION.md` 3.10), `newWayIn.test.ts` |
+| Auth, devices, recovery | `deviceAuthAndWs.test.ts`, `approvalCode.test.ts`, `joinTrust.test.ts`, `renameTrust.test.ts`, `claimTokenIssuance.test.ts`, `recoveryAddons.test.ts` (recovery codes, passkeys), `signInScenarios.test.ts` (the sign-in table in `EMAIL_VERIFICATION.md` 3.10), `newWayIn.test.ts` |
 | Links | `inviteExpiry.test.ts` (claim-token and group-invite expiry, resend) |
 | Ledger | `expenses.test.ts` (paise, backfill), `expenseConfirmation.test.ts`, `notices.test.ts` (change notices, who can clear a flag), `settlementConfirmation.test.ts` (also departure cleanup), `kittyRules.test.ts`, `transactionRetry.test.ts`, `idempotencySecrets.test.ts` |
 | Groups and account | `group.test.ts`, `groupDirectAndNudges.test.ts` (1:1 conversion, nudge limits, owner transfer on deletion), `nudgesTemplatesKittyGdpr.test.ts` (nudges, templates, kitty, GDPR), `privacyHardening.test.ts` |
@@ -57,7 +57,7 @@ Frontend tests (`../Splitr`): `npm test` (vitest) under `src/core/__tests__`, `s
 
 ---
 
-## Part B: Live Full-Stack Browser QA Checklist (`DevDynamics` + `Splitr` + MongoDB Replica Set)
+## Part B: Live Full-Stack Browser QA Checklist (`splitr-be` + `Splitr` + MongoDB Replica Set)
 
 Run this checklist with MongoDB `--replSet rs0` (`docker compose up` or local `mongod` + `npm run dev` on backend & frontend) using two separate browser profiles (e.g. Chrome Profile A = Alice, Chrome Incognito B = Bob):
 

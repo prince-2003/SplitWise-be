@@ -152,12 +152,11 @@ All `query:invalidate` emissions occur **strictly after database transaction com
 | `['user', personId, 'groups']` | `GET /users/me/groups` | `createGroup`, `addMember`, `joinGroup`, `kickMember` (remaining + kicked), `updatePersonName`, `requestDeviceApproval`, `respondToDeviceApproval`, `completeAccountLink`, `revokeAccountDevice`, `unlockInvitedGroups` |
 | `['group', groupId, 'detail']` | `GET /groups/:groupId` | `addMember`, `joinGroup`, `kickMember`, `updatePersonName` |
 | `['group', groupId, 'expenses']` | `GET /groups/:groupId/expenses` | `addExpenseToGroup`, `updateExpenseInGroup`, `deleteExpenseFromGroup`, `updatePersonName` |
-| `['group', groupId, 'balances']` | `GET /groups/:groupId/balances` | `addExpenseToGroup`, `updateExpenseInGroup`, `deleteExpenseFromGroup`, `recordSettlement`, `kickMember`, `updatePersonName` |
-| `['group', groupId, 'settlements']` | `GET /groups/:groupId/settlements` | `addExpenseToGroup`, `updateExpenseInGroup`, `deleteExpenseFromGroup`, `recordSettlement`, `updatePersonName` |
+| `['group', groupId, 'balances']` | `GET /groups/:groupId/balances` (the web client now computes these itself) | `addExpenseToGroup`, `updateExpenseInGroup`, `deleteExpenseFromGroup`, `recordSettlement`, `kickMember`, `updatePersonName` |
+| `['group', groupId, 'settlements']` | `GET /groups/:groupId/settlements` (the web client now computes these itself) | `addExpenseToGroup`, `updateExpenseInGroup`, `deleteExpenseFromGroup`, `recordSettlement`, `updatePersonName` |
 | `['group', groupId, 'settlementsHistory']` | `GET /groups/:groupId/settlements/history` | `recordSettlement`, `updatePersonName` |
 | `['group', groupId, 'invite']` | `GET /groups/:groupId/invite` | `rotateGroupInviteSecret` |
-| `['group', groupId, 'devices']` | `GET /groups/:groupId/devices` | `claimMemberToken`, `completeDeviceLink`, `revokeMyDevice` |
-| `['account', 'devices']` | `GET /users/device-auth/devices` | `claimMemberToken`, `completeDeviceLink`, `revokeMyDevice`, `requestDeviceApproval`, `respondToDeviceApproval`, `completeAccountLink`, `revokeAccountDevice`, `unlockInvitedGroups` *(trusted sockets)* |
+| `['account', 'devices']` | `GET /users/device-auth/devices` | `claimMemberToken`, `completeDeviceLink`, `requestDeviceApproval`, `respondToDeviceApproval`, `completeAccountLink`, `revokeAccountDevice`, `unlockInvitedGroups` *(trusted sockets)* |
 | `['account', 'approvals']` | `GET /users/device-auth/pending` | `requestDeviceApproval`, `respondToDeviceApproval`, `completeAccountLink`, `revokeAccountDevice`, `unlockInvitedGroups` *(trusted sockets)* |
 
 ---

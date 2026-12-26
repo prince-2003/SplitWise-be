@@ -120,7 +120,7 @@ describe('privacy hardening: enumeration, error leakage, recovery-link alerts', 
   it('serializeError redacts emails and long hex/base64 runs from logged messages and stacks', () => {
     const hash = 'a'.repeat(24) + '0123456789abcdef0123456789abcdef0123456789';
     const err: any = new Error(
-      `E11000 duplicate key error collection: splitwise.people index: email_1 dup key: { email: "victim@example.com" } pollTokenHash: "${hash}" secret: "dGhpc2lzYXZlcnlsb25nYmFzZTY0c2VjcmV0dmFsdWU="`
+      `E11000 duplicate key error collection: splitr.people index: email_1 dup key: { email: "victim@example.com" } pollTokenHash: "${hash}" secret: "dGhpc2lzYXZlcnlsb25nYmFzZTY0c2VjcmV0dmFsdWU="`
     );
     err.code = 11000;
     const out = serializeError(err);

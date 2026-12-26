@@ -1,4 +1,4 @@
-# Splitr Backend (`DevDynamics`)
+# Splitr Backend (`splitr-be`)
 
 Backend API server for **Splitr**, an offline-first, zero-password expense-splitting PWA. Built with **Node.js 22**, **Express 5**, **TypeScript**, **MongoDB (Mongoose)**, **ws**, optional **Redis**, **Zod**, and **WebCrypto ECDSA P-256** device authentication. The web client lives in the sibling repo `../Splitr`. Design rationale and behavior: [`docs/FEATURES_AND_DESIGN.md`](docs/FEATURES_AND_DESIGN.md); test scenarios: [`docs/HOLISTIC_TEST_SCENARIOS.md`](docs/HOLISTIC_TEST_SCENARIOS.md).
 
@@ -55,8 +55,8 @@ tests/                 # node:test suites (see docs/HOLISTIC_TEST_SCENARIOS.md)
 ### Setup
 
 ```bash
-git clone https://github.com/prince-2003/devdynamics-be.git
-cd DevDynamics
+git clone https://github.com/prince-2003/splitr-be.git splitr-be
+cd splitr-be
 npm install
 cp .env.example .env     # set MONGODB_URI, CORS_ORIGINS (see below)
 npm run dev              # ts-node + nodemon
